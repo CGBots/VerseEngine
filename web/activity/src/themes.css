@@ -1,0 +1,997 @@
+/* Habillage de l'interface selon le style de carte choisi (`<html data-map-theme="id">`).
+ * Généré à partir de jetons (voir styles.css : :root). « discord » = aspect Discord sombre (jetons de styles.css), seules les couleurs de la carte changent.
+ * Polices : fichiers OFL d'Azgaar servis par /azgaar/fonts/ (même origine, compatible CSP).
+ * Textures : /themes/textures/*.jpg. */
+
+@font-face { font-family: "Almendra SC"; src: url("/azgaar/fonts/almendrasc-v13-Iure6Yx284eebowr7hbyTaZOrLQ.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Arima Madurai"; src: url("/azgaar/fonts/arimamadurai-v14-t5tmIRoeKYORG0WNMgnC3seB3T7Prw.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cinzel"; src: url("/azgaar/fonts/cinzel-v7-zOdksD_UUTk1LJF9z4tURA.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IM Fell English"; src: url("/azgaar/fonts/imfellenglish-v7-xwIisCqGFi8pff-oa9uSVAkYLEKE0CJQa8tfZYc_plY.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Iceberg"; src: url("/azgaar/fonts/iceberg-v26-8QIJdijAiM7o-qnZiI8EqprnEO0.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Lugrasimo"; src: url("/azgaar/fonts/lugrasimo-v4-qkBXXvoF_s_eT9c7Y7au455KsgbLMA.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Orbitron"; src: url("/azgaar/fonts/orbitron-v9-HmnHiRzvcnQr8CjBje6GQvesZW2xOQ-xsNqO47m55DA.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Oregano"; src: url("/azgaar/fonts/oregano-v13-If2IXTPxciS3H4S2oZDVPg.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Uncial Antiqua"; src: url("/azgaar/fonts/uncialantiqua-v5-N0bM2S5WOex4OUbESzoESK-i-MfWQZQ.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Underdog"; src: url("/azgaar/fonts/underdog-v6-CHygV-jCElj7diMroWSlWV8.woff2") format("woff2"); font-display: swap; }
+
+:root[data-map-theme="default"] {
+  /* Azgaar classique : l'interface d'Azgaar Fantasy Map Generator telle que livrée (couleur de
+     thème #997787, transparence 5 %, d'où ses dérivées : menu #a48b97, boutons #9d7d8c, barre de
+     titre #926e7f, survol #816170, liserés #614954, cadre violet #5e4fa2), fenêtres #fafafa,
+     police Helvetica/Arial ; la carte reste le style « default » d'Azgaar.
+     Contrastes : #111 sur le menu 6:1, sur les boutons 5,2:1 ; blanc sur #816170 5,4:1. */
+  color-scheme: light;
+  --bg-tertiary: #997787;
+  --bg-secondary: #a48b97;
+  --bg-primary: #fafafa;
+  --bg-floating: #fafafa;
+  --bg-card: #f0ecee;
+  --bg-hover: rgb(97 73 84 / .18);
+  --text-normal: #111111;
+  --header-primary: #111111;
+  --header-secondary: #2e2429;
+  --text-muted: #2e2429;
+  --brand: #816170;
+  --brand-hover: #614954;
+  --on-brand: #ffffff;
+  --secondary: #9d7d8c;
+  --secondary-hover: #926e7f;
+  --on-secondary: #111111;
+  --danger: #920303;
+  --danger-hover: #6e0202;
+  --on-danger: #ffffff;
+  --green: #0a3a0e;
+  --yellow: #3a2600;
+  --on-yellow: #ffffff;
+  --red: #4a0000;
+  --divider: rgb(97 73 84 / .45);
+  --link: #241a6b;
+  --focus-ring: #5e4fa2;
+  --font-body: Helvetica, Arial, "Noto Sans", sans-serif;
+  --font-display: var(--font-body);
+  --heading-transform: none;
+  --button-radius: 0;
+  --radius: 0;
+  --panel-ring: 0 0 0 1px #5e4fa2;
+  --shadow-floating: 0 2px 8px rgb(0 0 0 / .3);
+  --shadow-toast: 0 2px 8px rgb(0 0 0 / .3);
+  --shadow-drawer: 2px 0 10px rgb(0 0 0 / .3);
+  --shadow-toolbar: 0 1px 0 #614954;
+  --input-bg: #ffffff;
+  --input-ring: #614954;
+  --placeholder: #5a4a52;
+  --overlay: rgb(0 0 0 / .45);
+  --overlay-soft: rgb(0 0 0 / .3);
+  --bg-scrim: rgb(250 250 250 / .7);
+  --brand-tint: color-mix(in srgb, #816170 18%, transparent);
+  --yellow-tint: color-mix(in srgb, #3a2600 14%, transparent);
+  --pressed-ring: #5e4fa2;
+  --banner: #926e7f;
+  --accent-edge: #5e4fa2;
+  --scrollbar-thumb: #614954;
+  --map-bg: #466eab;
+  --map-label-fill: #3e3e4b;
+  --map-label-halo: color-mix(in srgb, #ffffff 80%, transparent);
+  --azgaar-label-fill: #3e3e4b;
+  --azgaar-label-halo: #ffffff;
+  --chip-bg: color-mix(in srgb, #a48b97 95%, transparent);
+  --chip-border: #5e4fa2;
+  --chip-text: #111111;
+  --chip-active-bg: #816170;
+  --chip-active-text: #ffffff;
+  --map-label-font: "Almendra SC", "Palatino Linotype", Palatino, Georgia, serif;
+  --pin-player: #d06324;
+  --pin-core: #816170;
+  --pin-core-text: #ffffff;
+  --travel-done: #d06324;
+}
+
+:root[data-map-theme="discord"] {
+  /* Discord : l'interface garde les jetons de styles.css (aspect Discord sombre) ; seuls les
+     réglages de la carte suivent sa palette (gris Discord, routes « blurple »). */
+  --map-bg: #1e1f22;
+  --map-label-fill: #f2f3f5;
+  --map-label-halo: color-mix(in srgb, #111214 85%, transparent);
+  --azgaar-label-fill: #f2f3f5;
+  --azgaar-label-halo: #111214;
+  --azgaar-label-font: var(--font-body);
+}
+
+:root[data-map-theme="ancient"] {
+  color-scheme: light;
+  --bg-tertiary: #f4efe0;
+  --bg-secondary: #ddd3b8;
+  --bg-primary: #e8e1cc;
+  --bg-floating: #efe8d3;
+  --bg-card: #e6dcc2;
+  --bg-hover: rgb(58 46 38 / .12);
+  --text-normal: #3a2e26;
+  --header-primary: #2a201a;
+  --header-secondary: #4d3f36;
+  --text-muted: #65554a;
+  --brand: #7a4a2a;
+  --brand-hover: #5f391f;
+  --on-brand: #fff7e8;
+  --secondary: #cbbd9c;
+  --secondary-hover: #b9a97f;
+  --on-secondary: #2a201a;
+  --danger: #9c2f26;
+  --danger-hover: #7a231c;
+  --on-danger: #fff7e8;
+  --green: #2f6b3a;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #a3281f;
+  --divider: rgb(58 46 38 / .3);
+  --link: #8a3b12;
+  --focus-ring: #7a4a2a;
+  --font-body: Georgia, "Times New Roman", "Noto Serif", serif;
+  --font-display: "Uncial Antiqua", Georgia, "Times New Roman", "Noto Serif", serif;
+  --heading-transform: none;
+  --button-radius: 3px;
+  --radius: 4px;
+  --panel-ring: 0 0 0 1px rgb(77 63 54 / .45);
+  --shadow-floating: 0 6px 14px rgb(77 63 54 / .35);
+  --shadow-toast: 0 6px 14px rgb(77 63 54 / .35);
+  --shadow-drawer: 0 6px 14px rgb(77 63 54 / .35);
+  --input-ring: rgb(77 63 54 / .35);
+  --placeholder: #65554a;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(232 225 204 / .7);
+  --brand-tint: color-mix(in srgb, #7a4a2a 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #2a201a;
+  --banner: linear-gradient(135deg, #7a4a2a, #5f391f);
+  --accent-edge: #7a4a2a;
+  --scrollbar-thumb: color-mix(in srgb, #3a2e26 45%, transparent);
+  --map-bg: #e1d0bc;
+  --map-label-fill: #3e3e4b;
+  --map-label-halo: color-mix(in srgb, #e3dfce 80%, transparent);
+  --azgaar-label-fill: #3e3e4b;
+  --azgaar-label-halo: #e3dfce;
+  --chip-bg: color-mix(in srgb, #efe8d3 88%, transparent);
+  --chip-border: rgb(77 63 54 / .35);
+  --chip-text: #3a2e26;
+  --chip-active-bg: #7a4a2a;
+  --chip-active-text: #fff7e8;
+  --map-label-font: inherit;
+  --panel-texture: linear-gradient(color-mix(in srgb, var(--bg-primary) 88%, transparent), color-mix(in srgb, var(--bg-primary) 88%, transparent)), url('/themes/textures/antique-small.jpg');
+  --panel-texture-size: auto;
+}
+:root[data-map-theme="atlas"] {
+  color-scheme: light;
+  --bg-tertiary: #dde8f0;
+  --bg-secondary: #e6eef4;
+  --bg-primary: #fbfaf5;
+  --bg-floating: #ffffff;
+  --bg-card: #f1f5f8;
+  --bg-hover: rgb(30 42 53 / .12);
+  --text-normal: #1e2a35;
+  --header-primary: #2e1638;
+  --header-secondary: #3f4a57;
+  --text-muted: #59626d;
+  --brand: #0b6fa4;
+  --brand-hover: #085682;
+  --on-brand: #ffffff;
+  --secondary: #d3dfe8;
+  --secondary-hover: #bccddb;
+  --on-secondary: #2e1638;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --on-danger: #ffffff;
+  --green: #1b7a43;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #b3261e;
+  --divider: rgb(30 42 53 / .3);
+  --link: #0b6fa4;
+  --focus-ring: #0089ca;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: Georgia, "Times New Roman", "Noto Serif", serif;
+  --heading-transform: none;
+  --button-radius: 3px;
+  --radius: 4px;
+  --panel-ring: 0 0 0 1px rgb(46 22 56 / .3);
+  --shadow-floating: 0 4px 12px rgb(46 22 56 / .22);
+  --shadow-toast: 0 4px 12px rgb(46 22 56 / .22);
+  --shadow-drawer: 0 4px 12px rgb(46 22 56 / .22);
+  --input-ring: rgb(46 22 56 / .35);
+  --placeholder: #59626d;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(251 250 245 / .7);
+  --brand-tint: color-mix(in srgb, #0b6fa4 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #2e1638;
+  --banner: linear-gradient(135deg, #0b6fa4, #085682);
+  --accent-edge: #0b6fa4;
+  --scrollbar-thumb: color-mix(in srgb, #1e2a35 45%, transparent);
+  --map-bg: #c7ecff;
+  --map-label-fill: #000000;
+  --map-label-halo: color-mix(in srgb, #fbfaf5 80%, transparent);
+  --azgaar-label-fill: #000000;
+  --azgaar-label-halo: #fbfaf5;
+  --chip-bg: color-mix(in srgb, #ffffff 88%, transparent);
+  --chip-border: rgb(46 22 56 / .35);
+  --chip-text: #1e2a35;
+  --chip-active-bg: #0b6fa4;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="cinderwood"] {
+  color-scheme: dark;
+  --bg-tertiary: #17130d;
+  --bg-secondary: #231d14;
+  --bg-primary: #2b2419;
+  --bg-floating: #17130d;
+  --bg-card: #322a1d;
+  --bg-hover: rgb(230 220 194 / .12);
+  --text-normal: #e6dcc2;
+  --header-primary: #f4ecd6;
+  --header-secondary: #cbbf9f;
+  --text-muted: #a89c80;
+  --brand: #8a2e28;
+  --brand-hover: #6e231f;
+  --on-brand: #f4ecd6;
+  --secondary: #4a3f2c;
+  --secondary-hover: #5e5139;
+  --on-secondary: #f4ecd6;
+  --danger: #a8332b;
+  --danger-hover: #8a2a23;
+  --on-danger: #ffffff;
+  --green: #7fb36a;
+  --yellow: #d3a43c;
+  --on-yellow: #17130d;
+  --red: #e8776a;
+  --divider: rgb(230 220 194 / .3);
+  --link: #e0b66b;
+  --focus-ring: #d3c9ae;
+  --font-body: Georgia, "Times New Roman", "Noto Serif", serif;
+  --font-display: "Cinzel", Georgia, "Times New Roman", "Noto Serif", serif;
+  --heading-transform: uppercase;
+  --button-radius: 3px;
+  --radius: 4px;
+  --panel-ring: 0 0 0 1px rgb(211 201 174 / .3);
+  --shadow-floating: 0 8px 20px rgb(0 0 0 / .5);
+  --shadow-toast: 0 8px 20px rgb(0 0 0 / .5);
+  --shadow-drawer: 0 8px 20px rgb(0 0 0 / .5);
+  --input-ring: rgb(211 201 174 / .22);
+  --placeholder: #a89c80;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(43 36 25 / .7);
+  --brand-tint: color-mix(in srgb, #8a2e28 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #d3a43c 22%, transparent);
+  --pressed-ring: #f4ecd6;
+  --banner: linear-gradient(135deg, #8a2e28, #6e231f);
+  --accent-edge: #d3c9ae;
+  --scrollbar-thumb: color-mix(in srgb, #e6dcc2 45%, transparent);
+  --map-bg: #77705e;
+  --map-label-fill: #f4ecd6;
+  --map-label-halo: color-mix(in srgb, #2f2418 80%, transparent);
+  --azgaar-label-fill: #f4ecd6;
+  --azgaar-label-halo: #2f2418;
+  --chip-bg: color-mix(in srgb, #17130d 88%, transparent);
+  --chip-border: rgb(211 201 174 / .22);
+  --chip-text: #e6dcc2;
+  --chip-active-bg: #8a2e28;
+  --chip-active-text: #f4ecd6;
+  --map-label-font: var(--font-display);
+}
+:root[data-map-theme="clean"] {
+  color-scheme: light;
+  --bg-tertiary: #e4e3e0;
+  --bg-secondary: #eeedeb;
+  --bg-primary: #f5f5f4;
+  --bg-floating: #ffffff;
+  --bg-card: #f8f8f7;
+  --bg-hover: rgb(43 43 43 / .12);
+  --text-normal: #2b2b2b;
+  --header-primary: #111111;
+  --header-secondary: #444444;
+  --text-muted: #5c5c5c;
+  --brand: #2563eb;
+  --brand-hover: #1d4ed8;
+  --on-brand: #ffffff;
+  --secondary: #dcdbd8;
+  --secondary-hover: #cbcac6;
+  --on-secondary: #1a1a1a;
+  --danger: #c62828;
+  --danger-hover: #9b1f1f;
+  --on-danger: #ffffff;
+  --green: #1b7a43;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #c62828;
+  --divider: rgb(43 43 43 / .3);
+  --link: #1d4ed8;
+  --focus-ring: #2563eb;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: none;
+  --button-radius: 6px;
+  --radius: 6px;
+  --panel-ring: 0 0 0 1px rgb(0 0 0 / .1);
+  --shadow-floating: 0 4px 14px rgb(0 0 0 / .14);
+  --shadow-toast: 0 4px 14px rgb(0 0 0 / .14);
+  --shadow-drawer: 0 4px 14px rgb(0 0 0 / .14);
+  --input-ring: rgb(0 0 0 / .14);
+  --placeholder: #5c5c5c;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(245 245 244 / .7);
+  --brand-tint: color-mix(in srgb, #2563eb 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #111111;
+  --banner: linear-gradient(135deg, #2563eb, #1d4ed8);
+  --accent-edge: #2563eb;
+  --scrollbar-thumb: color-mix(in srgb, #2b2b2b 45%, transparent);
+  --map-bg: #aadaff;
+  --map-label-fill: #3e3e4b;
+  --map-label-halo: color-mix(in srgb, #eeedeb 80%, transparent);
+  --azgaar-label-fill: #3e3e4b;
+  --azgaar-label-halo: #eeedeb;
+  --chip-bg: color-mix(in srgb, #ffffff 88%, transparent);
+  --chip-border: rgb(0 0 0 / .14);
+  --chip-text: #2b2b2b;
+  --chip-active-bg: #2563eb;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="cyberpunk"] {
+  color-scheme: dark;
+  --bg-tertiary: #03010f;
+  --bg-secondary: #070419;
+  --bg-primary: #0a0624;
+  --bg-floating: #04011e;
+  --bg-card: #120b38;
+  --bg-hover: rgb(217 212 255 / .12);
+  --text-normal: #d9d4ff;
+  --header-primary: #ffffff;
+  --header-secondary: #b9b0f5;
+  --text-muted: #a095e8;
+  --brand: #ff2bd6;
+  --brand-hover: #ff6be6;
+  --on-brand: #0a0624;
+  --secondary: #1d1450;
+  --secondary-hover: #2c1f73;
+  --on-secondary: #e8e4ff;
+  --danger: #ff3366;
+  --danger-hover: #ff6b8f;
+  --on-danger: #0a0624;
+  --green: #00ff9c;
+  --yellow: #fcee0a;
+  --on-yellow: #0a0624;
+  --red: #ff6b8a;
+  --divider: rgb(217 212 255 / .3);
+  --link: #00f0ff;
+  --focus-ring: #00f0ff;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Orbitron", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: uppercase;
+  --button-radius: 2px;
+  --radius: 2px;
+  --panel-ring: 0 0 0 1px rgb(0 240 255 / .55);
+  --shadow-floating: 0 0 18px rgb(255 43 214 / .28);
+  --shadow-toast: 0 0 18px rgb(255 43 214 / .28);
+  --shadow-drawer: 0 0 18px rgb(255 43 214 / .28);
+  --input-ring: rgb(0 240 255 / .35);
+  --placeholder: #a095e8;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(10 6 36 / .7);
+  --brand-tint: color-mix(in srgb, #ff2bd6 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #fcee0a 22%, transparent);
+  --pressed-ring: #ffffff;
+  --banner: linear-gradient(135deg, #ff2bd6, #ff6be6);
+  --accent-edge: #00f0ff;
+  --scrollbar-thumb: color-mix(in srgb, #d9d4ff 45%, transparent);
+  --map-bg: #05001f;
+  --map-label-fill: #ffffff;
+  --map-label-halo: color-mix(in srgb, #05001f 80%, transparent);
+  --azgaar-label-fill: #ffffff;
+  --azgaar-label-halo: #05001f;
+  --chip-bg: color-mix(in srgb, #04011e 88%, transparent);
+  --chip-border: rgb(0 240 255 / .35);
+  --chip-text: #d9d4ff;
+  --chip-active-bg: #ff2bd6;
+  --chip-active-text: #0a0624;
+  --map-label-font: var(--font-display);
+}
+:root[data-map-theme="darkSeas"] {
+  color-scheme: dark;
+  --bg-tertiary: #051226;
+  --bg-secondary: #081a33;
+  --bg-primary: #0b2140;
+  --bg-floating: #051226;
+  --bg-card: #0e2a52;
+  --bg-hover: rgb(219 231 243 / .12);
+  --text-normal: #dbe7f3;
+  --header-primary: #ffffff;
+  --header-secondary: #b3c7de;
+  --text-muted: #8fa8c6;
+  --brand: #2468b8;
+  --brand-hover: #1b5496;
+  --on-brand: #ffffff;
+  --secondary: #1d3c68;
+  --secondary-hover: #2a5088;
+  --on-secondary: #ffffff;
+  --danger: #c0392b;
+  --danger-hover: #992d22;
+  --on-danger: #ffffff;
+  --green: #4cc38a;
+  --yellow: #f0b232;
+  --on-yellow: #051226;
+  --red: #ff7b6b;
+  --divider: rgb(219 231 243 / .3);
+  --link: #7fb8f5;
+  --focus-ring: #7fb8f5;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Lugrasimo", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: none;
+  --button-radius: 6px;
+  --radius: 6px;
+  --panel-ring: 0 0 0 1px rgb(238 246 251 / .22);
+  --shadow-floating: 0 8px 20px rgb(0 0 0 / .5);
+  --shadow-toast: 0 8px 20px rgb(0 0 0 / .5);
+  --shadow-drawer: 0 8px 20px rgb(0 0 0 / .5);
+  --input-ring: rgb(179 199 222 / .25);
+  --placeholder: #8fa8c6;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(11 33 64 / .7);
+  --brand-tint: color-mix(in srgb, #2468b8 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #f0b232 22%, transparent);
+  --pressed-ring: #ffffff;
+  --banner: linear-gradient(135deg, #2468b8, #1b5496);
+  --accent-edge: #7fb8f5;
+  --scrollbar-thumb: color-mix(in srgb, #dbe7f3 45%, transparent);
+  --map-bg: #00254d;
+  --map-label-fill: #eef6fb;
+  --map-label-halo: color-mix(in srgb, #00254d 80%, transparent);
+  --azgaar-label-fill: #eef6fb;
+  --azgaar-label-halo: #00254d;
+  --chip-bg: color-mix(in srgb, #051226 88%, transparent);
+  --chip-border: rgb(179 199 222 / .25);
+  --chip-text: #dbe7f3;
+  --chip-active-bg: #2468b8;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="frostbite"] {
+  color-scheme: light;
+  --bg-tertiary: #c3d5dc;
+  --bg-secondary: #d4e3e8;
+  --bg-primary: #e4eef1;
+  --bg-floating: #f2f8fa;
+  --bg-card: #dbe8ec;
+  --bg-hover: rgb(28 51 64 / .12);
+  --text-normal: #1c3340;
+  --header-primary: #0f2530;
+  --header-secondary: #2c4a59;
+  --text-muted: #3f5866;
+  --brand: #2b6a86;
+  --brand-hover: #1f5169;
+  --on-brand: #ffffff;
+  --secondary: #bdd0d8;
+  --secondary-hover: #a8bfca;
+  --on-secondary: #0f2530;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --on-danger: #ffffff;
+  --green: #1b7a53;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #b3261e;
+  --divider: rgb(28 51 64 / .3);
+  --link: #1f5f7d;
+  --focus-ring: #367d9b;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Iceberg", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: uppercase;
+  --button-radius: 2px;
+  --radius: 2px;
+  --panel-ring: 0 0 0 1px rgb(54 125 155 / .5);
+  --shadow-floating: 0 6px 16px rgb(31 81 105 / .3);
+  --shadow-toast: 0 6px 16px rgb(31 81 105 / .3);
+  --shadow-drawer: 0 6px 16px rgb(31 81 105 / .3);
+  --input-ring: rgb(54 125 155 / .45);
+  --placeholder: #3f5866;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(228 238 241 / .7);
+  --brand-tint: color-mix(in srgb, #2b6a86 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #0f2530;
+  --banner: linear-gradient(135deg, #2b6a86, #1f5169);
+  --accent-edge: #2b6a86;
+  --scrollbar-thumb: color-mix(in srgb, #1c3340 45%, transparent);
+  --map-bg: #3b5763;
+  --map-label-fill: #d8e6ec;
+  --map-label-halo: color-mix(in srgb, #3b5763 80%, transparent);
+  --azgaar-label-fill: #d8e6ec;
+  --azgaar-label-halo: #3b5763;
+  --chip-bg: color-mix(in srgb, #f2f8fa 88%, transparent);
+  --chip-border: rgb(54 125 155 / .45);
+  --chip-text: #1c3340;
+  --chip-active-bg: #2b6a86;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+  --panel-texture: linear-gradient(color-mix(in srgb, var(--bg-primary) 88%, transparent), color-mix(in srgb, var(--bg-primary) 88%, transparent)), url('/themes/textures/gray-paper.jpg');
+  --panel-texture-size: auto;
+}
+:root[data-map-theme="gloom"] {
+  color-scheme: dark;
+  --bg-tertiary: #0e1513;
+  --bg-secondary: #18211e;
+  --bg-primary: #1f2a26;
+  --bg-floating: #0e1513;
+  --bg-card: #25322d;
+  --bg-hover: rgb(221 230 224 / .12);
+  --text-normal: #dde6e0;
+  --header-primary: #f3f7f4;
+  --header-secondary: #b6c4bc;
+  --text-muted: #94a79c;
+  --brand: #7fb5a5;
+  --brand-hover: #9fcdbf;
+  --on-brand: #0e1513;
+  --secondary: #33453f;
+  --secondary-hover: #445b53;
+  --on-secondary: #f3f7f4;
+  --danger: #a8403a;
+  --danger-hover: #8a332e;
+  --on-danger: #ffffff;
+  --green: #7fc79a;
+  --yellow: #d3b04a;
+  --on-yellow: #0e1513;
+  --red: #f08a80;
+  --divider: rgb(221 230 224 / .3);
+  --link: #9fd4c4;
+  --focus-ring: #9fd4c4;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Underdog", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: none;
+  --button-radius: 5px;
+  --radius: 5px;
+  --panel-ring: 0 0 0 1px rgb(172 190 189 / .22);
+  --shadow-floating: 0 8px 20px rgb(4 38 3 / .6);
+  --shadow-toast: 0 8px 20px rgb(4 38 3 / .6);
+  --shadow-drawer: 0 8px 20px rgb(4 38 3 / .6);
+  --input-ring: rgb(172 190 189 / .2);
+  --placeholder: #94a79c;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(31 42 38 / .7);
+  --brand-tint: color-mix(in srgb, #7fb5a5 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #d3b04a 22%, transparent);
+  --pressed-ring: #f3f7f4;
+  --banner: linear-gradient(135deg, #7fb5a5, #9fcdbf);
+  --accent-edge: #9fd4c4;
+  --scrollbar-thumb: color-mix(in srgb, #dde6e0 45%, transparent);
+  --map-bg: #4e6964;
+  --map-label-fill: #e0e0e0;
+  --map-label-halo: color-mix(in srgb, #042603 80%, transparent);
+  --azgaar-label-fill: #e0e0e0;
+  --azgaar-label-halo: #042603;
+  --chip-bg: color-mix(in srgb, #0e1513 88%, transparent);
+  --chip-border: rgb(172 190 189 / .2);
+  --chip-text: #dde6e0;
+  --chip-active-bg: #7fb5a5;
+  --chip-active-text: #0e1513;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="ink"] {
+  color-scheme: light;
+  --bg-tertiary: #ffffff;
+  --bg-secondary: #ffffff;
+  --bg-primary: #ffffff;
+  --bg-floating: #ffffff;
+  --bg-card: #f2f2f2;
+  --bg-hover: rgb(0 0 0 / .12);
+  --text-normal: #000000;
+  --header-primary: #000000;
+  --header-secondary: #222222;
+  --text-muted: #4a4a4a;
+  --brand: #000000;
+  --brand-hover: #333333;
+  --on-brand: #ffffff;
+  --secondary: #e6e6e6;
+  --secondary-hover: #cfcfcf;
+  --on-secondary: #000000;
+  --danger: #b00020;
+  --danger-hover: #7d0017;
+  --on-danger: #ffffff;
+  --green: #0a6b2f;
+  --yellow: #000000;
+  --on-yellow: #ffffff;
+  --red: #b00020;
+  --divider: rgb(0 0 0 / .3);
+  --link: #0000b3;
+  --focus-ring: #000000;
+  --font-body: "Times New Roman", Times, "Liberation Serif", serif;
+  --font-display: "Times New Roman", Times, "Liberation Serif", serif;
+  --heading-transform: uppercase;
+  --button-radius: 0px;
+  --radius: 0px;
+  --panel-ring: 0 0 0 1px #000;
+  --shadow-floating: none;
+  --shadow-toast: none;
+  --shadow-drawer: none;
+  --input-ring: #000000;
+  --placeholder: #4a4a4a;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(255 255 255 / .7);
+  --brand-tint: color-mix(in srgb, #000000 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #000000 22%, transparent);
+  --pressed-ring: #000000;
+  --banner: linear-gradient(135deg, #000000, #333333);
+  --accent-edge: #000000;
+  --scrollbar-thumb: color-mix(in srgb, #000000 45%, transparent);
+  --map-bg: #f2f2f2;
+  --map-label-fill: #000000;
+  --map-label-halo: color-mix(in srgb, #ffffff 80%, transparent);
+  --azgaar-label-fill: #000000;
+  --azgaar-label-halo: #ffffff;
+  --chip-bg: color-mix(in srgb, #ffffff 88%, transparent);
+  --chip-border: #000000;
+  --chip-text: #000000;
+  --chip-active-bg: #000000;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+  --panel-texture: linear-gradient(color-mix(in srgb, var(--bg-primary) 88%, transparent), color-mix(in srgb, var(--bg-primary) 88%, transparent)), url('/themes/textures/gray-paper.jpg');
+  --panel-texture-size: auto;
+}
+:root[data-map-theme="light"] {
+  color-scheme: light;
+  --bg-tertiary: #e7dbc9;
+  --bg-secondary: #efe5d8;
+  --bg-primary: #f9f2ea;
+  --bg-floating: #fffaf3;
+  --bg-card: #f3eadd;
+  --bg-hover: rgb(58 49 40 / .12);
+  --text-normal: #3a3128;
+  --header-primary: #241c14;
+  --header-secondary: #4e4337;
+  --text-muted: #6a5d4e;
+  --brand: #9a5b2c;
+  --brand-hover: #7a4620;
+  --on-brand: #ffffff;
+  --secondary: #dccdb7;
+  --secondary-hover: #cdbb9f;
+  --on-secondary: #241c14;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --on-danger: #ffffff;
+  --green: #2f7a46;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #b3261e;
+  --divider: rgb(58 49 40 / .3);
+  --link: #8a4a1c;
+  --focus-ring: #9a5b2c;
+  --font-body: Georgia, "Times New Roman", "Noto Serif", serif;
+  --font-display: "IM Fell English", Georgia, "Times New Roman", "Noto Serif", serif;
+  --heading-transform: none;
+  --button-radius: 4px;
+  --radius: 4px;
+  --panel-ring: 0 0 0 1px rgb(58 49 40 / .25);
+  --shadow-floating: 0 6px 16px rgb(58 49 40 / .25);
+  --shadow-toast: 0 6px 16px rgb(58 49 40 / .25);
+  --shadow-drawer: 0 6px 16px rgb(58 49 40 / .25);
+  --input-ring: rgb(58 49 40 / .28);
+  --placeholder: #6a5d4e;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(249 242 234 / .7);
+  --brand-tint: color-mix(in srgb, #9a5b2c 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #241c14;
+  --banner: linear-gradient(135deg, #9a5b2c, #7a4620);
+  --accent-edge: #9a5b2c;
+  --scrollbar-thumb: color-mix(in srgb, #3a3128 45%, transparent);
+  --map-bg: #8dc1c8;
+  --map-label-fill: #3e3e4b;
+  --map-label-halo: color-mix(in srgb, #f9f2ea 80%, transparent);
+  --azgaar-label-fill: #3e3e4b;
+  --azgaar-label-halo: #f9f2ea;
+  --chip-bg: color-mix(in srgb, #fffaf3 88%, transparent);
+  --chip-border: rgb(58 49 40 / .28);
+  --chip-text: #3a3128;
+  --chip-active-bg: #9a5b2c;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+  --panel-texture: linear-gradient(color-mix(in srgb, var(--bg-primary) 88%, transparent), color-mix(in srgb, var(--bg-primary) 88%, transparent)), url('/themes/textures/plaster.jpg');
+  --panel-texture-size: auto;
+}
+:root[data-map-theme="monochrome"] {
+  color-scheme: dark;
+  --bg-tertiary: #000000;
+  --bg-secondary: #101010;
+  --bg-primary: #1a1a1a;
+  --bg-floating: #000000;
+  --bg-card: #222222;
+  --bg-hover: rgb(224 224 224 / .12);
+  --text-normal: #e0e0e0;
+  --header-primary: #ffffff;
+  --header-secondary: #bdbdbd;
+  --text-muted: #9e9e9e;
+  --brand: #e6e6e6;
+  --brand-hover: #ffffff;
+  --on-brand: #000000;
+  --secondary: #3a3a3a;
+  --secondary-hover: #555555;
+  --on-secondary: #ffffff;
+  --danger: #bdbdbd;
+  --danger-hover: #e0e0e0;
+  --on-danger: #000000;
+  --green: #cfcfcf;
+  --yellow: #ffffff;
+  --on-yellow: #000000;
+  --red: #e0e0e0;
+  --divider: rgb(224 224 224 / .3);
+  --link: #ffffff;
+  --focus-ring: #ffffff;
+  --font-body: "Courier New", Courier, "Liberation Mono", monospace;
+  --font-display: "Courier New", Courier, "Liberation Mono", monospace;
+  --heading-transform: uppercase;
+  --button-radius: 0px;
+  --radius: 0px;
+  --panel-ring: 0 0 0 1px rgb(255 255 255 / .35);
+  --shadow-floating: none;
+  --shadow-toast: none;
+  --shadow-drawer: none;
+  --input-ring: rgb(255 255 255 / .3);
+  --placeholder: #9e9e9e;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(26 26 26 / .7);
+  --brand-tint: color-mix(in srgb, #e6e6e6 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #ffffff 22%, transparent);
+  --pressed-ring: #ffffff;
+  --banner: linear-gradient(135deg, #e6e6e6, #ffffff);
+  --accent-edge: #ffffff;
+  --scrollbar-thumb: color-mix(in srgb, #e0e0e0 45%, transparent);
+  --map-bg: #000000;
+  --map-label-fill: #ffffff;
+  --map-label-halo: color-mix(in srgb, #000000 80%, transparent);
+  --azgaar-label-fill: #ffffff;
+  --azgaar-label-halo: #000000;
+  --chip-bg: color-mix(in srgb, #000000 88%, transparent);
+  --chip-border: rgb(255 255 255 / .3);
+  --chip-text: #e0e0e0;
+  --chip-active-bg: #e6e6e6;
+  --chip-active-text: #000000;
+  --map-label-font: var(--font-display);
+}
+:root[data-map-theme="night"] {
+  color-scheme: dark;
+  --bg-tertiary: #04121a;
+  --bg-secondary: #07131b;
+  --bg-primary: #0a1a24;
+  --bg-floating: #04121a;
+  --bg-card: #0f2530;
+  --bg-hover: rgb(214 228 236 / .12);
+  --text-normal: #d6e4ec;
+  --header-primary: #ffffff;
+  --header-secondary: #a9c0cd;
+  --text-muted: #86a0b0;
+  --brand: #3aa0c8;
+  --brand-hover: #5bb8dc;
+  --on-brand: #04121a;
+  --secondary: #1b3a4a;
+  --secondary-hover: #27506a;
+  --on-secondary: #ffffff;
+  --danger: #c0392b;
+  --danger-hover: #992d22;
+  --on-danger: #ffffff;
+  --green: #4cc38a;
+  --yellow: #f0b232;
+  --on-yellow: #04121a;
+  --red: #ff7b6b;
+  --divider: rgb(214 228 236 / .3);
+  --link: #7fd0ee;
+  --focus-ring: #7fd0ee;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Courier New", Courier, "Liberation Mono", monospace;
+  --heading-transform: none;
+  --button-radius: 5px;
+  --radius: 5px;
+  --panel-ring: 0 0 0 1px rgb(255 255 255 / .2);
+  --shadow-floating: 0 8px 22px rgb(0 0 0 / .6);
+  --shadow-toast: 0 8px 22px rgb(0 0 0 / .6);
+  --shadow-drawer: 0 8px 22px rgb(0 0 0 / .6);
+  --input-ring: rgb(255 255 255 / .16);
+  --placeholder: #86a0b0;
+  --overlay: rgb(0 0 0 / .62);
+  --overlay-soft: rgb(0 0 0 / .45);
+  --bg-scrim: rgb(10 26 36 / .7);
+  --brand-tint: color-mix(in srgb, #3aa0c8 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #f0b232 22%, transparent);
+  --pressed-ring: #ffffff;
+  --banner: linear-gradient(135deg, #3aa0c8, #5bb8dc);
+  --accent-edge: #7fd0ee;
+  --scrollbar-thumb: color-mix(in srgb, #d6e4ec 45%, transparent);
+  --map-bg: #000000;
+  --map-label-fill: #ffffff;
+  --map-label-halo: color-mix(in srgb, #04121a 80%, transparent);
+  --azgaar-label-fill: #ffffff;
+  --azgaar-label-halo: #04121a;
+  --chip-bg: color-mix(in srgb, #04121a 88%, transparent);
+  --chip-border: rgb(255 255 255 / .16);
+  --chip-text: #d6e4ec;
+  --chip-active-bg: #3aa0c8;
+  --chip-active-text: #04121a;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="pale"] {
+  color-scheme: light;
+  --bg-tertiary: #e0dcd8;
+  --bg-secondary: #ebe8e5;
+  --bg-primary: #f4f2f0;
+  --bg-floating: #fbfaf9;
+  --bg-card: #f0edea;
+  --bg-hover: rgb(51 48 45 / .12);
+  --text-normal: #33302d;
+  --header-primary: #1f1d1b;
+  --header-secondary: #4a4642;
+  --text-muted: #5f5a55;
+  --brand: #4f7388;
+  --brand-hover: #3d5b6d;
+  --on-brand: #ffffff;
+  --secondary: #dad6d1;
+  --secondary-hover: #c9c4be;
+  --on-secondary: #1f1d1b;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --on-danger: #ffffff;
+  --green: #2f7a56;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #b3261e;
+  --divider: rgb(51 48 45 / .3);
+  --link: #3d5b6d;
+  --focus-ring: #4f7388;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Arima Madurai", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: none;
+  --button-radius: 8px;
+  --radius: 8px;
+  --panel-ring: 0 0 0 1px rgb(0 0 0 / .08);
+  --shadow-floating: 0 4px 14px rgb(0 0 0 / .12);
+  --shadow-toast: 0 4px 14px rgb(0 0 0 / .12);
+  --shadow-drawer: 0 4px 14px rgb(0 0 0 / .12);
+  --input-ring: rgb(0 0 0 / .14);
+  --placeholder: #5f5a55;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(244 242 240 / .7);
+  --brand-tint: color-mix(in srgb, #4f7388 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #1f1d1b;
+  --banner: linear-gradient(135deg, #4f7388, #3d5b6d);
+  --accent-edge: #4f7388;
+  --scrollbar-thumb: color-mix(in srgb, #33302d 45%, transparent);
+  --map-bg: #7ca4b6;
+  --map-label-fill: #3a3a3a;
+  --map-label-halo: color-mix(in srgb, #f4f2f0 80%, transparent);
+  --azgaar-label-fill: #3a3a3a;
+  --azgaar-label-halo: #f4f2f0;
+  --chip-bg: color-mix(in srgb, #fbfaf9 88%, transparent);
+  --chip-border: rgb(0 0 0 / .14);
+  --chip-text: #33302d;
+  --chip-active-bg: #4f7388;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+}
+:root[data-map-theme="watercolor"] {
+  color-scheme: light;
+  --bg-tertiary: #d3def0;
+  --bg-secondary: #e0e9f5;
+  --bg-primary: #eef3fa;
+  --bg-floating: #f8fbff;
+  --bg-card: #e8eff8;
+  --bg-hover: rgb(35 44 74 / .12);
+  --text-normal: #232c4a;
+  --header-primary: #141b36;
+  --header-secondary: #3b466e;
+  --text-muted: #4d5886;
+  --brand: #4a5fa8;
+  --brand-hover: #3a4b88;
+  --on-brand: #ffffff;
+  --secondary: #cdd9ee;
+  --secondary-hover: #b8c8e6;
+  --on-secondary: #141b36;
+  --danger: #b3261e;
+  --danger-hover: #8c1d17;
+  --on-danger: #ffffff;
+  --green: #1f7a62;
+  --yellow: #9a5b00;
+  --on-yellow: #ffffff;
+  --red: #b3261e;
+  --divider: rgb(35 44 74 / .3);
+  --link: #3a4b88;
+  --focus-ring: #4a5fa8;
+  --font-body: "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --font-display: "Oregano", "Noto Sans", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --heading-transform: none;
+  --button-radius: 10px;
+  --radius: 10px;
+  --panel-ring: 0 0 0 1px rgb(131 152 206 / .55);
+  --shadow-floating: 0 6px 18px rgb(74 95 168 / .22);
+  --shadow-toast: 0 6px 18px rgb(74 95 168 / .22);
+  --shadow-drawer: 0 6px 18px rgb(74 95 168 / .22);
+  --input-ring: rgb(131 152 206 / .5);
+  --placeholder: #4d5886;
+  --overlay: rgb(30 24 18 / .62);
+  --overlay-soft: rgb(30 24 18 / .45);
+  --bg-scrim: rgb(238 243 250 / .7);
+  --brand-tint: color-mix(in srgb, #4a5fa8 16%, transparent);
+  --yellow-tint: color-mix(in srgb, #9a5b00 22%, transparent);
+  --pressed-ring: #141b36;
+  --banner: linear-gradient(135deg, #4a5fa8, #3a4b88);
+  --accent-edge: #4a5fa8;
+  --scrollbar-thumb: color-mix(in srgb, #232c4a 45%, transparent);
+  --map-bg: #2d788b;
+  --map-label-fill: #043449;
+  --map-label-halo: color-mix(in srgb, #eef6fb 80%, transparent);
+  --azgaar-label-fill: #043449;
+  --azgaar-label-halo: #eef6fb;
+  --chip-bg: color-mix(in srgb, #f8fbff 88%, transparent);
+  --chip-border: rgb(131 152 206 / .5);
+  --chip-text: #232c4a;
+  --chip-active-bg: #4a5fa8;
+  --chip-active-text: #ffffff;
+  --map-label-font: inherit;
+  --panel-texture: linear-gradient(color-mix(in srgb, var(--bg-primary) 88%, transparent), color-mix(in srgb, var(--bg-primary) 88%, transparent)), url('/themes/textures/marble-blue-small.jpg');
+  --panel-texture-size: auto;
+}
+
+/* ---------- Règles ciblées (au-delà des couleurs) ---------- */
+/* Azgaar classique : barre du haut comme les barres de titre d'Azgaar (fond #816170, texte blanc),
+   panneaux encadrés du violet de son menu. */
+:root[data-map-theme="default"] .toolbar { background: #816170; }
+:root[data-map-theme="default"] .toolbar .universe-name,
+:root[data-map-theme="default"] .toolbar .icon-button { color: #ffffff; }
+:root[data-map-theme="default"] .side-panel { box-shadow: inset -1px 0 0 #5e4fa2; }
+:root[data-map-theme="default"] .floating-window,
+:root[data-map-theme="default"] .dialog { border: 1px solid #5e4fa2; }
+
+/* Les boutons secondaires clairs gardent un liseré lisible sur fond clair. */
+:root[data-map-theme="ink"] button.secondary,
+:root[data-map-theme="ink"] .icon-button,
+:root[data-map-theme="ink"] button:hover { color: #fff; }
+:root[data-map-theme="ink"] button.secondary:hover { color: #000; background: #cfcfcf; }
+:root[data-map-theme="ink"] .toolbar { box-shadow: 0 1px 0 #000; }
+:root[data-map-theme="ink"] .profile-banner { background: #000; }
+:root[data-map-theme="ink"] .portrait { border-color: #fff; }
+
+:root[data-map-theme="monochrome"] button.secondary,
+:root[data-map-theme="monochrome"] .toolbar { box-shadow: 0 1px 0 rgb(255 255 255 / .35); }
+:root[data-map-theme="monochrome"] .profile-banner { background: repeating-linear-gradient(135deg, #3a3a3a 0 6px, #1a1a1a 6px 12px); }
+
+/* Néon : lueur sur les boutons principaux et les titres. */
+:root[data-map-theme="cyberpunk"] button:not(.secondary):not(.icon-button):not(:disabled):hover { box-shadow: 0 0 14px rgb(255 43 214 / .7); }
+:root[data-map-theme="cyberpunk"] button.secondary { box-shadow: inset 0 0 0 1px rgb(0 240 255 / .5); }
+:root[data-map-theme="cyberpunk"] .window-header h2,
+:root[data-map-theme="cyberpunk"] .dialog h2,
+:root[data-map-theme="cyberpunk"] .identity h1,
+:root[data-map-theme="cyberpunk"] .universe-name { text-shadow: 0 0 8px rgb(0 240 255 / .55); letter-spacing: .04em; }
+:root[data-map-theme="cyberpunk"] .toolbar { box-shadow: 0 1px 0 rgb(0 240 255 / .6), 0 4px 14px rgb(255 43 214 / .18); }
+:root[data-map-theme="cyberpunk"] .side-panel { box-shadow: inset -1px 0 0 rgb(0 240 255 / .35); }
+:root[data-map-theme="cyberpunk"] .profile-banner { background: linear-gradient(135deg, #ff2bd6, #00f0ff); }
+
+:root[data-map-theme="cinderwood"] .profile-banner { background: linear-gradient(135deg, #8a2e28, #3a2a1c); }
+:root[data-map-theme="cinderwood"] .toolbar { box-shadow: 0 1px 0 rgb(211 201 174 / .25); }
+
+/* Les thèmes clairs/foncés doux n'ont pas besoin d'ombres dures sur la barre du haut. */
+:root[data-map-theme="atlas"] .toolbar, :root[data-map-theme="clean"] .toolbar,
+:root[data-map-theme="pale"] .toolbar, :root[data-map-theme="watercolor"] .toolbar,
+:root[data-map-theme="light"] .toolbar, :root[data-map-theme="frostbite"] .toolbar { box-shadow: 0 1px 0 var(--divider); }
+:root[data-map-theme="night"] .toolbar, :root[data-map-theme="darkSeas"] .toolbar,
+:root[data-map-theme="gloom"] .toolbar { box-shadow: 0 1px 0 rgb(255 255 255 / .1); }
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-map-theme] button { transition: none; }
+}

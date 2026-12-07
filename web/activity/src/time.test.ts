@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ServerClock, formatDuration } from './time';
+import { INSTANT_TRAVEL_SECS, ServerClock, formatDuration, travelSeconds } from './time';
 
 describe('formatDuration', () => {
   it('formate les durées', () => {
@@ -19,5 +19,14 @@ describe('ServerClock', () => {
     expect(c.now(1_000_000_000)).toBe(1_000_030);
     expect(c.remaining(1_000_090, 1_000_000_000)).toBe(60);
     expect(c.remaining(1_000_000, 1_000_000_000)).toBe(0);
+  });
+});
+
+describe('travelSeconds', () => {
+  it('computes trip seconds from distance and speed', () => {
+    expect(travelSeconds(10, 5)).toBe(7200);
+    expect(travelSeconds(10, 100_000)! < INSTANT_TRAVEL_SECS).toBe(true);
+    expect(travelSeconds(10, 0)).toBeNull();
+    expect(travelSeconds(10, null)).toBeNull();
   });
 });

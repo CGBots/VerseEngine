@@ -56,3 +56,7 @@ Tests d'intégration :
 ## Intégration continue
 
 `.github/workflows/ci.yml` exécute `cargo check`, `cargo test`, les tests d'intégration MongoDB (replica set `mongo:8`) et un build de l'image Docker à chaque push et pull request.
+
+## Licence
+
+VerseEngine est distribué sous la [PolyForm Shield License 1.0.0](LICENSE.md) : vous pouvez l'utiliser, le modifier et le redistribuer, sauf pour proposer un produit qui concurrence VerseEngine ou les produits que CGBots fournit avec lui, comme les fonctionnalités premium. Le texte de la licence fait foi.

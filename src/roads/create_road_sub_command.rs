@@ -26,12 +26,13 @@ pub async fn create_road(
     place_one: String,
     place_two: String,
     distance: u64,
-    secret_channel: Option<bool>
+    secret_channel: Option<bool>,
+    impassable: Option<bool>,
 ) -> Result<(), Error> {
     let Ok(_) = ctx.defer().await else { return Err("reply__reply_failed".into()) };
 
     // Si place_one et place_two ne sont pas sur le même serveur, on vérifie qu'ils sont dans le même univers
-    let result = _create_road(&ctx, place_one, place_two, distance, secret_channel).await;
+    let result = _create_road(&ctx, place_one, place_two, distance, secret_channel, impassable.unwrap_or(false)).await;
     let Ok(_) = reply(ctx.clone(), result).await else { return Err("reply__reply_failed".into()) };
     Ok(())
 }
@@ -80,7 +81,7 @@ pub async fn create_road(
 ///      Err(error_message) => eprintln!("Failed to create road: {}", error_message),
 ///  }
 ///  ```
-pub async fn _create_road(ctx: &Context<'_>, place_one_str : String, place_two_str: String, distance: u64, secret_channel: Option<bool>) -> Result<&'static str, Error>{
+pub async fn _create_road(ctx: &Context<'_>, place_one_str : String, place_two_str: String, distance: u64, secret_channel: Option<bool>, impassable: bool) -> Result<&'static str, Error>{
     let guild_id = ctx.guild_id().unwrap();
 
     let place_one_id = parse_channel_id(&place_one_str).ok_or_else(|| Error::from("create_road__invalid_place_one"))?;
@@ -145,9 +146,11 @@ pub async fn _create_road(ctx: &Context<'_>, place_one_str : String, place_two_s
 
     // Même création que l'import de carte : salon sans rôle (Q1), puis document.
     let mut provisioner = Provisioner::new(ctx.serenity_context().http.clone());
-    match provision_road(&mut provisioner, guild_id.get(), road_category.id, &place_one, &place_two, distance, secret_channel_value).await {
-        Ok(_) => {
+    match provision_road(&mut provisioner, guild_id.get(), road_category.id, &place_one, &place_two, distance, secret_channel_value, impassable).await {
+        Ok(road) => {
             provisioner.finish().await;
+            // Carte Azgaar gardée : la route y est écrite (MAP_EDIT_SPEC.md, M14).
+            tokio::spawn(async move { crate::activity::map_sync::add_road(road.universe_id, &road).await });
             Ok("create_road__success")
         }
         Err(e) if e.key == "create_road__create_channel_failed" => Err(e.key.into()),

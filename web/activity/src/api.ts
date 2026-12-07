@@ -2,6 +2,8 @@ import { ServerClock } from './time';
 
 export interface TravelView {
   in_move: boolean;
+  /** Avance : en voyage, ou à bord d'une navette sur une route. */
+  rolling: boolean;
   step_end_timestamp: number | null;
   eta_timestamp: number | null;
   remaining_km: number | null;
@@ -13,10 +15,18 @@ export interface TravelView {
 export interface StatusView {
   stat: string;
   value: unknown;
-  modifier_type: 'base' | 'multiplier' | 'flat';
+  modifier_type: 'base' | 'multiplier' | 'flat' | 'set';
   level: 'player' | 'place' | 'area' | 'universe';
   end_timestamp: number | null;
   source: string;
+}
+
+export interface StatView {
+  id: string;
+  name: string;
+  value: unknown;
+  base: unknown;
+  effects: StatusView[];
 }
 
 export interface CharacterView {
@@ -25,7 +35,9 @@ export interface CharacterView {
   description: string | null;
   image_url: string | null;
   speed: number | null;
-  stats: { id: string; name: string; value: unknown }[];
+  /** Statistiques résolues : valeur finale (tous effets appliqués), valeur de départ et effets actifs
+   *  à tous les niveaux (joueur, zone, lieu ou route, univers), dans l'ordre d'application. */
+  stats: StatView[];
   statuses: StatusView[];
   location: {
     kind: 'place' | 'road';
@@ -107,6 +119,11 @@ export interface MapStyleView {
     biomes: [number, string][];
     states: [number, string][];
     borders: string;
+    /** Icônes de relief dans l'ordre de dessin, 4 nombres par icône : type × 8 + variante, puis
+     * x, y (coin haut-gauche) et côté, en dixièmes d'unité de carte. */
+    relief?: number[];
+    /** Partie cachée (brouillard, hors zone), bords lissés. */
+    hidden?: string;
   };
 }
 
@@ -118,12 +135,23 @@ export interface FogView {
   glimpsed: string[];
   /** Routes empruntées : couloir dégagé. */
   roads: string[];
+  /** Routes aperçues (qui partent d'ici, ou entre deux lieux découverts) : couloir étroit. */
+  seen_roads?: string[];
+  /** Poches dégagées : triangles entre trois lieux découverts proches. */
+  pockets?: [number, number][][];
 }
 
 export interface NearbyGroup {
   leader_id: string;
   members: { user_id: string; name: string }[];
   moving: boolean;
+}
+
+export interface PresentPerson {
+  user_id: string;
+  name: string;
+  /** Avatar Discord, s'il en a un. */
+  avatar: string | null;
 }
 
 export interface GroupInvite {
@@ -141,10 +169,18 @@ export interface TravelState {
   destinations: { id: string; name: string; distance_km: number }[];
   /** Vitesse du groupe (km/h) : celle du membre le plus lent, effets compris. */
   group_speed_kmh: number | null;
+  /** Vitesse cachée aux joueurs : `group_speed_kmh` sert aux calculs, pas à l'affichage. */
+  speed_hidden?: boolean;
   /** Groupes à la même position (à rejoindre ou à inviter). */
   nearby: NearbyGroup[];
   /** Invitations reçues, encore valides. */
   invites: GroupInvite[];
+  /** Personnages au même endroit (groupe et groupes voisins), sans le joueur, triés par nom. */
+  present?: PresentPerson[];
+  /** Fin du délai après une tentative de voyage sans chemin (secondes UNIX), s'il court. */
+  attempt_cooldown_until?: number | null;
+  /** Moment où le joueur a découvert toute la carte disponible (brouillard), s'il l'a fait. */
+  map_completed_at?: number | null;
   result?: string;
   server_time: number;
 }
@@ -173,6 +209,8 @@ export interface CharacterRequestBody {
 export const newcomerApi = {
   requestCharacter: (body: CharacterRequestBody) =>
     api<{ result: string; url: string }>('/me/character_request', { method: 'POST', body: JSON.stringify(body) }),
+  /** Suppression définitive ; `name` : nom retapé, vérifié par le serveur. */
+  deleteCharacter: (name: string) => api<{ result: string }>('/me/character/delete', { method: 'POST', body: JSON.stringify({ name }) }),
   spectate: () => api<{ role_given: boolean }>('/me/spectator', { method: 'POST' }),
   players: () => api<{ groups: SpectatorGroup[]; server_time: number }>('/spectator/players'),
 };
@@ -180,9 +218,13 @@ export const newcomerApi = {
 /** Actions de voyage : mêmes services que les commandes slash. */
 export const travelApi = {
   state: () => api<TravelState>('/me/travel'),
+  /** Lien Discord du salon de la position (lieu ou route). */
+  channel: () => api<{ url: string }>('/me/channel'),
   start: (destinationId: string) =>
     api<TravelState>('/me/travel/start', { method: 'POST', body: JSON.stringify({ destination_id: destinationId }) }),
   stop: () => api<TravelState>('/me/travel/stop', { method: 'POST' }),
+  /** Tous les lieux de l'univers : une tentative de voyage peut viser n'importe lequel. */
+  places: () => api<{ places: { id: string; name: string }[] }>('/travel/places'),
   join: (targetUserId: string) =>
     api<TravelState>('/me/travel/join', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) }),
   leave: () => api<TravelState>('/me/travel/leave', { method: 'POST' }),
@@ -208,12 +250,39 @@ export interface ItemCard {
   /** Informations réservées au détenteur. */
   secret: string | null;
   usage: ItemUsage;
-  effects: { stat: string; value: unknown; modifier_type: 'base' | 'multiplier' | 'flat' }[];
+  effects: { stat: string; value: unknown; modifier_type: 'base' | 'multiplier' | 'flat' | 'set' }[];
   quantity: number;
+  /** La consommation demande de choisir un salon du lieu (effet `salon` sans nom). */
+  needs_salon?: boolean;
+}
+
+/** Salon du lieu où se trouve le joueur. */
+export interface Salon {
+  id: string;
+  name: string;
+}
+
+/** Objet utilisable sur quelqu'un, sur soi ou sur le lieu (`ITEM_ACTION_SPEC.md`). */
+export interface ItemActionInfo {
+  item_id: string;
+  /** Fin de recharge en cours (secondes Unix). */
+  cooldown_until: number | null;
+  /** L'objet disparaît à l'usage. */
+  consumed: boolean;
+  /** L'usage demande de choisir un salon du lieu (effet `salon` sans nom). */
+  needs_salon?: boolean;
+}
+
+export interface ItemTarget {
+  user_id: string;
+  name: string;
 }
 
 export interface InventoryView {
   items: ItemCard[];
+  actions?: ItemActionInfo[];
+  /** Bourse : monnaie de l'univers et quantité détenue (0 compris) ; absente sans monnaie. */
+  purse?: { item_id: string; name: string; amount: number } | null;
   server_time: number;
 }
 
@@ -267,9 +336,22 @@ export interface FarmState {
 export const craftApi = {
   inventory: () => api<InventoryView>('/me/inventory'),
   /** Consommer un objet : effets appliqués tout de suite (service de `/consume`). */
-  useItem: (itemId: string) =>
-    api<{ inventory: InventoryView; result: string; item_name: string }>('/me/inventory/use', { method: 'POST', body: JSON.stringify({ item_id: itemId }) }),
+  useItem: (itemId: string, salon: string | null = null) =>
+    api<{ inventory: InventoryView; result: string; item_name: string }>('/me/inventory/use', {
+      method: 'POST',
+      body: JSON.stringify(salon ? { item_id: itemId, salon_id: salon } : { item_id: itemId }),
+    }),
+  /** Salons du lieu où se trouve le joueur (aucun en voyage). */
+  salons: () => api<{ salons: Salon[] }>('/me/salons'),
   recipes: () => api<RecipeBook>('/me/recipes'),
+  /** Personnes au même endroit : cibles possibles d'un objet. */
+  itemTargets: () => api<{ targets: ItemTarget[] }>('/me/item-targets'),
+  /** Utiliser un objet sur quelqu'un (`target` : identifiant Discord), ou sur soi / le lieu. */
+  applyItem: (itemId: string, target: string | null, salon: string | null = null) =>
+    api<{ inventory: InventoryView; success: boolean; summary: string }>('/me/inventory/apply', {
+      method: 'POST',
+      body: JSON.stringify({ item_id: itemId, ...(target ? { target_user_id: target } : {}), ...(salon ? { salon_id: salon } : {}) }),
+    }),
   state: () => api<CraftState>('/me/craft'),
   start: (recipeId: string, quantity: number) =>
     api<CraftState>('/me/craft/start', { method: 'POST', body: JSON.stringify({ recipe_id: recipeId, quantity }) }),
@@ -284,7 +366,8 @@ export const farmApi = {
 
 /** Erreur portant une clé Fluent renvoyée par le serveur. */
 export class ApiError extends Error {
-  constructor(public status: number, public key: string) {
+  /** `args` : arguments du message (ligne fautive d'un texte…), quand le serveur en donne. */
+  constructor(public status: number, public key: string, public args?: Record<string, string | number>) {
     super(key);
   }
 }
@@ -301,6 +384,46 @@ export function getSessionToken(): string | null {
   return sessionToken;
 }
 
+/**
+ * Panne passagère (réseau coupé, serveur qui redémarre, session à renouveler) : ce qui est affiché
+ * reste valable en attendant, au contraire d'une vraie réponse (« pas de personnage », « refusé »).
+ */
+export function isOutage(e: unknown): boolean {
+  return !(e instanceof ApiError) || e.status === 401 || e.status === 429 || e.status >= 500;
+}
+
+/** Temps minimal entre deux renouvellements de session ratés. */
+const RENEW_PAUSE_MS = 5000;
+/** Discord peut ne jamais répondre : au-delà, le renouvellement est raté (rien n'attend après lui). */
+export const RENEW_TIMEOUT_MS = 15_000;
+let renew: (() => Promise<void>) | null = null;
+let renewing: Promise<boolean> | null = null;
+let renewAfter = 0;
+
+/** Ce qui rouvre une session sans recharger la page (connexion Discord silencieuse). */
+export function setSessionRenewal(fn: (() => Promise<void>) | null): void {
+  renew = fn;
+  renewAfter = 0;
+}
+
+/** Nouvelle session (le serveur a redémarré ou l'ancienne a expiré) : une demande à la fois. */
+export function renewSession(): Promise<boolean> {
+  if (!renew || Date.now() < renewAfter) return renewing ?? Promise.resolve(false);
+  if (renewing) return renewing;
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), RENEW_TIMEOUT_MS); });
+  renewing = Promise.race([renew(), late])
+    .then(() => true, () => {
+      renewAfter = Date.now() + RENEW_PAUSE_MS;
+      return false;
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      renewing = null;
+    });
+  return renewing;
+}
+
 /** Ressource binaire authentifiée (fond de carte) → URL locale `blob:` utilisable par <img>. */
 /** Taille d'une partie d'envoi de musique (côté serveur : `UPLOAD_PART_BYTES`). */
 export const UPLOAD_PART_BYTES = 16 * 1024 * 1024;
@@ -313,14 +436,19 @@ export async function apiBlobUrl(path: string): Promise<string> {
   return URL.createObjectURL(await res.blob());
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T>(path: string, init: RequestInit = {}, retried = false): Promise<T> {
+  const usedToken = sessionToken;
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body) headers.set('Content-Type', 'application/json');
   if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`);
   const res = await fetch(`/api${path}`, { ...init, headers });
+  // Session inconnue du serveur : refusée avant tout effet, la requête se refait une fois renouvelée.
+  if (res.status === 401 && usedToken && !retried && path !== '/auth/token' && (usedToken !== sessionToken || (await renewSession())))
+    return api<T>(path, init, true);
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, typeof body.error === 'string' ? body.error : 'activity__internal_error');
+  if (!res.ok)
+    throw new ApiError(res.status, typeof body.error === 'string' ? body.error : 'activity__internal_error', body.args && typeof body.args === 'object' ? body.args : undefined);
   if (typeof body.server_time === 'number') clock.sync(body.server_time);
   return body as T;
 }
@@ -329,7 +457,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 // Import de carte (vue admin)
 // ---------------------------------------------------------------------------
 
-export type ImportMode = 'replace' | 'merge' | 'reimport';
+/** `edit` : « Modifier la carte » (MAP_EDIT_SPEC.md), différence avec la sauvegarde .map gardée. */
+export type ImportMode = 'replace' | 'merge' | 'reimport' | 'edit';
 export type SetupType = 'FullSetup' | 'PartialSetup';
 
 export interface ServerChoice {
@@ -374,6 +503,15 @@ export interface GeneratedMap {
 export type PlaceAction = { kind: 'create' } | { kind: 'keep'; category_id: string } | { kind: 'attach'; category_id: string };
 export type RoadAction = { kind: 'create' } | { kind: 'keep'; channel_id: string } | { kind: 'update'; channel_id: string };
 
+/** Cohérence d'un serveur : lieux, morceaux (groupes reliés par ses routes) et routes coupées. */
+export interface ServerShape {
+  places: number;
+  pieces: number;
+  /** Morceaux qu'une route aurait permis de relier (les îles sans route n'en sont pas). */
+  extra_pieces: number;
+  cut_roads: number;
+}
+
 export interface ServerBudget {
   places: number;
   roads_hosted: number;
@@ -383,11 +521,12 @@ export interface ServerBudget {
 }
 
 export interface ImportPlan {
-  places: { burg_id: number; name: string; x: number; y: number; capital: boolean; action: PlaceAction; server: number }[];
+  /** `renamed_from` : édition de la carte, lieu gardé renommé (`name` est le nouveau nom). */
+  places: { burg_id: number; name: string; x: number; y: number; capital: boolean; action: PlaceAction; server: number; renamed_from?: string }[];
   roads: { burg_a: number; burg_b: number; distance: number; uses_sea: boolean; secret: boolean; path: [number, number][]; action: RoadAction; host: number }[];
   remove_places: string[];
   remove_roads: string[];
-  servers: { guild_id: string | null; budget: ServerBudget }[];
+  servers: { guild_id: string | null; budget: ServerBudget; shape?: ServerShape }[];
   cut_roads: number;
   isolated: number[];
 }
@@ -396,6 +535,20 @@ export interface RemovalInfo {
   characters: number;
   travelling: number;
   items: { tool_id: string; name: string; place_name: string; owner: string | null; content: number }[];
+  /** Édition de la carte : joueurs en route ramenés au lieu (gardé) d'où ils sont partis. */
+  returned?: number;
+}
+
+/** Édition de la carte : ce qui change, par nom (listes triées). */
+export interface EditSummary {
+  created_places: string[];
+  renamed_places: { from: string; to: string }[];
+  removed_places: string[];
+  /** Lieux dont le bourg est hors de la nouvelle zone (lasso) : supprimés aussi. */
+  out_of_zone_places: string[];
+  created_roads: string[];
+  updated_roads: { name: string; distance_from: number; distance_to: number; secret_from: boolean; secret_to: boolean }[];
+  removed_roads: string[];
 }
 
 export interface PlanResponse {
@@ -409,6 +562,8 @@ export interface PlanResponse {
   /** Discord bloque déjà des créations (limite de débit longue) : secondes restantes. */
   discord_wait_secs?: number | null;
   universe_name: string | null;
+  /** Édition de la carte (`mode: 'edit'`) : la différence avec l'univers. */
+  edit?: EditSummary | null;
 }
 
 export interface PlanRequest {
@@ -420,6 +575,19 @@ export interface PlanRequest {
   setup: SetupType;
   /** Zone à importer (polygone, coordonnées de la carte) ; absente : toute la carte. */
   zone?: [number, number][];
+  /** Informations d'Azgaar à garder (absent : tout). */
+  keep?: KeptInfo;
+}
+
+/** Informations d'Azgaar gardées à l'import (le reste n'est ni stocké ni montré). */
+export interface KeptInfo {
+  /** États (couleurs, frontières), appartenance des villes, capitales. */
+  nations: boolean;
+  /** Habitants et taille des icônes des villes. */
+  populations: boolean;
+  cultures: boolean;
+  /** Type, groupe, ports et éléments des villes (citadelle, murailles…). */
+  city_details: boolean;
 }
 
 export interface ExecuteRequest {
@@ -436,7 +604,7 @@ export interface RemovalChoices {
 }
 
 export interface JobState {
-  progress: { phase: 'Creating' | 'Waiting' | 'Deleting' | 'RollingBack' | 'Done' | 'RolledBack' | 'RollbackIncomplete'; done: number; total: number };
+  progress: { phase: 'Creating' | 'Waiting' | 'Deleting' | 'Renaming' | 'RollingBack' | 'Done' | 'RolledBack' | 'RollbackIncomplete'; done: number; total: number };
   outcome: { status: 'running' } | { status: 'done'; universe_id: string } | { status: 'failed'; error: string; rolled_back: boolean };
   /** Attente imposée par Discord en cours (limite de débit), en secondes. */
   discord_wait_secs?: number | null;
@@ -458,7 +626,23 @@ export const refreshSession = () => api<SessionRefresh>('/me/session');
 
 export const universeApi = {
   setFog: (enabled: boolean) => api<{ fog_enabled: boolean }>('/admin/universe/fog', { method: 'POST', body: JSON.stringify({ enabled }) }),
+  settings: () => api<UniverseSettings>('/admin/universe/settings'),
+  saveSettings: (body: { time_modifier: number; time_origin_secs: number }) =>
+    api<UniverseSettings>('/admin/universe/settings', { method: 'POST', body: JSON.stringify(body) }),
 };
+
+/** Réglages de l'univers (mode admin, `universe_settings.rs`). */
+export interface UniverseSettings {
+  name: string;
+  /** Vitesse du temps en pourcentage (100 = temps réel). */
+  time_modifier: number;
+  time_origin_secs: number;
+  fog_enabled: boolean;
+  /** Le brouillard reste le choix du créateur. */
+  can_set_fog: boolean;
+  universe_clock: { origin: number; phase_duration_secs: number } | null;
+  speed_range: [number, number];
+}
 
 /** Sauvegarde .map gardée avec l'univers. */
 export interface MapSourceInfo {
@@ -485,13 +669,50 @@ export const importApi = {
   sendSource: () => api<{ result: string }>('/admin/import/source/send', { method: 'POST' }),
 };
 
+/** « Modifier la carte » : édition possible (sinon la clé de la raison), routes secrètes actuelles. */
+export interface MapEditInfo {
+  available: boolean;
+  reason: string | null;
+  source: MapSourceInfo | null;
+  secret: [number, number][];
+  /** Zone (lasso) enregistrée : point de départ de l'aperçu ; vide = toute la carte. */
+  zone: [number, number][];
+  universe_name: string;
+  /** Bourgs à créer dans Azgaar pour les lieux faits à la main, routes à tracer (M16). */
+  placement: MapPlacement;
+}
+
+/** Placement calculé par le serveur ; exécuté par Azgaar (`verseengine:place-request`). */
+export interface MapPlacement {
+  places: { place_id: string; name: string; points: [number, number][] }[];
+  roads: { channel_id: string; name: string; a: string; b: string }[];
+  /** Lieu → bourg déjà sur la carte. */
+  burgs: Record<string, number>;
+}
+
+export const mapEditApi = {
+  info: () => api<MapEditInfo>('/admin/map-edit'),
+  /** La sauvegarde .map gardée, brute, pour la rouvrir dans Azgaar. */
+  source: async (): Promise<ArrayBuffer> => {
+    const headers = new Headers({ Accept: 'application/octet-stream' });
+    if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`);
+    const res = await fetch('/api/admin/map-edit/source', { headers });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, typeof body.error === 'string' ? body.error : 'activity__internal_error');
+    }
+    return res.arrayBuffer();
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Musique (MUSIC_SPEC.md)
 // ---------------------------------------------------------------------------
 
 export interface MusicHere {
   spot: { kind: 'place' | 'road'; id: string } | null;
-  tracks: { id: string; title: string; duration_ms: number; kind: 'file' | 'youtube'; video_id?: string }[];
+  /** `link` : page du morceau SoundCloud (le titre affiché y renvoie). */
+  tracks: { id: string; title: string; duration_ms: number; kind: 'file' | 'soundcloud'; link?: string }[];
 }
 
 export interface AdminTrack {
@@ -499,10 +720,11 @@ export interface AdminTrack {
   title: string;
   duration_ms: number;
   bytes: number;
-  origin: 'file' | 'youtube';
+  /** `removed` : ancien morceau YouTube, retiré au démarrage du bot. */
+  origin: 'file' | 'soundcloud' | 'removed';
   places: string[];
   roads: string[];
-  video_id?: string;
+  link?: string;
 }
 
 export interface MusicLibrary {
@@ -513,12 +735,14 @@ export interface MusicLibrary {
   max_file_bytes: number;
   places: { id: string; name: string }[];
   roads: { id: string; name: string; from: string; to: string }[];
+  /** Clés SoundCloud fournies au bot : l'ajout de morceaux SoundCloud est possible. */
+  soundcloud_enabled: boolean;
 }
 
 export const musicApi = {
-  /** Vidéo YouTube : seul son identifiant est gardé (lecteur officiel, visible). */
-  youtube: (url: string, title: string, rights: boolean) =>
-    api<AdminTrack>('/admin/music/youtube', { method: 'POST', body: JSON.stringify({ url, title: title.trim(), rights }) }),
+  /** Morceau SoundCloud (API officielle, flux relayé par le bot). Titre vide : celui de SoundCloud. */
+  soundcloud: (url: string, title: string, rights: boolean) =>
+    api<AdminTrack>('/admin/music/soundcloud', { method: 'POST', body: JSON.stringify({ url, title: title.trim(), rights }) }),
   here: () => api<MusicHere>('/music/here'),
   /** Fichier d'un morceau, téléchargé avec le jeton, en URL `blob:` locale. */
   /** Adresse de lecture en continu (par plages) : la musique démarre sans tout télécharger,
@@ -611,12 +835,20 @@ export interface AdminItem {
   /** Effets dans la syntaxe de `/item create` (« Stat: valeur durée niveau »). */
   effects_text: string;
   effects: ItemCard['effects'];
+  /** Valeur en monnaie (prix par défaut dans les adminshops). */
+  value: number;
+  /** Action sur une cible (`ITEM_ACTION_SPEC.md`) ; vide : aucune. */
+  action_text?: string;
 }
 
 export interface AdminItems {
   items: AdminItem[];
   stats: string[];
+  /** Nature de chaque statistique de `stats` (même ordre). */
+  stat_kinds?: ('number' | 'bool' | 'text')[];
   can_edit: boolean;
+  /** Monnaie de l'univers (`null` : pas encore définie). */
+  currency: { id: string; name: string } | null;
   server_time: number;
 }
 
@@ -631,6 +863,9 @@ export interface ItemBody {
   image: string;
   inventory_size: number;
   effects: string;
+  value: number;
+  /** Texte de l'action sur une cible ; absent : inchangée, vide : retirée. */
+  action?: string;
   wiki: WikiAction;
 }
 
@@ -712,9 +947,13 @@ export interface PlaceSheetView {
   published: { text: string; at: number } | null;
   posts: { server_id: string; thread_id: string; url: string }[];
   burg: BurgInfo | null;
-  roads: { id: string; name: string; to_id: string; to_name: string | null; distance_km: number; secret: boolean }[];
+  /** `impassable` : infranchissable seul, il faut une navette (case de la fiche) ; `crossing` :
+   *  condition (formule) qui permet tout de même de s'y engager à pied. */
+  roads: { id: string; name: string; to_id: string; to_name: string | null; distance_km: number; secret: boolean; impassable?: boolean; crossing?: string }[];
   players: { user_id: string; name: string | null }[];
   players_total: number;
+  /** Contenants du lieu (objets posés avec un inventaire) ; protégés : impossibles à voler. */
+  containers?: { tool_id: string; name: string; protected: boolean }[];
   loot: { category: boolean; central: boolean };
   /** Administrateur : modifier et publier (un modérateur ne fait que lire, D3). */
   can_edit: boolean;
@@ -771,7 +1010,7 @@ export interface PlaceLore {
   published_at: number | null;
   burg: BurgInfo | null;
   /** Routes connues du joueur : non secrètes, vers un lieu de sa carte. */
-  roads: { to_id: string; to_name: string; distance_km: number }[];
+  roads: { to_id: string; to_name: string; distance_km: number; secret?: boolean }[];
 }
 
 export const placeApi = {
@@ -783,4 +1022,45 @@ export const placeApi = {
   saveLoot: (id: string, target: LootTarget, body: LootTableBody) =>
     api<LootState>(`/admin/places/${encodeURIComponent(id)}/loot?target=${target}`, { method: 'PUT', body: JSON.stringify(body) }),
   lore: (id: string) => api<PlaceLore>(`/places/${encodeURIComponent(id)}/lore`),
+};
+
+/** Fenêtre d'une route en mode admin (`src/activity/road_admin.rs`). */
+export interface RoadSheetView {
+  id: string;
+  name: string;
+  server_id: string;
+  ends: [{ id: string; name: string | null }, { id: string; name: string | null }];
+  distance_km: number;
+  secret: boolean;
+  /** Infranchissable seul : il faut une navette, ou remplir `crossing`. */
+  impassable: boolean;
+  /** Condition de passage (formule sur les stats du joueur). */
+  crossing: string | null;
+  description: string | null;
+  published: { text: string; at: number } | null;
+  posts: { server_id: string; thread_id: string; url: string }[];
+  players: { user_id: string; name: string | null }[];
+  /** Une table de fouille existe pour le salon de la route. */
+  loot: boolean;
+  can_edit: boolean;
+  max_description: number;
+  server_time: number;
+}
+
+export interface RoadSettingsBody {
+  secret: boolean;
+  impassable: boolean;
+  /** Vide : aucune condition. */
+  crossing: string;
+}
+
+export const roadApi = {
+  sheet: (id: string) => api<RoadSheetView>(`/admin/roads/${encodeURIComponent(id)}`),
+  saveSettings: (id: string, body: RoadSettingsBody) =>
+    api<RoadSheetView>(`/admin/roads/${encodeURIComponent(id)}/settings`, { method: 'PUT', body: JSON.stringify(body) }),
+  saveDescription: (id: string, description: string) =>
+    api<RoadSheetView>(`/admin/roads/${encodeURIComponent(id)}/description`, { method: 'PUT', body: JSON.stringify({ description }) }),
+  publish: (id: string) => api<{ sheet: RoadSheetView; report: PublishReport[] }>(`/admin/roads/${encodeURIComponent(id)}/publish`, { method: 'POST' }),
+  loot: (id: string) => api<LootState>(`/admin/roads/${encodeURIComponent(id)}/loot`),
+  saveLoot: (id: string, body: LootTableBody) => api<LootState>(`/admin/roads/${encodeURIComponent(id)}/loot`, { method: 'PUT', body: JSON.stringify(body) }),
 };

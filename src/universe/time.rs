@@ -123,6 +123,15 @@ pub fn time_of_day(now: u64, origin_secs: u64, phase_duration_secs: u64) -> (u32
     ((day_seconds / 3600.0) as u32, ((day_seconds % 3600.0) / 60.0) as u32, phase)
 }
 
+/// Heure de l'univers pour les formules (`heure`, `minute`, `jour`) à l'instant `now`. `None` si
+/// le temps de l'univers est à l'arrêt.
+pub fn world_time(universe: &Universe, now: u64) -> Option<crate::utility::formula::WorldTime> {
+    let (origin, phase) = universe_time_params(universe)?;
+    let (hour, minute, _) = time_of_day(now, origin, phase);
+    let day = now.saturating_sub(origin) / phase.max(1).saturating_mul(4);
+    Some(crate::utility::formula::WorldTime { hour, minute, day })
+}
+
 /// Retire de la file (triée) tous les événements échus à `now` et les retourne.
 /// Les événements qui ne sont pas encore dus ne sont jamais touchés.
 fn drain_due_events(events: &mut Vec<TimeEvent>, now: u64) -> Vec<TimeEvent> {

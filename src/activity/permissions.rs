@@ -1,12 +1,12 @@
 //! Calcul du niveau d'accès d'un membre à partir de données **lues par le bot**
 //! (jamais fournies par le client).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Bit ADMINISTRATOR des permissions Discord.
 pub const ADMINISTRATOR: u64 = 1 << 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessLevel {
     Player,

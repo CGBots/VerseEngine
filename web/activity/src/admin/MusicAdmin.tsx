@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, musicApi, type AdminTrack, type MusicLibrary } from '../api';
 import type { Translator } from '../i18n';
+import { SearchSelect } from '../components/SearchSelect';
+import { AdminWindowFrame } from './AdminWindow';
 import {
-  draftOf, filterSpots, formatBytes, formatDuration, isDirty, spots, titleFromFileName, toggleSpot, uploadBlocker, type Spot, type TrackDraft,
+  draftOf, formatBytes, formatDuration, isDirty, spots, titleFromFileName, toggleSpot, uploadBlocker, type Spot, type TrackDraft,
 } from './musicModel';
 
 const errKey = (e: unknown) => (e instanceof ApiError ? e.key : 'activity__internal_error');
-/** Au-delà, la liste des lieux et routes demande une recherche (cartes Azgaar de centaines de lieux). */
-const MAX_LISTED = 150;
 
 interface Props {
   t: Translator;
@@ -87,11 +87,7 @@ export function MusicAdmin({ t, onClose }: Props) {
   const allSpots = useMemo(() => (lib ? spots(lib) : []), [lib]);
 
   return (
-    <div className="music-admin">
-      <header className="import-header">
-        <h2>{t('activity_ui__music_admin_title')}</h2>
-        <button type="button" className="secondary small" onClick={onClose}>{t('activity_ui__close')}</button>
-      </header>
+    <AdminWindowFrame t={t} title={t('activity_ui__music_admin_title')} className="music-admin" onClose={onClose}>
       {error && <p className="import-error" role="alert">{t(error)}</p>}
       {!lib ? (
         <p className="muted">{t('activity_ui__working')}</p>
@@ -140,7 +136,7 @@ export function MusicAdmin({ t, onClose }: Props) {
             </button>
           </section>
 
-          <YoutubeAdd t={t} onDone={reload} onError={setError} />
+          <SoundcloudAdd t={t} enabled={!!lib?.soundcloud_enabled} onDone={reload} onError={setError} />
 
           <section>
             <h3>{t('activity_ui__music_library')}</h3>
@@ -170,7 +166,7 @@ export function MusicAdmin({ t, onClose }: Props) {
           </section>
         </>
       )}
-    </div>
+    </AdminWindowFrame>
   );
 }
 
@@ -186,14 +182,16 @@ function TrackRow({ t, track, allSpots, size, previewing, onListen, onSaved, onD
   onError: (key: string) => void;
 }) {
   const [draft, setDraft] = useState<TrackDraft>(() => draftOf(track));
-  const [picking, setPicking] = useState(false);
-  const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => setDraft(draftOf(track)), [track]);
 
   const assigned = allSpots.filter((s) => (s.kind === 'place' ? draft.places : draft.roads).includes(s.id));
-  const found = filterSpots(allSpots, query);
+  // Lieux et routes encore libres ; l'identifiant porte le type (un lieu et une route peuvent se valoir).
+  const options = useMemo(
+    () => allSpots.filter((s) => !(s.kind === 'place' ? draft.places : draft.roads).includes(s.id)).map((s) => ({ id: `${s.kind}:${s.id}`, label: `${s.kind === 'road' ? '⇄ ' : ''}${s.label}` })),
+    [allSpots, draft],
+  );
   const dirty = isDirty(track, draft);
 
   const save = async () => {
@@ -221,7 +219,9 @@ function TrackRow({ t, track, allSpots, size, previewing, onListen, onSaved, onD
       <div className="music-track-head">
         <input type="text" aria-label={t('activity_ui__music_track_title')} maxLength={100} value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
         <span className="muted">
-          {track.origin === 'youtube' ? t('activity_ui__music_from_youtube') : `${formatDuration(track.duration_ms)} · ${size}`}
+          {track.origin === 'soundcloud'
+              ? `${formatDuration(track.duration_ms)} · ${t('activity_ui__music_from_soundcloud')}`
+              : `${formatDuration(track.duration_ms)} · ${size}`}
         </span>
         {track.origin === 'file' && (
           <button type="button" className="secondary small" aria-pressed={previewing} onClick={onListen}>
@@ -239,26 +239,18 @@ function TrackRow({ t, track, allSpots, size, previewing, onListen, onSaved, onD
             </button>
           ))
         )}
-        <button type="button" className="secondary small" aria-expanded={picking} onClick={() => setPicking((p) => !p)}>
-          {t('activity_ui__music_assign')}
-        </button>
       </div>
-      {picking && (
-        <div className="music-picker">
-          <input type="search" placeholder={t('activity_ui__music_search')} value={query} onChange={(e) => setQuery(e.target.value)} />
-          <ul>
-            {found.slice(0, MAX_LISTED).map((s) => (
-              <li key={`${s.kind}${s.id}`}>
-                <label>
-                  <input type="checkbox" checked={(s.kind === 'place' ? draft.places : draft.roads).includes(s.id)} onChange={() => setDraft(toggleSpot(draft, s))} />
-                  {s.kind === 'road' ? '⇄ ' : ''}{s.label}
-                </label>
-              </li>
-            ))}
-          </ul>
-          {found.length > MAX_LISTED && <p className="muted">{t('activity_ui__music_more', { count: found.length - MAX_LISTED })}</p>}
-        </div>
-      )}
+      <SearchSelect
+        options={options}
+        value=""
+        label={t('activity_ui__music_assign')}
+        placeholder={t('activity_ui__music_search')}
+        empty={t('activity_ui__music_no_spot')}
+        onChange={(id) => {
+          const spot = allSpots.find((s) => `${s.kind}:${s.id}` === id);
+          if (spot) setDraft(toggleSpot(draft, spot));
+        }}
+      />
       <div className="import-nav">
         {confirmDelete ? (
           <>
@@ -276,25 +268,27 @@ function TrackRow({ t, track, allSpots, size, previewing, onListen, onSaved, onD
   );
 }
 
-/** Ajout d'une vidéo YouTube (MUSIC_SPEC.md § 3.3) : seul son identifiant est gardé ; elle est
- * lue par le lecteur officiel de YouTube, visible. Rien n'est téléchargé. */
-function YoutubeAdd({ t, onDone, onError }: { t: Translator; onDone: () => void; onError: (key: string) => void }) {
+/**
+ * Ajout d'un morceau SoundCloud (API officielle) : le bot relaie son flux audio. Désactivé tant que
+ * les clés SoundCloud ne sont pas fournies au bot (`SOUNDCLOUD_CLIENT_ID`, `SOUNDCLOUD_CLIENT_SECRET`).
+ */
+function SoundcloudAdd({ t, enabled, onDone, onError }: { t: Translator; enabled: boolean; onDone: () => void; onError: (key: string) => void }) {
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
   const [rights, setRights] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const blocker = !url.trim()
-    ? 'activity_ui__music_youtube_url'
-    : !title.trim()
-      ? 'activity__music_title_required'
+  const blocker = !enabled
+    ? 'activity__music_soundcloud_disabled'
+    : !url.trim()
+      ? 'activity_ui__music_soundcloud_url'
       : !rights
         ? 'activity__music_rights_required'
         : null;
   const add = async () => {
     setBusy(true);
     try {
-      await musicApi.youtube(url.trim(), title, rights);
+      await musicApi.soundcloud(url.trim(), title, rights);
       setUrl('');
       setTitle('');
       setRights(false);
@@ -307,23 +301,24 @@ function YoutubeAdd({ t, onDone, onError }: { t: Translator; onDone: () => void;
   };
 
   return (
-    <section className="music-upload">
-      <h3>{t('activity_ui__music_youtube_title')}</h3>
+    <section className={`music-upload${enabled ? '' : ' disabled'}`} aria-disabled={!enabled}>
+      <h3>{t('activity_ui__music_soundcloud_title')}</h3>
+      {!enabled && <p className="travel-message" role="note">{t('activity_ui__music_soundcloud_off')}</p>}
       <label>
-        {t('activity_ui__music_youtube_url')}
-        <input type="url" inputMode="url" placeholder="https://youtu.be/…" value={url} onChange={(e) => setUrl(e.target.value)} />
+        {t('activity_ui__music_soundcloud_url')}
+        <input type="url" inputMode="url" placeholder="https://soundcloud.com/…" value={url} disabled={!enabled} onChange={(e) => setUrl(e.target.value)} />
       </label>
       <label>
-        {t('activity_ui__music_track_title')}
-        <input type="text" maxLength={100} value={title} onChange={(e) => setTitle(e.target.value)} />
+        {t('activity_ui__music_soundcloud_track_title')}
+        <input type="text" maxLength={100} value={title} disabled={!enabled} onChange={(e) => setTitle(e.target.value)} />
       </label>
       <label className="music-rights">
-        <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} />
+        <input type="checkbox" checked={rights} disabled={!enabled} onChange={(e) => setRights(e.target.checked)} />
         {t('activity_ui__music_rights')}
       </label>
-      <p className="muted">{t('activity_ui__music_youtube_help')}</p>
+      <p className="muted">{t('activity_ui__music_soundcloud_help')}</p>
       <button type="button" disabled={!!blocker || busy} title={blocker ? t(blocker) : undefined} onClick={() => void add()}>
-        {t('activity_ui__music_youtube_add')}
+        {t('activity_ui__music_soundcloud_add')}
       </button>
     </section>
   );

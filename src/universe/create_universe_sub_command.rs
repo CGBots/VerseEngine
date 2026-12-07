@@ -41,10 +41,11 @@ use crate::utility::reply::reply;
 pub async fn create_universe(
     ctx: Context<'_>,
     universe_name: String,
-    setup_type: SetupType
+    setup_type: SetupType,
+    #[description = "Objet servant de monnaie (facultatif : il peut être défini plus tard)"] currency: Option<String>,
 ) -> Result<(), Error> {
     let Ok(_) = ctx.defer().await else { return Err("reply__reply_failed".into()) };
-    let result = _create_universe(&ctx, universe_name, setup_type).await;
+    let result = _create_universe(&ctx, universe_name, setup_type, currency).await;
     println!("{:?}", result);
     let Ok(_) = reply(ctx.clone(), result).await else { return Err("reply__reply_failed".into()) };
     Ok(())
@@ -73,10 +74,6 @@ pub async fn create_universe(
 ///
 /// # Errors
 /// The function may return errors in the following scenarios:
-/// - `create_universe__check_universe_limit_failed`:
-///   Failed to check the universe limit for the user.
-/// - `create_universe__universe_limit_reached`:
-///   User has reached the limit for creating universes.
 /// - `create_universe__get_server_failed`:
 ///   Failed to retrieve the server information.
 /// - `create_universe__already_exist_for_this_server`:
@@ -102,7 +99,8 @@ pub async fn create_universe(
 pub async fn _create_universe(
     ctx: &Context<'_>,
     universe_name: String,
-    setup_type: SetupType
+    setup_type: SetupType,
+    currency: Option<String>,
 ) -> Result<&'static str, Error> {
     let locale = ctx.locale().unwrap_or("fr").to_string();
     let mut provisioner = Provisioner::new(ctx.serenity_context().http.clone());
@@ -116,8 +114,16 @@ pub async fn _create_universe(
         fog: false,
     };
     match create_universe_service(&mut provisioner, new).await {
-        Ok(_) => {
+        Ok((universe, _)) => {
             provisioner.finish().await;
+            // Monnaie proposée à la création (SHOP_SPEC) : créée ici, ou plus tard.
+            if let Some(name) = currency.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+                let http = ctx.serenity_context().http.clone();
+                let choice = crate::shop::service::CurrencyChoice::Named(name);
+                if let Err(e) = crate::shop::service::set_currency(&http, universe.universe_id, ctx.author().id.get(), choice, &locale).await {
+                    let _ = crate::utility::reply::reply(*ctx, Err(e)).await;
+                }
+            }
             Ok("create_universe__universe_successfully_created")
         }
         // Erreurs de validation (rien n'a été créé) : leur propre message.

@@ -21,20 +21,6 @@ use crate::database::stats::Stat;
 use crate::database::travel::TravelGroup;
 use crate::discord::poise_structs::Error;
 
-pub static FREE_LIMIT_UNIVERSE: usize = 2;
-
-/// Nombre maximal de serveurs par univers. `None` : pas de limite.
-///
-/// Supprimée le 19/11/2026 (la répartition d'une carte importée peut demander beaucoup de
-/// serveurs, 60 lieux au plus par serveur). **À réintroduire plus tard comme fonctionnalité
-/// premium**, dans le dépôt privé : c'était 2 serveurs par univers.
-pub static MAX_SERVERS_PER_UNIVERSE: Option<usize> = None;
-
-/// Vrai si un univers qui a déjà `count` serveurs peut en recevoir un de plus.
-pub fn within_server_limit(count: u64, limit: Option<usize>) -> bool {
-    limit.is_none_or(|max| count < max as u64)
-}
-
 /// Represents a Universe entity with associated metadata.
 ///
 /// This struct is serializable and deserializable using Serde with custom field attributes.
@@ -88,6 +74,41 @@ pub struct Universe {
     /// créés avant : désactivé.
     #[serde(default)]
     pub fog_enabled: bool,
+
+    /// Vol (`docs/activity/THEFT_SPEC.md`) : délai d'opposition en secondes (0 ou plus, sans maximum). Absent
+    /// des univers créés avant : 24 h (les joueurs ne sont pas toujours connectés).
+    #[serde(default = "default_theft_delay_secs")]
+    pub theft_delay_secs: u64,
+
+    /// Vol : l'alerte du salon **mentionne** la victime (elle reçoit une notification Discord) au
+    /// lieu d'afficher seulement son nom. Réglage admin ; absent : nom seul.
+    #[serde(default)]
+    pub theft_ping_victim: bool,
+
+    /// Monnaie de l'univers (`docs/activity/SHOP_SPEC.md`) : un objet. Facultative tant
+    /// qu'aucun adminshop n'est placé ; une fois définie, elle peut changer mais jamais
+    /// redevenir absente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency_item_id: Option<ObjectId>,
+
+    /// Délai (secondes) avant une nouvelle tentative de voyage vers un lieu sans chemin connu,
+    /// après un essai infructueux (recherche de routes secrètes). Absent : 5 minutes.
+    #[serde(default = "default_travel_attempt_cooldown_secs")]
+    pub travel_attempt_cooldown_secs: u64,
+}
+
+/// Délai par défaut entre deux tentatives de voyage infructueuses.
+pub const DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS: u64 = 300;
+
+fn default_travel_attempt_cooldown_secs() -> u64 {
+    DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
+}
+
+/// Délai d'opposition d'un vol par défaut.
+pub const DEFAULT_THEFT_DELAY_SECS: u64 = 86_400;
+
+fn default_theft_delay_secs() -> u64 {
+    DEFAULT_THEFT_DELAY_SECS
 }
 
 impl Universe {
@@ -191,68 +212,6 @@ impl Universe {
             .unwrap().try_collect().await.unwrap()
     }
 
-    /// Asynchronously checks whether a user has reached the limit for creating universes.
-    ///
-    /// # Parameters
-    /// - `user_id`: The unique identifier of the user whose universe count needs to be checked.
-    ///
-    /// # Returns
-    /// - `Result<bool, Error>`:
-    ///    - `Ok(true)`: If the number of universes created by the user is within the allowed free limit.
-    ///    - `Ok(false)`: If the number of universes created by the user exceeds the allowed free limit.
-    ///    - `Err(Error)`: If there is an error during the database interaction.
-    ///
-    /// # Behavior
-    /// - Establishes a connection to the database using the globally initialized `DB_CLIENT`.
-    /// - Constructs a MongoDB filter to count documents in the `UNIVERSE_COLLECTION_NAME` where `creator_id` matches the given `user_id`.
-    /// - Compares the retrieved document count with `FREE_LIMIT_UNIVERSE`.
-    ///
-    /// # Panics
-    /// - This function will panic if the `DB_CLIENT` initialization fails. The `.unwrap()` call during the `connect_db` process assumes successful database connection.
-    ///
-    /// # Example usage
-    /// ```rust
-    /// use crate::check_universe_limit;
-    ///
-    /// #[tokio::main]
-    /// async fn main() {
-    ///     let user_id: u64 = 12345;
-    ///
-    ///     match check_universe_limit(user_id).await {
-    ///         Ok(true) => println!("User has not exceeded the free limit for universes."),
-    ///         Ok(false) => println!("User has exceeded the free limit for universes."),
-    ///         Err(e) => eprintln!("An error occurred: {}", e),
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// # Notes
-    /// - The function assumes that `DB_CLIENT`, `RPBOT_DB_NAME`, `UNIVERSE_COLLECTION_NAME`, and `FREE_LIMIT_UNIVERSE`
-    ///   are properly defined and accessible globally within the context of this application.
-    ///
-    /// # Dependencies
-    /// - This function depends on MongoDB's `count_documents` API.
-    /// - Assumes the application is using the `mongodb` crate and a MongoDB-compatible database.
-    pub async fn check_universe_limit(user_id: u64) -> Result<bool, Error> {
-        let db_client = get_db_client().await;
-        let filter = doc! { "creator_id": user_id.to_string() };
-        let result  = db_client
-            .database(VERSEENGINE_DB_NAME)
-            .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
-            .count_documents(filter)
-            .await;
-
-        println!("{:?}", result); //got Ok(0)
-
-        match result {
-            Ok(count) => Ok(count < FREE_LIMIT_UNIVERSE as u64),
-            Err(e) => {
-                log::error!("Error counting universes for user {}: {}", user_id, e);
-                Err(e.into())
-            }
-        }
-    }
-
     /// Asynchronously adds a server to the universe in the database.
     ///
     /// # Parameters
@@ -338,6 +297,10 @@ impl Universe {
             time_origin_timestamp: self.time_origin_timestamp.clone(),
             creation_timestamp: self.creation_timestamp.clone(),
             fog_enabled: self.fog_enabled,
+            theft_delay_secs: self.theft_delay_secs,
+                        theft_ping_victim: self.theft_ping_victim,
+            currency_item_id: self.currency_item_id,
+            travel_attempt_cooldown_secs: self.travel_attempt_cooldown_secs,
         }
     }
 
@@ -465,6 +428,26 @@ impl Universe {
             || roads_res.is_err() || characters_res.is_err() || travels_res.is_err() {
             return Err("universe_delete__failed".into());
         }
+        // Adminshops de l'univers.
+        if let Err(e) = db.collection::<mongodb::bson::Document>(crate::database::db_namespace::ADMIN_SHOPS_COLLECTION_NAME).delete_many(doc! {"universe_id": self.universe_id}).await {
+            tracing::warn!(error = %e, "universe: adminshops non supprimés");
+        }
+        // Navettes de l'univers : lignes et groupes à bord.
+        if let Err(e) = crate::database::shuttles::delete_universe(self.universe_id).await {
+            tracing::warn!(error = %e, "universe: navettes non supprimées");
+        }
+        // Actions d'objets et recharges.
+        if let Err(e) = crate::database::item_actions::delete_universe(self.universe_id).await {
+            tracing::warn!(error = %e, "universe: actions d'objets non supprimées");
+        }
+        // Salon « local » de chaque joueur.
+        if let Err(e) = crate::database::player_channels::delete_universe(self.universe_id).await {
+            tracing::warn!(error = %e, "universe: salons des joueurs non supprimés");
+        }
+        // Propriétés privées (présences, effractions).
+        if let Err(e) = crate::database::properties::delete_universe(self.universe_id).await {
+            tracing::warn!(error = %e, "universe: propriétés non supprimées");
+        }
         // Musique de l'univers : morceaux et fichiers.
         if let Err(e) = crate::database::music::delete_universe_music(self.universe_id).await {
             tracing::warn!(error = %e, "universe: musique non supprimée");
@@ -519,67 +502,7 @@ impl Universe {
             .await
     }
 
-    /// Asynchronously checks if the number of servers within a specified universe
-    /// has reached the predefined limit.
-    ///
-    /// # Parameters
-    /// - `self`: The instance of the struct containing the `universe_id` to be checked.
-    ///
-    /// # Returns
-    /// - `Ok(true)`: If the number of servers is below the specified free limit.
-    /// - `Ok(false)`: If the number of servers has reached or exceeded the specified free limit.
-    /// - `Err(&'static str)`: If there is a failure in querying the database, an error message is returned.
-    ///
-    /// # Errors
-    /// - Returns `"universe__check_server_limit_failed"` if there is an issue when attempting to query
-    ///   the database for the number of servers in the specified universe.
-    ///
-    /// # Database Connection
-    /// - This function establishes or uses an existing connection to the database (`db_client`).
-    /// - The database and collection names are defined by the constants `RPBOT_DB_NAME` and 
-    ///   `SERVER_COLLECTION_NAME`.
-    ///
-    /// # Notes
-    /// - The limit for the number of servers per universe is [`MAX_SERVERS_PER_UNIVERSE`] (none for now).
-    /// - This function clones the database client for use in querying.
-    ///
-    /// # Example
-    /// ```rust
-    /// let universe_checker = UniverseChecker { universe_id: "some_universe_id".to_string() };
-    /// match universe_checker.check_server_limit().await {
-    ///     Ok(is_within_limit) => {
-    ///         if is_within_limit {
-    ///             println!("Server limit not reached.");
-    ///         } else {
-    ///             println!("Server limit reached.");
-    ///         }
-    ///     }
-    ///     Err(error) => {
-    ///         eprintln!("Error checking server limit: {}", error);
-    ///     }
-    /// }
-    /// ```
-    pub async fn check_server_limit(self) -> Result<bool, &'static str> {
-        if MAX_SERVERS_PER_UNIVERSE.is_none() {
-            return Ok(true);
-        }
-        let db_client = get_db_client().await;
-        let filter = doc!{"universe_id": self.universe_id};
-        let servers_result_request = db_client
-            .database(VERSEENGINE_DB_NAME)
-            .collection::<Server>(SERVERS_COLLECTION_NAME)
-            .count_documents(filter)
-            .await;
-
-        match servers_result_request {
-            Ok(server_count) => {
-                Ok(within_server_limit(server_count, MAX_SERVERS_PER_UNIVERSE))
-            }
-            Err(e) => { println!("{:?}", e); return Err("universe__check_server_limit_failed".into()) }
-        }
-    }
-
-    pub async fn get_stats(self) -> mongodb::error::Result<Cursor<Stat>> {
+    pub async fn get_stats(&self) -> mongodb::error::Result<Cursor<Stat>> {
         let db_client = get_db_client().await;
         let filter = doc!{"universe_id": self.universe_id};
         db_client
@@ -784,13 +707,6 @@ mod test {
     //! Chaque test utilise des identifiants aléatoires et nettoie ce qu'il crée : ils peuvent
     //! tourner en parallèle et sur une base qui contient déjà des données.
 
-    #[test]
-    fn there_is_no_server_limit_for_now() {
-        assert_eq!(super::MAX_SERVERS_PER_UNIVERSE, None);
-        assert!(super::within_server_limit(1_000, None));
-        assert!(super::within_server_limit(1, Some(2)));
-        assert!(!super::within_server_limit(2, Some(2)));
-    }
     use crate::database::db_client::get_db_client;
     use crate::database::db_namespace::{SERVERS_COLLECTION_NAME, UNIVERSES_COLLECTION_NAME, VERSEENGINE_DB_NAME};
     use crate::database::server::Server;
@@ -812,7 +728,7 @@ mod test {
             creator_id,
             global_time_modifier: 100,
             time_origin_timestamp: now_ms(),
-            creation_timestamp: now_ms(), fog_enabled: false
+            creation_timestamp: now_ms(), fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
         };
         universe.insert_universe().await.expect("insert the test universe");
         universe.universe_id
@@ -899,6 +815,26 @@ mod test {
     }
 }
 
+/// Délai entre deux tentatives de voyage infructueuses.
+pub async fn set_travel_attempt_cooldown(universe_id: ObjectId, secs: u64) -> mongodb::error::Result<()> {
+    get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, doc! {"$set": {"travel_attempt_cooldown_secs": secs as i64}})
+        .await
+        .map(|_| ())
+}
+
+/// Désigne la monnaie de l'univers. Jamais d'effacement (SHOP_SPEC) : seulement un remplacement.
+pub async fn set_currency(universe_id: ObjectId, item_id: ObjectId) -> mongodb::error::Result<bool> {
+    let r = get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, doc! {"$set": {"currency_item_id": item_id}})
+        .await?;
+    Ok(r.matched_count > 0)
+}
+
 /// Active ou coupe le brouillard d'un univers (E8).
 pub async fn set_fog_enabled(universe_id: ObjectId, enabled: bool) -> mongodb::error::Result<()> {
     get_db_client()
@@ -906,6 +842,39 @@ pub async fn set_fog_enabled(universe_id: ObjectId, enabled: bool) -> mongodb::e
         .database(VERSEENGINE_DB_NAME)
         .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
         .update_one(doc! {"_id": universe_id}, doc! {"$set": {"fog_enabled": enabled}})
+        .await?;
+    Ok(())
+}
+
+/// Vol : mentionner (ping) la victime dans l'alerte du salon, ou seulement la nommer.
+pub async fn set_theft_ping(universe_id: ObjectId, ping: bool) -> mongodb::error::Result<()> {
+    get_db_client()
+        .await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, doc! {"$set": {"theft_ping_victim": ping}})
+        .await?;
+    Ok(())
+}
+
+/// Délai d'opposition du vol (borne vérifiée par l'appelant).
+pub async fn set_theft_delay(universe_id: ObjectId, delay_secs: u64) -> mongodb::error::Result<()> {
+    get_db_client()
+        .await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, doc! {"$set": {"theft_delay_secs": delay_secs as i64}})
+        .await?;
+    Ok(())
+}
+
+pub async fn set_time_settings(universe_id: ObjectId, time_modifier: u32, time_origin_ms: u128) -> mongodb::error::Result<()> {
+    // Mêmes formats que la sérialisation de `Universe` (`DisplayFromStr`).
+    get_db_client()
+        .await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, doc! {"$set": {"global_time_modifier": time_modifier.to_string(), "time_origin_timestamp": time_origin_ms.to_string()}})
         .await?;
     Ok(())
 }

@@ -28,6 +28,10 @@ services:
       DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
       DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
       ACTIVITY_SESSION_TTL_SECS: ${ACTIVITY_SESSION_TTL_SECS:-3600}
+      # Sauvegardes à chaud de toute la base (docs/activity/BACKUP_SPEC.md). Le conteneur est en
+      # lecture seule : le dossier doit être le volume `backups` ci-dessous. Retirer la ligne
+      # pour les désactiver.
+      BACKUP_DIR: /backups
     # Joignable uniquement depuis la machine hôte (Caddy) : jamais exposé directement.
     ports:
       - "127.0.0.1:8787:8787"
@@ -41,6 +45,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - backups:/backups
     cap_drop:
       - ALL
     security_opt:
@@ -87,3 +93,5 @@ services:
 volumes:
   mongo-data:
   mongo-keyfile:
+  # Archives mongodump. À copier aussi hors de la machine (voir DEPLOY.md, « Sauvegardes »).
+  backups:

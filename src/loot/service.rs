@@ -226,6 +226,11 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, locale: &str, 
         return match result {
             Ok(()) => {
                 session.commit_transaction().await?;
+                crate::audit::Audit::new(universe_id, "farm.start")
+                    .by_named(user_id, character.name.clone())
+                    .at_position_of(user_id)
+                    .detail_n("delay_secs", total_delay)
+                    .record();
                 Ok(FarmOutcome::Started { delay: total_delay, end_timestamp })
             }
             Err(e) => {
@@ -235,6 +240,8 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, locale: &str, 
         };
     }
 
+    // Objets réellement donnés, pour le journal.
+    let mut given: Vec<(ObjectId, String, u64)> = Vec::new();
     let result: Result<Vec<LootLine>, Error> = async {
         save_tables(&mut session, &to_save).await?;
         let mut lines = Vec::new();
@@ -245,6 +252,7 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, locale: &str, 
                         .await
                         .map_err(|e| eprintln!("Error adding item to inventory for character {}: {e:?}", character._id))
                         .ok();
+                    given.push((item._id, item_name.clone(), quantity));
                     lines.push(LootLine::Given { item_name, quantity, inventory_id });
                 }
                 Ok(None) => lines.push(LootLine::UnknownItem { item_name, quantity }),
@@ -260,6 +268,13 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, locale: &str, 
     match result {
         Ok(lines) => {
             session.commit_transaction().await?;
+            given
+                .iter()
+                .fold(crate::audit::Audit::new(universe_id, "farm.done").by_named(user_id, character.name.clone()).at_position_of(user_id), |a, (id, name, n)| {
+                    a.named_item(Some(*id), name.clone(), *n, Some(crate::audit::Dir::In))
+                })
+                .detail("instant", true)
+                .record();
             Ok(FarmOutcome::Looted(lines))
         }
         Err(e) => {

@@ -3,6 +3,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.css';
+import '../themes.css';
 import { loadTranslator, type Translator } from '../i18n';
 import { ImportWizard } from './ImportWizard';
 

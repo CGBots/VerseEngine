@@ -150,7 +150,7 @@ pub fn road_candidates(map: &AzgaarMap, burg_ids: &[u64], zone: &Zone, include_s
     let mut index: HashMap<NodeKey, usize> = HashMap::new();
     let mut coords: Vec<(f64, f64)> = vec![];
     let mut adj: Vec<Vec<Arc_>> = vec![];
-    let mut node = |p: &RoutePoint, index: &mut HashMap<NodeKey, usize>, coords: &mut Vec<(f64, f64)>, adj: &mut Vec<Vec<Arc_>>| -> usize {
+    let node = |p: &RoutePoint, index: &mut HashMap<NodeKey, usize>, coords: &mut Vec<(f64, f64)>, adj: &mut Vec<Vec<Arc_>>| -> usize {
         *index.entry(key(p)).or_insert_with(|| {
             coords.push((p.x, p.y));
             adj.push(vec![]);

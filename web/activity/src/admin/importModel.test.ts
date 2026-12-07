@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ImportPlan, ServerChoice, UploadedMap } from '../api';
-import { blocker, removalChoices, estimatedMinutes, initialChoices, missingServers, nameConfirmed, optionsForSlot, percent, planRequest, roadKey, setSlot, slotCount, summary, toggleSecret } from './importModel';
+import { blocker, editChoices, editLines, removalChoices, estimatedMinutes, initialChoices, missingServers, nameConfirmed, optionsForSlot, percent, planRequest, roadKey, setSlot, slotCount, summary, toggleSecret } from './importModel';
 
 const map = (over: Partial<UploadedMap> = {}): UploadedMap => ({
   name: 'Moria', version: '1.158', width: 100, height: 100, distance_unit: 'km', route_count: 1, burgs: [], terrain: null,
@@ -38,6 +38,34 @@ describe('import choices', () => {
     expect(r.servers).toEqual(['a', 'b']);
     expect(r.secret).toEqual([[1, 2]]);
     expect(r.attach).toEqual([]); // rattachements seulement en mode « créer en plus »
+  });
+});
+
+describe('map edit (MAP_EDIT_SPEC.md)', () => {
+  it('starts from the current secrets, in edit mode, without attachments', () => {
+    const zone: [number, number][] = [[0, 0], [10, 0], [10, 10]];
+    const c = editChoices(map({ has_universe: true, suggestions: [{ place_id: '10', place_name: 'Bree', status: 'exact', burgs: [3] }] }), [[7, 2], [3, 4]], zone);
+    expect(c.mode).toBe('edit');
+    expect(planRequest(c).zone).toEqual(zone);
+    expect([...c.secret].sort()).toEqual(['2-7', '3-4']);
+    expect(c.attach.size).toBe(0);
+    const r = planRequest(c);
+    expect(r.mode).toBe('edit');
+    expect(r.attach).toEqual([]);
+  });
+
+  it('lists only what changes', () => {
+    const lines = editLines({
+      created_places: ['F'], renamed_places: [{ from: 'B', to: 'Bourg-B' }], removed_places: [], out_of_zone_places: ['E'],
+      created_roads: [], updated_roads: [{ name: 'A – B', distance_from: 3, distance_to: 4, secret_from: false, secret_to: false }], removed_roads: ['A – C', 'B – C'],
+    });
+    expect(lines).toEqual([
+      { key: 'activity_ui__map_edit_created_places', count: 1 },
+      { key: 'activity_ui__map_edit_renamed_places', count: 1 },
+      { key: 'activity_ui__map_edit_out_of_zone_places', count: 1 },
+      { key: 'activity_ui__map_edit_updated_roads', count: 1 },
+      { key: 'activity_ui__map_edit_removed_roads', count: 2 },
+    ]);
   });
 });
 

@@ -13,7 +13,7 @@ Une Activité Discord (Embedded App SDK) lancée depuis un salon vocal d'un serv
 | c | Inventaire : consulter / utiliser / consommer / équiper / déséquiper | à faire (équipement = simple état, sans emplacement — D6) |
 | d | Mode admin : lieux, objets, validation des personnages, logs, carte des joueurs | à faire (décisions D3, D4, D9 prises) |
 
-Hors périmètre : abonnements (seulement l'emplacement du bouton), PNJ IA, tout élément « premium ».
+Hors périmètre : PNJ IA.
 
 ## 2. Constats sur le code existant (revérifiés le 18/11/2026 sur `main@a47fe8d`)
 
@@ -146,7 +146,7 @@ sdk.commands.authenticate({access_token})
 Règles :
 - **Le client secret et le token bot ne quittent jamais le serveur** ; lus depuis `DISCORD_CLIENT_SECRET` / `DISCORD_TOKEN`, jamais journalisés (`Debug` masqué).
 - **Le serveur ne croit jamais le client** sur l'identité, la guilde ou les droits : la guilde vient de l'API *activity-instances* de Discord (authentifiée par le bot), l'utilisateur de `/users/@me`, les droits des rôles du membre lus par le bot comparés à `Server.admin_role_id` / `moderator_role_id` (+ permission ADMINISTRATOR, comme `verify_moderator_permission`).
-- La session est liée à `(user_id, guild_id, universe_id, instance_id)`, expire après 1 h (renouvelée par un nouvel `authorize` silencieux, `prompt:"none"`). Stockée **hachée (SHA-256)** dans une table en mémoire ; seule l'empreinte est conservée.
+- La session est liée à `(user_id, guild_id, universe_id, instance_id)`, expire après 1 h (prolongée par le serveur tant que la WebSocket est ouverte, après revérification de la présence et des droits auprès de Discord ; sinon nouvel `authorize` silencieux, `prompt:"none"`). Stockée **hachée (SHA-256)** en mémoire et dans `activity_sessions` (relue au démarrage) ; seule l'empreinte est conservée.
 - Les droits admin sont **revérifiés** à chaque requête `/api/admin/*` (cache des rôles 30 s) pour qu'un retrait de rôle prenne effet vite.
 - Le scope OAuth demandé est minimal : `identify` (pas besoin de `guilds` : l'appartenance est vérifiée par le bot).
 - Le `access_token` Discord n'est pas conservé côté serveur au-delà de l'échange.
@@ -245,7 +245,7 @@ Procédure complète, vérifiée sur la documentation officielle : **[`DEPLOY.md
 - [x] Document d'architecture et questions
 - [x] Phase a — `src/activity/` : config (désactivée par défaut, secrets masqués), échange OAuth2 côté serveur, vérification instance → guilde → univers → membre → droits, sessions hachées, limitation de débit, `GET /api/me`, `GET /api/me/character`, WebSocket authentifié (battements), i18n servie par le bot, en-têtes de sécurité, front statique servi par axum
 - [x] Phase a — `Character.description` / `image_url` (optionnels) ; la description est copiée de l'embed à l'acceptation
-- [x] Phase a — front `web/activity` (Vite + React + TS) : auth SDK, menu gauche (portrait, description, statuts avec expiration, vitesse, position, compte à rebours), emplacement « Gérer mon abonnement », bascule admin visible seulement si le serveur l'autorise
+- [x] Phase a — front `web/activity` (Vite + React + TS) : auth SDK, menu gauche (portrait, description, statuts avec expiration, vitesse, position, compte à rebours), bascule admin visible seulement si le serveur l'autorise
 - [x] Logique pure phase b : placement MDS + stress majorization, parseur Azgaar JSON Full + rattachement par nom + heightmap, vue ETA
 - [x] Réseau routier Azgaar (somme à travers les bifurcations, routes maritimes optionnelles, longueurs déclarées, unités) et zone explorable (polygone, masque de terrain) — `map/network.rs`
 - [x] `Character.image` = référence de pièce jointe (D5) ; `Cargo.lock` versionné (D11)

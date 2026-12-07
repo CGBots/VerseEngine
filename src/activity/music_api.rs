@@ -2,8 +2,8 @@
 //!
 //! - `GET /api/music/here` : playlist de l'endroit où se trouve le joueur (lieu, ou route en voyage).
 //! - `GET /api/music/tracks/{id}` : fichier d'un morceau de l'univers de la session.
-//! - `/api/admin/music*` : bibliothèque, envoi d'un fichier, ajout d'une vidéo YouTube (identifiant
-//!   seul, rien n'est téléchargé), titre et assignations, suppression. Droits
+//! - `/api/admin/music*` : bibliothèque, envoi d'un fichier, ajout d'un morceau SoundCloud (désactivé
+//!   sans clés), titre et assignations, suppression. Droits
 //!   d'administrateur **revérifiés auprès de Discord** à chaque requête (jamais la session seule).
 
 use std::collections::HashSet;
@@ -62,20 +62,35 @@ pub struct TrackDto {
     pub id: String,
     pub title: String,
     pub duration_ms: u64,
-    /// `file` ou `youtube`.
+    /// `file` ou `soundcloud`.
     pub kind: &'static str,
+    /// Page du morceau (SoundCloud) : le titre affiché y renvoie.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_id: Option<String>,
+    pub link: Option<String>,
 }
 
 impl From<&MusicTrack> for TrackDto {
     fn from(t: &MusicTrack) -> Self {
-        let (kind, video_id) = match &t.origin {
+        let (kind, link) = match &t.origin {
             TrackOrigin::File => ("file", None),
-            TrackOrigin::Youtube { video_id } => ("youtube", Some(video_id.clone())),
+            TrackOrigin::Soundcloud { permalink_url, .. } => ("soundcloud", Some(permalink_url.clone())),
+            TrackOrigin::Removed => ("removed", None),
         };
-        Self { id: t.id.to_hex(), title: t.title.clone(), duration_ms: t.duration_ms, kind, video_id }
+        Self { id: t.id.to_hex(), title: t.title.clone(), duration_ms: t.duration_ms, kind, link }
     }
+}
+
+/// Morceaux jouables maintenant : sans clés SoundCloud, les morceaux SoundCloud sont retirés ; les
+/// morceaux d'un type retiré (anciennes vidéos YouTube) ne le sont jamais.
+pub fn playable_now(tracks: Vec<MusicTrack>, soundcloud: bool) -> Vec<MusicTrack> {
+    tracks
+        .into_iter()
+        .filter(|t| match t.origin {
+            TrackOrigin::File => true,
+            TrackOrigin::Soundcloud { .. } => soundcloud,
+            TrackOrigin::Removed => false,
+        })
+        .collect()
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -106,7 +121,7 @@ async fn here(Authed(s): Authed) -> ApiResult<Json<HereDto>> {
         return Ok(Json(HereDto { spot: None, tracks: vec![] }));
     };
     let spot = spot_of(&group.actual_space_type, group.actual_space_id);
-    let tracks = music::playlist(universe_id, spot).await?;
+    let tracks = playable_now(music::playlist(universe_id, spot).await?, crate::music::soundcloud::enabled());
     let spot = match spot {
         Spot::Place(id) => SpotDto::Place { id: id.to_string() },
         Spot::Road(id) => SpotDto::Road { id: id.to_string() },
@@ -139,9 +154,15 @@ pub const STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TICKETS: usize = 20_000;
 
 #[derive(Clone)]
+enum TicketSource {
+    File { file_id: ObjectId, mime: &'static str },
+    /// Morceau SoundCloud : flux relayé par le bot (`stream_soundcloud`).
+    Soundcloud { urn: String },
+}
+
+#[derive(Clone)]
 struct StreamTicket {
-    file_id: ObjectId,
-    mime: &'static str,
+    source: TicketSource,
     expires: u64,
 }
 
@@ -150,7 +171,7 @@ fn tickets() -> &'static Mutex<std::collections::HashMap<String, StreamTicket>> 
     T.get_or_init(Default::default)
 }
 
-fn new_ticket(file_id: ObjectId, mime: &'static str, now: u64) -> String {
+fn new_ticket(source: TicketSource, now: u64) -> String {
     use rand::Rng;
     let mut raw = [0u8; 24];
     rand::rng().fill_bytes(&mut raw);
@@ -162,7 +183,7 @@ fn new_ticket(file_id: ObjectId, mime: &'static str, now: u64) -> String {
             map.remove(&oldest);
         }
     }
-    map.insert(token.clone(), StreamTicket { file_id, mime, expires: now + STREAM_TICKET_SECS });
+    map.insert(token.clone(), StreamTicket { source, expires: now + STREAM_TICKET_SECS });
     token
 }
 
@@ -198,9 +219,17 @@ pub fn stream_range(header: Option<&str>, len: u64) -> Option<(u64, u64)> {
 /// Adresse de lecture en continu d'un morceau (mêmes droits que `GET /music/tracks/{id}`).
 async fn stream_ticket(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let track = music::get_track(s.universe()?, parse_id(&id)?).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+    let now = crate::activity::http::now_secs();
+    if let TrackOrigin::Soundcloud { urn, .. } = &track.origin {
+        if !crate::music::soundcloud::enabled() {
+            return Err(ApiError::not_found("activity__music_soundcloud_disabled"));
+        }
+        let token = new_ticket(TicketSource::Soundcloud { urn: urn.clone() }, now);
+        return Ok(Json(serde_json::json!({ "url": format!("/api/music/sc/{token}") })));
+    }
     let file_id = track.file_id.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let mime = served_mime(&track.mime).ok_or_else(ApiError::internal)?;
-    let token = new_ticket(file_id, mime, crate::activity::http::now_secs());
+    let token = new_ticket(TicketSource::File { file_id, mime }, now);
     Ok(Json(serde_json::json!({ "url": format!("/api/music/stream/{token}") })))
 }
 
@@ -208,7 +237,8 @@ async fn stream_file(Path(token): Path<String>, headers: axum::http::HeaderMap) 
     let now = crate::activity::http::now_secs();
     let ticket = tickets().lock().unwrap_or_else(|p| p.into_inner()).get(&token).filter(|t| t.expires > now).cloned();
     let ticket = ticket.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
-    let (len, chunk) = music::track_file_layout(ticket.file_id).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+    let TicketSource::File { file_id, mime } = ticket.source else { return Err(ApiError::not_found("activity__music_not_found")) };
+    let (len, chunk) = music::track_file_layout(file_id).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let asked = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let Some((start, end)) = stream_range(asked, len) else {
         let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
@@ -217,10 +247,10 @@ async fn stream_file(Path(token): Path<String>, headers: axum::http::HeaderMap) 
         }
         return Ok(res);
     };
-    let bytes = music::read_track_range(ticket.file_id, chunk, start, end).await?;
+    let bytes = music::read_track_range(file_id, chunk, start, end).await?;
     let mut res = (StatusCode::PARTIAL_CONTENT, bytes).into_response();
     let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ticket.mime));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
         h.insert(header::CONTENT_RANGE, v);
@@ -232,7 +262,7 @@ async fn stream_file(Path(token): Path<String>, headers: axum::http::HeaderMap) 
 
 async fn track_file(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Response> {
     let track = music::get_track(s.universe()?, parse_id(&id)?).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
-    // Une vidéo YouTube n'a pas de fichier : elle se lit chez YouTube.
+    // Un morceau SoundCloud n'a pas de fichier : il se lit par `/music/sc/{jeton}`.
     let file_id = track.file_id.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let mime = served_mime(&track.mime).ok_or_else(ApiError::internal)?;
     let bytes = music::read_track_file(file_id).await?;
@@ -266,6 +296,22 @@ fn check_write(state: &AppState, s: &Session) -> ApiResult<()> {
     state.write_limiter.check(&format!("user:{}", s.user_id)).map_err(ApiError::too_many)
 }
 
+/// Entrée du journal `music.*` : l'admin et le morceau (titre figé).
+fn audit(kind: &str, track: &MusicTrack, by: u64) -> crate::audit::Audit {
+    crate::audit::Audit::new(track.universe_id, kind)
+        .by(by)
+        .target("track", track.id.to_hex(), track.title.clone())
+        .detail(
+            "origin",
+            match track.origin {
+                TrackOrigin::File => "file",
+                TrackOrigin::Soundcloud { .. } => "soundcloud",
+                TrackOrigin::Removed => "removed",
+            },
+        )
+        .detail_n("duration_ms", track.duration_ms)
+}
+
 fn publish(state: &AppState, universe_id: ObjectId) {
     state.hub.publish(Event { kind: EventKind::MusicUpdated, universe_id: Some(universe_id), users: vec![] });
 }
@@ -276,12 +322,12 @@ pub struct AdminTrackDto {
     pub title: String,
     pub duration_ms: u64,
     pub bytes: u64,
-    /// `file` ou `youtube`.
+    /// `file` ou `soundcloud` (`removed` : ancien morceau YouTube, en attente de retrait).
     pub origin: &'static str,
     pub places: Vec<String>,
     pub roads: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_id: Option<String>,
+    pub link: Option<String>,
 }
 
 impl From<&MusicTrack> for AdminTrackDto {
@@ -293,13 +339,14 @@ impl From<&MusicTrack> for AdminTrackDto {
             bytes: t.bytes,
             origin: match t.origin {
                 TrackOrigin::File => "file",
-                TrackOrigin::Youtube { .. } => "youtube",
+                TrackOrigin::Soundcloud { .. } => "soundcloud",
+                TrackOrigin::Removed => "removed",
             },
             places: t.places.iter().map(u64::to_string).collect(),
             roads: t.roads.iter().map(u64::to_string).collect(),
-            video_id: match &t.origin {
-                TrackOrigin::File => None,
-                TrackOrigin::Youtube { video_id } => Some(video_id.clone()),
+            link: match &t.origin {
+                TrackOrigin::Soundcloud { permalink_url, .. } => Some(permalink_url.clone()),
+                _ => None,
             },
         }
     }
@@ -328,6 +375,8 @@ pub struct LibraryDto {
     pub max_file_bytes: usize,
     pub places: Vec<NamedDto>,
     pub roads: Vec<RoadNameDto>,
+    /// Clés SoundCloud fournies : l'ajout de morceaux SoundCloud est possible.
+    pub soundcloud_enabled: bool,
 }
 
 async fn library(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<LibraryDto>> {
@@ -351,6 +400,7 @@ async fn library(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<
         max_file_bytes: MAX_FILE_BYTES,
         places: place_dtos,
         roads: road_dtos,
+        soundcloud_enabled: crate::music::soundcloud::enabled(),
     }))
 }
 
@@ -383,6 +433,7 @@ async fn upload(State(state): State<AppState>, Authed(s): Authed, Query(q): Quer
     }
     let _slot = state.music_uploads.reserve(universe_id)?;
     let track = store_checked(universe_id, title, TrackOrigin::File, body.to_vec(), s.user_id).await?;
+    audit("music.add", &track, s.user_id).detail_n("bytes", track.bytes).record();
     publish(&state, universe_id);
     Ok(Json(AdminTrackDto::from(&track)))
 }
@@ -511,6 +562,7 @@ async fn upload_finish(State(state): State<AppState>, Authed(s): Authed, Query(q
         let _slot = slot;
         let outcome = match store_checked(universe_id, title, TrackOrigin::File, data, user).await {
             Ok(track) => {
+                audit("music.add", &track, user).detail_n("bytes", track.bytes).record();
                 publish(&state, universe_id);
                 FinishState::Done(serde_json::to_value(AdminTrackDto::from(&track)).unwrap_or_default())
             }
@@ -575,19 +627,32 @@ async fn update(State(state): State<AppState>, Authed(s): Authed, Path(id): Path
     let roads: HashSet<u64> = crate::database::road::get_roads_by_universe(universe_id).await?.try_collect::<Vec<_>>().await?.iter().map(|r| r.channel_id).collect();
     let place_ids = known_ids(&req.places, &places).ok_or_else(|| ApiError::bad_request("activity__music_unknown_spot"))?;
     let road_ids = known_ids(&req.roads, &roads).ok_or_else(|| ApiError::bad_request("activity__music_unknown_spot"))?;
+    let before = music::get_track(universe_id, id).await?;
     if !music::update_track(universe_id, id, &title, &place_ids, &road_ids).await? {
         return Err(ApiError::not_found("activity__music_not_found"));
     }
     publish(&state, universe_id);
     let track = music::get_track(universe_id, id).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+    let entry = audit("music.update", &track, s.user_id).detail_n("places", track.places.len() as u64).detail_n("roads", track.roads.len() as u64);
+    match before {
+        Some(b) => entry.change("title", b.title, track.title.clone()),
+        None => entry,
+    }
+    .record();
     Ok(Json(AdminTrackDto::from(&track)))
 }
 
 async fn remove(State(state): State<AppState>, Authed(s): Authed, Path(id): Path<String>) -> ApiResult<StatusCode> {
     check_write(&state, &s)?;
     let universe_id = require_music_admin(&state, &s).await?;
-    if !music::delete_track(universe_id, parse_id(&id)?).await? {
+    let id = parse_id(&id)?;
+    // Lu avant la suppression : le titre est figé dans le journal.
+    let before = music::get_track(universe_id, id).await?;
+    if !music::delete_track(universe_id, id).await? {
         return Err(ApiError::not_found("activity__music_not_found"));
+    }
+    if let Some(track) = &before {
+        audit("music.delete", track, s.user_id).record();
     }
     publish(&state, universe_id);
     Ok(StatusCode::NO_CONTENT)
@@ -595,28 +660,97 @@ async fn remove(State(state): State<AppState>, Authed(s): Authed, Path(id): Path
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct YoutubeRequest {
+pub struct SoundcloudRequest {
     url: String,
+    /// Titre affiché ; vide : celui du morceau sur SoundCloud.
+    #[serde(default)]
     title: String,
-    /// « J'ai les droits sur cette musique » : obligatoire.
+    /// « J'ai le droit de diffuser cette musique » : obligatoire.
     rights: bool,
 }
 
-/// Ajoute une vidéo YouTube : seul son identifiant est gardé ; l'activité la lit avec le lecteur
-/// officiel de YouTube, visible. Rien n'est téléchargé par le bot.
-async fn youtube_add(State(state): State<AppState>, Authed(s): Authed, Json(req): Json<YoutubeRequest>) -> ApiResult<Json<AdminTrackDto>> {
+/// Ajoute un morceau SoundCloud (API officielle) : seuls son identifiant et son lien sont gardés.
+/// Refusé tant que les clés SoundCloud ne sont pas fournies.
+async fn soundcloud_add(State(state): State<AppState>, Authed(s): Authed, Json(req): Json<SoundcloudRequest>) -> ApiResult<Json<AdminTrackDto>> {
     check_write(&state, &s)?;
     let universe_id = require_music_admin(&state, &s).await?;
+    if !crate::music::soundcloud::enabled() {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "activity__music_soundcloud_disabled"));
+    }
     if !req.rights {
         return Err(ApiError::bad_request("activity__music_rights_required"));
     }
-    let video_id = crate::music::youtube::video_id(&req.url).ok_or_else(|| ApiError::bad_request("activity__music_youtube_bad_url"))?;
-    let title = music::clean_title(&req.title).ok_or_else(|| ApiError::bad_request("activity__music_title_required"))?;
-    let track = music::insert_youtube_track(universe_id, title, video_id, s.user_id, true)
+    let url = crate::music::soundcloud::track_url(&req.url).ok_or_else(|| ApiError::bad_request("activity__music_soundcloud_bad_url"))?;
+    let info = crate::music::soundcloud::resolve(&url).await.map_err(|k| ApiError::new(StatusCode::BAD_GATEWAY, k))?;
+    let title = music::clean_title(&req.title).or_else(|| music::clean_title(&info.title)).ok_or_else(|| ApiError::bad_request("activity__music_title_required"))?;
+    let track = music::insert_soundcloud_track(universe_id, title, info.urn, info.permalink_url, info.duration_ms, s.user_id)
         .await
         .map_err(|e| crate::activity::http::service_error(&e))?;
+    audit("music.add", &track, s.user_id).record();
     publish(&state, universe_id);
     Ok(Json(AdminTrackDto::from(&track)))
+}
+
+/// Lectures SoundCloud relayées en même temps, au plus.
+const MAX_SOUNDCLOUD_STREAMS: usize = 64;
+
+fn soundcloud_streams() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SOUNDCLOUD_STREAMS)))
+}
+
+/// Flux d'un morceau SoundCloud : les segments de sa liste HLS enchaînés en un seul flux audio,
+/// que le lecteur de l'activité lit comme un fichier (Discord bloquerait les serveurs de
+/// SoundCloud). Une adresse de segment expirée fait relire la liste, une fois par segment.
+async fn stream_soundcloud(Path(token): Path<String>) -> ApiResult<Response> {
+    use crate::music::soundcloud::{playlist, segment, Segment};
+    let now = crate::activity::http::now_secs();
+    let ticket = tickets().lock().unwrap_or_else(|p| p.into_inner()).get(&token).filter(|t| t.expires > now).cloned();
+    let Some(StreamTicket { source: TicketSource::Soundcloud { urn }, .. }) = ticket else {
+        return Err(ApiError::not_found("activity__music_not_found"));
+    };
+    if !crate::music::soundcloud::enabled() {
+        return Err(ApiError::not_found("activity__music_soundcloud_disabled"));
+    }
+    let permit = soundcloud_streams().clone().try_acquire_owned().map_err(|_| ApiError::too_many(std::time::Duration::from_secs(10)))?;
+    let list = playlist(&urn).await.map_err(|k| ApiError::new(StatusCode::BAD_GATEWAY, k))?;
+    let mime = list.mime;
+    // État : liste courante, prochain segment (0 : initialisation si elle existe), relue ou non.
+    let stream = futures::stream::unfold((list, 0usize, false, Some(permit)), move |(mut list, i, mut refreshed, permit)| {
+        let urn = urn.clone();
+        async move {
+            permit.as_ref()?;
+            let parts: Vec<String> = list.init.iter().cloned().chain(list.segments.iter().cloned()).collect();
+            let url = parts.get(i)?.clone();
+            match segment(&url).await {
+                Segment::Ok(bytes) => Some((Ok::<_, std::io::Error>(bytes), (list, i + 1, false, permit))),
+                Segment::Expired if !refreshed => {
+                    // Adresses signées expirées (morceau long) : nouvelle liste, même position.
+                    let fresh = playlist(&urn).await.ok()?;
+                    if fresh.init.iter().count() + fresh.segments.len() != parts.len() {
+                        return None;
+                    }
+                    list = fresh;
+                    refreshed = true;
+                    let url = list.init.iter().cloned().chain(list.segments.iter().cloned()).nth(i)?;
+                    match segment(&url).await {
+                        Segment::Ok(bytes) => Some((Ok(bytes), (list, i + 1, refreshed, permit))),
+                        _ => None,
+                    }
+                }
+                _ => {
+                    tracing::warn!(urn, segment = i, "SoundCloud : segment illisible, fin du flux");
+                    None
+                }
+            }
+        }
+    });
+    let mut res = Response::new(axum::body::Body::from_stream(stream));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    Ok(res)
 }
 
 /// Routes de la musique. L'envoi d'un fichier a sa propre limite de taille.
@@ -630,7 +764,8 @@ pub fn routes() -> (Router<AppState>, Router<AppState>) {
         .route("/admin/music/upload/status", get(upload_status))
         .route("/admin/music", get(library))
         .route("/admin/music/{id}", put(update).delete(remove))
-        .route("/admin/music/youtube", post(youtube_add));
+        .route("/admin/music/soundcloud", post(soundcloud_add))
+        .route("/music/sc/{token}", get(stream_soundcloud));
     let upload = Router::new()
         .route("/admin/music/upload", post(upload))
         .route("/admin/music/upload/part", post(upload_part))
@@ -652,6 +787,20 @@ mod tests {
         assert_eq!(known_ids(&[], &known), Some(vec![]));
         assert_eq!(known_ids(&["12".into()], &known), None, "another universe's place");
         assert_eq!(known_ids(&["x".into()], &known), None);
+    }
+
+    #[test]
+    fn soundcloud_tracks_are_left_out_without_keys() {
+        let track = |origin: TrackOrigin| MusicTrack {
+            id: ObjectId::new(), universe_id: ObjectId::new(), title: "T".into(), origin, file_id: None, mime: String::new(),
+            duration_ms: 0, bytes: 0, places: vec![], roads: vec![], created_by: 1, created_at: mongodb::bson::DateTime::now(), rights_confirmed: true,
+        };
+        let sc = TrackOrigin::Soundcloud { urn: "soundcloud:tracks:1".into(), permalink_url: "https://soundcloud.com/a/b".into() };
+        let all = vec![track(TrackOrigin::File), track(sc.clone())];
+        assert_eq!(playable_now(all.clone(), false).len(), 1);
+        assert_eq!(playable_now(all.clone(), true).len(), 2);
+        let dto = TrackDto::from(&track(sc));
+        assert_eq!((dto.kind, dto.link.as_deref()), ("soundcloud", Some("https://soundcloud.com/a/b")));
     }
 
     #[test]
@@ -775,11 +924,13 @@ mod tests {
                 let (st, _, b) = call(&app, up(&admin, "Clip", true, fixture("video.mp4"))).await;
                 assert_eq!((st, json(&b)["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("activity__music_not_audio")));
 
-                // Vidéo YouTube : un lien qui n'en est pas un est refusé (après une pause : limite d'écriture).
+                // SoundCloud sans clés : refusé (après une pause : limite d'écriture).
                 tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-                let yt = |url: &str| Body::from(serde_json::json!({"url": url, "title": "Thème", "rights": true}).to_string());
-                let (st, _, b) = call(&app, req("POST", "/api/admin/music/youtube", &admin, yt("https://evil.example/watch?v=dQw4w9WgXcQ"), true)).await;
-                assert_eq!((st, json(&b)["error"].as_str()), (StatusCode::BAD_REQUEST, Some("activity__music_youtube_bad_url")));
+                if !crate::music::soundcloud::enabled() {
+                    let sc = Body::from(serde_json::json!({"url": "https://soundcloud.com/a/b", "title": "", "rights": true}).to_string());
+                    let (st, _, b) = call(&app, req("POST", "/api/admin/music/soundcloud", &admin, sc, true)).await;
+                    assert_eq!((st, json(&b)["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("activity__music_soundcloud_disabled")));
+                }
 
                 // Envoi accepté (après une pause : 3 écritures d'affilée au plus, puis 1 par seconde).
                 let pause = || tokio::time::sleep(std::time::Duration::from_millis(1100));
@@ -800,19 +951,6 @@ mod tests {
                 let (st, _, b) = call(&app, req("PUT", &format!("/api/admin/music/{id}"), &admin, body(vec![tavern.to_string()]), true)).await;
                 assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
 
-                // Une vidéo YouTube, assignée aussi à la taverne : seul son identifiant est gardé.
-                pause().await;
-                let (st, _, b) = call(&app, req("POST", "/api/admin/music/youtube", &admin, yt("https://youtu.be/dQw4w9WgXcQ?si=x"), true)).await;
-                assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-                let video = json(&b)["id"].as_str().unwrap().to_string();
-                assert_eq!(json(&b)["video_id"], "dQw4w9WgXcQ");
-                pause().await;
-                let assign = Body::from(serde_json::json!({"title": "Thème", "places": [tavern.to_string()], "roads": []}).to_string());
-                let (st, _, _) = call(&app, req("PUT", &format!("/api/admin/music/{video}"), &admin, assign, true)).await;
-                assert_eq!(st, StatusCode::OK);
-                let (st, _, _) = call(&app, req("GET", &format!("/api/music/tracks/{video}"), &player, Body::empty(), false)).await;
-                assert_eq!(st, StatusCode::NOT_FOUND, "a YouTube video has no file on our side");
-
                 // Le joueur, à la taverne, entend le morceau ; il peut le télécharger, pas un étranger.
                 let (st, _, b) = call(&app, req("GET", "/api/music/here", &player, Body::empty(), false)).await;
                 assert_eq!(st, StatusCode::OK);
@@ -821,9 +959,7 @@ mod tests {
                 let tracks = here["tracks"].as_array().unwrap();
                 let file = tracks.iter().find(|t| t["kind"] == "file").unwrap();
                 assert_eq!(file["id"], id.as_str());
-                assert!(file.get("video_id").is_none());
-                let yt_track = tracks.iter().find(|t| t["kind"] == "youtube").unwrap();
-                assert_eq!(yt_track["video_id"], "dQw4w9WgXcQ");
+                assert!(file.get("link").is_none());
                 let (st, h, b) = call(&app, req("GET", &format!("/api/music/tracks/{id}"), &player, Body::empty(), false)).await;
                 assert_eq!(st, StatusCode::OK);
                 assert_eq!(b, fixture("tone.ogg"));
@@ -841,11 +977,6 @@ mod tests {
                 assert_eq!(lib["places"].as_array().unwrap().len(), 2);
                 pause().await;
                 let (st, _, _) = call(&app, req("DELETE", &format!("/api/admin/music/{id}"), &admin, Body::empty(), false)).await;
-                assert_eq!(st, StatusCode::NO_CONTENT);
-                let (_, _, b) = call(&app, req("GET", "/api/music/here", &player, Body::empty(), false)).await;
-                assert_eq!(json(&b)["tracks"].as_array().unwrap().len(), 1, "only the video is left");
-                pause().await;
-                let (st, _, _) = call(&app, req("DELETE", &format!("/api/admin/music/{video}"), &admin, Body::empty(), false)).await;
                 assert_eq!(st, StatusCode::NO_CONTENT);
                 let (_, _, b) = call(&app, req("GET", "/api/music/here", &player, Body::empty(), false)).await;
                 assert_eq!(json(&b)["tracks"], serde_json::json!([]));

@@ -28,7 +28,7 @@ pub fn other_server(host_guild_id: u64, one: &Place, two: &Place) -> Option<Stri
 
 /// Crée la route entre `one` et `two`, son salon étant dans la catégorie `category_id` du serveur
 /// `host_guild_id`. `distance` est conservée telle quelle (I8).
-pub async fn provision_road(p: &mut Provisioner, host_guild_id: u64, category_id: u64, one: &Place, two: &Place, distance: u64, secret: bool) -> Result<Road, ProvisionError> {
+pub async fn provision_road(p: &mut Provisioner, host_guild_id: u64, category_id: u64, one: &Place, two: &Place, distance: u64, secret: bool, impassable: bool) -> Result<Road, ProvisionError> {
     let name = road_name(one, two);
     let channel = CreateChannel::new(name.clone())
         .kind(ChannelType::Text)
@@ -54,6 +54,8 @@ pub async fn provision_road(p: &mut Provisioner, host_guild_id: u64, category_id
         distance,
         secret,
         modifiers: vec![],
+        impassable,
+        crossing: None, wiki: Default::default(),
     };
     if let Err(e) = insert_in_transaction(&road).await {
         eprintln!("[provisioning] road {}: database: {e:?}", road.road_name);

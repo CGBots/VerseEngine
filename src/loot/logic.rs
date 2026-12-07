@@ -69,6 +69,8 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
 
     let mut inventory_ids = Vec::new();
     let mut given: Vec<(String, u64)> = Vec::new();
+    // Même butin avec les identifiants, pour le journal.
+    let mut given_ids: Vec<(mongodb::bson::oid::ObjectId, String, u64)> = Vec::new();
 
     let client = get_db_client().await;
     let mut session = client.start_session().await?;
@@ -88,6 +90,7 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
                 ).await?;
                 inventory_ids.push(format!("{}:{}:{}", inv_id.to_hex(), item_name, quantity));
                 given.push((item_name.clone(), quantity));
+                given_ids.push((item._id, item_name.clone(), quantity));
             }
         }
 
@@ -101,6 +104,13 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
     match result {
         Ok(_) => {
             session.commit_transaction().await?;
+            given_ids
+                .iter()
+                .fold(crate::audit::Audit::new(loot.universe_id, "farm.done").by_named(loot.user_id, character.name.clone()).at_position_of(loot.user_id), |a, (id, name, n)| {
+                    a.named_item(Some(*id), name.clone(), *n, Some(crate::audit::Dir::In))
+                })
+                .detail("late", is_late)
+                .record();
             // Avant l'évènement : l'activité relit l'état du farm et affiche ce butin.
             crate::activity::farm_results::record(loot.universe_id, loot.user_id, given, chrono::Utc::now().timestamp() as u64);
             crate::activity::events::notify_player(crate::activity::events::EventKind::FarmUpdated, loot.universe_id, loot.user_id);
@@ -111,7 +121,10 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
         }
     }
 
-    // Notifier l'utilisateur
+    // Notifier l'utilisateur (sauf s'il a l'activité ouverte : elle l'affiche déjà)
+    if crate::activity::online::is_online(loot.universe_id, loot.user_id) {
+        return Ok(());
+    }
     if let Some(http) = HTTP_CLIENT.lock().await.as_ref() {
         let universe_res = get_universe_by_id(loot.universe_id).await;
         let universe = match universe_res {
@@ -287,8 +300,10 @@ pub async fn stop_loot(universe_id: mongodb::bson::oid::ObjectId, user_id: u64) 
             removed_loot = Some(loot);
         }
     }
-    if removed_loot.is_some() {
+    if let Some(loot) = &removed_loot {
         crate::activity::events::notify_player(crate::activity::events::EventKind::FarmUpdated, universe_id, user_id);
+        // Le butin tiré est perdu : seul son volume est noté.
+        crate::audit::Audit::new(universe_id, "farm.stop").by(user_id).at_position_of(user_id).detail_n("lost_items", loot.items.len() as u64).record();
     }
 
     Ok(removed_loot)

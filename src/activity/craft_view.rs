@@ -41,12 +41,44 @@ pub struct ItemCardDto {
     pub usage: &'static str,
     pub effects: Vec<EffectDto>,
     pub quantity: u64,
+    /// La consommation demande de choisir un salon du lieu (effet `salon` sans nom).
+    pub needs_salon: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ItemActionDto {
+    pub item_id: String,
+    /// Fin de recharge en cours (secondes Unix).
+    pub cooldown_until: Option<u64>,
+    /// L'objet disparaît à l'usage.
+    pub consumed: bool,
+    /// L'usage demande de choisir un salon du lieu (effet `salon` sans nom).
+    pub needs_salon: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct InventoryDto {
     pub items: Vec<ItemCardDto>,
+    /// Objets utilisables sur quelqu'un (`docs/activity/ITEM_ACTION_SPEC.md`).
+    pub actions: Vec<ItemActionDto>,
+    /// Bourse : monnaie de l'univers et quantité détenue (0 compris). `None` sans monnaie définie.
+    pub purse: Option<PurseDto>,
     pub server_time: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct PurseDto {
+    pub item_id: String,
+    pub name: String,
+    pub amount: u64,
+}
+
+/// Bourse du personnage : la monnaie (si elle existe encore) et la somme de ses lignes d'inventaire.
+pub fn purse(currency: Option<ObjectId>, inventory: &[Inventory], items: &[Item]) -> Option<PurseDto> {
+    let id = currency?;
+    let item = items.iter().find(|i| i._id == id)?;
+    let amount = inventory.iter().filter(|l| l.item_id == id).map(|l| l.quantity).sum();
+    Some(PurseDto { item_id: id.to_hex(), name: item.item_name.clone(), amount })
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -172,7 +204,23 @@ fn modifier_type_name(t: &ModifierType) -> &'static str {
         ModifierType::Base => "base",
         ModifierType::Multiplier => "multiplier",
         ModifierType::Flats => "flat",
+        ModifierType::Set => "set",
     }
+}
+
+/// Effets d'un objet, statistiques nommées (cartes d'inventaire, rayons des boutiques). Un effet sur
+/// une statistique absente de `stat_names` (cachée aux joueurs) n'est pas montré.
+pub fn effect_dtos(item: &Item, stat_names: &HashMap<ObjectId, &str>) -> Vec<EffectDto> {
+    item.effects
+        .iter()
+        .filter_map(|e| {
+            Some(EffectDto {
+                stat: stat_names.get(&e.stat_id)?.to_string(),
+                value: stat_value_json(&e.value),
+                modifier_type: modifier_type_name(&e.modifier_type),
+            })
+        })
+        .collect()
 }
 
 /// Cartes de l'inventaire, triées par nom. Une ligne dont l'objet n'existe plus est ignorée.
@@ -191,16 +239,9 @@ pub fn inventory_cards(inventory: &[Inventory], items: &[Item], stats: &[Stat]) 
                 description: item.description.clone(),
                 secret: item.secret_informations.clone(),
                 usage: usage_name(&item.item_usage),
-                effects: item
-                    .effects
-                    .iter()
-                    .map(|e| EffectDto {
-                        stat: stat_names.get(&e.stat_id).map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
-                        value: stat_value_json(&e.value),
-                        modifier_type: modifier_type_name(&e.modifier_type),
-                    })
-                    .collect(),
+                effects: effect_dtos(item, &stat_names),
                 quantity: line.quantity,
+                needs_salon: crate::item::spot::needs_salon_choice(item.effects.iter().map(|m| &m.level)),
             })
         })
         .collect();
@@ -253,6 +294,23 @@ pub fn farm_view(loot: &PlayerLoot) -> FarmView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_purse_shows_zero_and_sums_lines() {
+        let coin = item("Ecu", ItemUsage::None);
+        let other = item("Pain", ItemUsage::Consumable);
+        let line = |id: ObjectId, q: u64| Inventory {
+            _id: None, universe_id: ObjectId::new(),
+            holder: crate::database::inventory::Holder { holder_type: crate::database::inventory::HolderType::Character, holder_id: ObjectId::new() },
+            item_id: id, quantity: q,
+        };
+        let items = vec![coin.clone(), other.clone()];
+        assert_eq!(purse(None, &[], &items), None, "no currency, no purse");
+        let p = purse(Some(coin._id), &[line(coin._id, 0)], &items).unwrap();
+        assert_eq!((p.name.as_str(), p.amount), ("Ecu", 0), "an empty purse is still shown");
+        assert_eq!(purse(Some(coin._id), &[line(coin._id, 3), line(other._id, 9), line(coin._id, 4)], &items).unwrap().amount, 7);
+        assert_eq!(purse(Some(ObjectId::new()), &[], &items), None, "a deleted currency item shows nothing");
+    }
     use crate::database::inventory::{Holder, HolderType};
     use crate::database::modifiers::{Modifier, ModifierLevel};
     use crate::database::stats::StatValue;
@@ -270,6 +328,7 @@ mod tests {
             wiki_post_id: None,
             inventory_id: None,
             inventory_size: 0,
+            value: 0,
         }
     }
 
@@ -309,6 +368,7 @@ mod tests {
             min: None,
             max: None,
             modifiers: vec![],
+            hidden: false,
         };
         let mut potion = item("Potion", ItemUsage::Consumable);
         potion.effects.push(Modifier {
@@ -321,10 +381,13 @@ mod tests {
         });
         let axe = item("hache", ItemUsage::Usable);
         let gone = ObjectId::new();
-        let cards = inventory_cards(&[line(potion._id, 3), line(axe._id, 1), line(gone, 2), line(axe._id, 0)], &[potion.clone(), axe], &[speed]);
+        let cards = inventory_cards(&[line(potion._id, 3), line(axe._id, 1), line(gone, 2), line(axe._id, 0)], &[potion.clone(), axe], &[speed.clone()]);
         assert_eq!(cards.iter().map(|c| (c.name.as_str(), c.usage, c.quantity)).collect::<Vec<_>>(), vec![("hache", "usable", 1), ("Potion", "consumable", 3)]);
         assert_eq!(cards[1].effects, vec![EffectDto { stat: "vitesse".into(), value: serde_json::json!(1.5), modifier_type: "multiplier" }]);
         assert_eq!(cards[1].description.as_deref(), Some("about Potion"));
+        let hidden = Stat { hidden: true, ..speed };
+        let cards = inventory_cards(&[line(potion._id, 3)], &[potion], &crate::database::stats::visible(vec![hidden]));
+        assert!(cards[0].effects.is_empty(), "effects on hidden stats are not shown");
     }
 
     #[test]

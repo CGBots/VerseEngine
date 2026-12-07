@@ -3,6 +3,7 @@
 //! - `POST /api/me/character_request` : envoie la fiche (nom, description, histoire, demande
 //!   particulière) dans le salon de création de personnage du serveur, déjà soumise. Les
 //!   modérateurs l'acceptent ou la refusent avec les boutons habituels (`/character_create`).
+//! - `POST /api/me/character/delete` : suppression définitive du personnage (`characters::deletion`).
 //! - `POST /api/me/spectator` : donne le rôle spectateur du serveur s'il est configuré.
 //! - `GET /api/spectator/players` : tous les groupes et leur position, pour la carte du
 //!   spectateur (dévoilée, sans brouillard, routes secrètes exclues : voir `http::map`).
@@ -92,11 +93,31 @@ async fn character_request(
             tracing::warn!(error = %e, "activity: fiche de personnage non envoyée");
             ApiError::upstream()
         })?;
+    cc::audit_sheet(Some(s.guild_id), "character.request", s.user_id, Some("activity"), &req.name).await;
     if let Some(log) = server.log_channel_id {
         let text = format!("{} {}", tr(cc::CREATE_CHARACTER_SUBMIT_NOTIFICATION), message.link());
         let _ = ChannelId::new(log.id).send_message(http.as_ref(), CreateMessage::new().content(text)).await;
     }
     Ok(Json(serde_json::json!({ "result": "activity__character_request_sent", "url": message.link() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRequest {
+    /// Nom du personnage, retapé par le joueur : seconde confirmation, vérifiée ici.
+    name: String,
+}
+
+async fn character_delete(
+    State(state): State<AppState>,
+    Authed(s): Authed,
+    body: Result<Json<DeleteRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req = json_body(body)?;
+    let _guard = crate::activity::http::ActionGuard::acquire(&state, s.user_id)?;
+    let http = bot_http(&state)?;
+    crate::characters::deletion::delete(Some(http), s.universe()?, s.user_id, &req.name).await.map_err(|e| crate::activity::http::service_error(&e))?;
+    Ok(Json(serde_json::json!({ "result": "character_delete__done" })))
 }
 
 async fn become_spectator(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
@@ -156,6 +177,7 @@ async fn players(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/me/character_request", post(character_request))
+        .route("/me/character/delete", post(character_delete))
         .route("/me/spectator", post(become_spectator))
         .route("/spectator/players", get(players))
 }

@@ -43,6 +43,8 @@ pub const MAX_ITEM_DESCRIPTION: usize = 4000;
 pub const MAX_ITEM_FIELD: usize = 1024;
 pub const MAX_IMAGE_URL: usize = 1000;
 pub const MAX_INVENTORY_SIZE: u64 = 10_000;
+/// Valeur maximale d'un objet (et d'un prix d'adminshop).
+pub const MAX_ITEM_VALUE: u64 = 1_000_000_000;
 
 /// Tout ce qui décrit un objet, sauf son nom.
 #[derive(Debug, Clone)]
@@ -54,6 +56,8 @@ pub struct ItemFields {
     pub inventory_size: u64,
     /// Effets, syntaxe du modal de `/item create` ; vide : aucun effet.
     pub effects_raw: String,
+    /// Valeur en monnaie de l'univers (`docs/activity/SHOP_SPEC.md`).
+    pub value: u64,
 }
 
 /// Que faire des posts wiki lors d'une modification (l'objet ne retient pas s'il est au wiki).
@@ -77,7 +81,7 @@ pub fn validate_fields(f: &ItemFields) -> Result<(), &'static str> {
     if len(&f.description) > MAX_ITEM_DESCRIPTION || len(&f.secret) > MAX_ITEM_FIELD || f.effects_raw.chars().count() > MAX_ITEM_FIELD {
         return Err("activity__invalid_request");
     }
-    if f.inventory_size > MAX_INVENTORY_SIZE {
+    if f.inventory_size > MAX_INVENTORY_SIZE || f.value > MAX_ITEM_VALUE {
         return Err("activity__invalid_request");
     }
     if let Some(url) = &f.image {
@@ -88,12 +92,21 @@ pub fn validate_fields(f: &ItemFields) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn level_word(level: &ModifierLevel) -> &'static str {
+pub fn level_word(level: &ModifierLevel) -> String {
     match level {
-        ModifierLevel::Player => "player",
-        ModifierLevel::Place => "place",
-        ModifierLevel::Area => "area",
-        ModifierLevel::Universe => "universe",
+        ModifierLevel::Player => "joueur".into(),
+        ModifierLevel::Place => "lieu".into(),
+        ModifierLevel::Area => "local".into(),
+        ModifierLevel::Universe => "univers".into(),
+        ModifierLevel::NamedPlace { place, remote } => format!("lieu \"{place}\"{}", if *remote { " distance" } else { "" }),
+        ModifierLevel::Salon { place, name, remote } => {
+            let target = match (place, name) {
+                (Some(p), Some(n)) => format!(" \"{p}/{n}\""),
+                (None, Some(n)) => format!(" \"{n}\""),
+                _ => String::new(),
+            };
+            format!("salon{target}{}", if *remote { " distance" } else { "" })
+        }
     }
 }
 
@@ -116,6 +129,11 @@ pub fn effects_text(effects: &[Modifier], stats: &[Stat]) -> String {
         .map(|m| {
             let value = number(&m.value);
             let value = match m.modifier_type {
+                ModifierType::Set => match &m.value {
+                    StatValue::Bool(b) => (if *b { "vrai" } else { "faux" }).to_string(),
+                    StatValue::String(t) => format!("=\"{t}\""),
+                    _ => format!("={value}"),
+                },
                 ModifierType::Multiplier => format!("x{value}"),
                 ModifierType::Flats => format!("{value} flat"),
                 // Un nombre négatif se lit seul ; « +-2 » serait lu aussi, mais moins lisible.
@@ -131,7 +149,7 @@ pub fn effects_text(effects: &[Modifier], stats: &[Stat]) -> String {
 }
 
 /// Embed d'un objet (réponse de `/item create`, post wiki).
-pub fn item_embed(name: &str, f: &ItemFields, locale: &str) -> CreateEmbed {
+pub fn item_embed(name: &str, f: &ItemFields, action: Option<&str>, locale: &str) -> CreateEmbed {
     let mut embed = CreateEmbed::new()
         .title(name)
         .description(f.description.clone().unwrap_or_default())
@@ -142,14 +160,59 @@ pub fn item_embed(name: &str, f: &ItemFields, locale: &str) -> CreateEmbed {
     if !f.effects_raw.is_empty() {
         embed = embed.field(get_by_locale(locale, "item_effects_title", None, None), f.effects_raw.clone(), false);
     }
+    if let Some(action) = action {
+        embed = embed.field(get_by_locale(locale, "item_action_title", None, None), action_field(action), false);
+    }
     embed
+}
+
+/// Texte d'une action dans un champ d'embed (1 024 caractères au plus).
+pub fn action_field(text: &str) -> String {
+    let body: String = text.chars().take(1000).collect();
+    let cut = if body.len() < text.len() { "\n…" } else { "" };
+    format!("```\n{body}{cut}\n```")
+}
+
+/// Action « utilisable sur quelqu'un » telle que les joueurs peuvent la voir : sans les effets sur
+/// les stats cachées, ni condition ou chance qui en citent une.
+pub fn public_action(a: &crate::item::action::ItemAction, stats: &[crate::database::stats::Stat]) -> String {
+    let hidden: Vec<&crate::database::stats::Stat> = stats.iter().filter(|s| s.hidden).collect();
+    let mut a = a.clone();
+    a.effects.retain(|e| !hidden.iter().any(|s| s._id == e.stat_id));
+    a.fail_effects.retain(|e| !hidden.iter().any(|s| s._id == e.stat_id));
+    let cites_hidden = |f: &Option<String>| f.as_ref().is_some_and(|t| hidden.iter().any(|s| t.contains(&s.name)));
+    if cites_hidden(&a.condition) {
+        a.condition = None;
+    }
+    if cites_hidden(&a.chance) {
+        a.chance = None;
+    }
+    crate::item::action::action_text(&a, stats)
+}
+
+/// Action publique d'un objet, s'il en a une.
+pub async fn public_action_text(universe_id: ObjectId, item_id: ObjectId) -> Option<String> {
+    let action = crate::database::item_actions::get(item_id).await.ok()??;
+    let stats = crate::stats_admin::service::stats_of(universe_id).await.ok()?;
+    Some(public_action(&action, &stats))
+}
+
+/// Ce que le wiki et la réponse publique montrent : sans les effets sur les statistiques cachées.
+async fn public_fields(universe_id: ObjectId, fields: &ItemFields, effects: &[Modifier]) -> Result<ItemFields, Error> {
+    let stats = crate::stats_admin::service::stats_of(universe_id).await?;
+    let shown = crate::database::stats::visible_modifiers(effects, &stats);
+    let mut out = fields.clone();
+    if shown.len() != effects.len() {
+        out.effects_raw = effects_text(&shown, &stats);
+    }
+    Ok(out)
 }
 
 async fn parse_effects(universe_id: ObjectId, raw: &str) -> Result<Vec<Modifier>, Error> {
     if raw.trim().is_empty() {
         return Ok(vec![]);
     }
-    EffectParser::parse(raw, universe_id, universe_id).await.map_err(Error::from)
+    EffectParser::parse(raw, universe_id, universe_id).await.map_err(|e| Error::from(e.to_string()))
 }
 
 async fn universe_servers(universe_id: ObjectId) -> Result<Vec<Server>, Error> {
@@ -220,10 +283,11 @@ pub async fn create_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
         secret_informations: fields.secret.clone(),
         inventory_id: None,
         inventory_size: fields.inventory_size,
+        value: fields.value,
     };
     item.clone().save().await.map_err(|_| "create_item__db_error")?;
 
-    let embed = item_embed(name, &fields, locale);
+    let embed = item_embed(name, &public_fields(universe_id, &fields, &item.effects).await?, None, locale);
     if into_wiki {
         for server in universe_servers(universe_id).await? {
             let Some(mut channel) = wiki_forum(ctx, &server).await else { continue };
@@ -243,10 +307,12 @@ pub async fn update_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: O
     item.secret_informations = fields.secret.clone();
     item.image = fields.image.clone();
     item.inventory_size = fields.inventory_size;
+    item.value = fields.value;
     item.clone().replace().await?;
 
     if wiki != WikiAction::Keep {
-        let embed = item_embed(&item.item_name, &fields, locale);
+        let action = public_action_text(universe_id, item._id).await;
+        let embed = item_embed(&item.item_name, &public_fields(universe_id, &fields, &item.effects).await?, action.as_deref(), locale);
         for server in universe_servers(universe_id).await? {
             let Some(mut forum) = wiki_forum(ctx, &server).await else { continue };
             let posts = item_posts(ctx, server.server_id, &forum, &item.item_name).await;
@@ -269,6 +335,38 @@ pub async fn update_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: O
     Ok(item)
 }
 
+/// Renomme un objet : son nom, les tables de loot qui le citent (entrées et texte) et le titre
+/// de ses posts wiki. Sert au renommage de la monnaie (`docs/activity/SHOP_SPEC.md`).
+pub async fn rename_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: ObjectId, new_name: &str) -> Result<Item, Error> {
+    let new_name = new_name.trim();
+    if !valid_item_name(new_name) {
+        return Err("create_item__invalid_name".into());
+    }
+    let mut item = get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item__not_found")?;
+    if item.item_name == new_name {
+        return Ok(item);
+    }
+    if get_item_by_name(universe_id, new_name).await?.is_some() {
+        return Err("create_item__already_exists".into());
+    }
+    let old_name = std::mem::replace(&mut item.item_name, new_name.to_string());
+    item.clone().replace().await?;
+
+    for mut table in crate::database::loot_tables::get_by_universe(universe_id).await? {
+        if crate::database::loot_tables::rename_in_entries(&mut table.entries, &old_name, new_name) {
+            table.raw_text = crate::loot_table::service::to_raw_text(&table.entries);
+            table.save_or_update().await?;
+        }
+    }
+    for server in universe_servers(universe_id).await? {
+        let Some(forum) = wiki_forum(ctx, &server).await else { continue };
+        for post in item_posts(ctx, server.server_id, &forum, &old_name).await {
+            let _ = post.id.edit_thread(ctx.http(), serenity::all::EditThread::new().name(new_name)).await;
+        }
+    }
+    Ok(item)
+}
+
 /// Objet supprimé et recettes qui l'utilisaient (conservées, mais incomplètes).
 #[derive(Debug)]
 pub struct DeletedItem {
@@ -286,6 +384,10 @@ pub async fn delete_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
     // 1. Récupérer l'item
     let item = get_item_by_name(universe_id, name).await?.ok_or("item_delete__not_found")?;
     let item_id = item._id;
+    // La monnaie ne se supprime pas (SHOP_SPEC) : on peut seulement en désigner une autre.
+    if universe.currency_item_id == Some(item_id) {
+        return Err("shop__currency_not_deletable".into());
+    }
 
     // 1.1 Identifier les recettes affectées (mais ne pas les supprimer)
     let db_client = crate::database::db_client::get_db_client().await;
@@ -339,6 +441,14 @@ pub async fn delete_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
         return Err("item_delete__critical_error".into());
     }
     session.commit_transaction().await?;
+    if let Err(e) = crate::database::item_actions::set(universe_id, item_id, None).await {
+        tracing::warn!(error = %e, "objet supprimé : action non retirée");
+    }
+    // Retiré des rayons des adminshops (hors transaction : un rayon qui le citerait encore
+    // l'ignore, l'objet étant introuvable).
+    if let Err(e) = crate::database::admin_shops::remove_item_everywhere(universe_id, item_id).await {
+        tracing::warn!(error = %e, "objet supprimé : rayons des adminshops non nettoyés");
+    }
 
     // 4. Messages privés, avec une concurrence limitée (limites de débit de Discord).
     let http = ctx.http();
@@ -377,7 +487,7 @@ mod tests {
     use super::*;
 
     fn fields() -> ItemFields {
-        ItemFields { usage: ItemUsage::None, description: None, secret: None, image: None, inventory_size: 0, effects_raw: String::new() }
+        ItemFields { usage: ItemUsage::None, description: None, secret: None, image: None, inventory_size: 0, effects_raw: String::new(), value: 0 }
     }
 
     #[test]
@@ -419,6 +529,7 @@ mod tests {
             min: None,
             max: None,
             modifiers: vec![],
+            hidden: false,
         };
         let (force, speed) = (stat("Force"), stat("Vitesse"));
         let m = |stat: &Stat, value: f64, t: ModifierType, end: Option<u64>, level: ModifierLevel| Modifier { stat_id: stat._id, value: StatValue::F64(value), modifier_type: t, end_timestamp: end, source: ObjectId::new(), level };
@@ -427,49 +538,45 @@ mod tests {
             m(&speed, 1.2, ModifierType::Multiplier, None, ModifierLevel::Place),
             m(&force, -2.0, ModifierType::Base, None, ModifierLevel::Universe),
             m(&force, 10.0, ModifierType::Flats, None, ModifierLevel::Area),
+            m(&force, 1.0, ModifierType::Base, None, ModifierLevel::Salon { place: None, name: None, remote: false }),
+            m(&force, 1.0, ModifierType::Base, None, ModifierLevel::Salon { place: Some("Carca".into()), name: Some("la forge".into()), remote: true }),
+            m(&force, 1.0, ModifierType::Base, None, ModifierLevel::NamedPlace { place: "Carca".into(), remote: false }),
         ];
         assert_eq!(
             effects_text(&effects, &[force.clone(), speed]),
-            "Force: +5 600s player\nVitesse: x1.2 place\nForce: -2 universe\nForce: 10 flat area"
+            "Force: +5 600s joueur\nVitesse: x1.2 lieu\nForce: -2 univers\nForce: 10 flat local\nForce: +1 salon\nForce: +1 salon \"Carca/la forge\" distance\nForce: +1 lieu \"Carca\""
         );
     }
 }
 
 /// Consomme un objet de l'inventaire du joueur et applique ses effets tout de suite.
 ///
-/// Effets « joueur » sur le personnage, « lieu » sur sa position (lieu ou route où se trouve son
-/// groupe), « zone » sur le salon central du lieu. Si le joueur voyage, la vitesse de son groupe
+/// Effets « joueur » sur le personnage ; « lieu », « local » et « salon » sur le lieu, le salon
+/// ou la route où se trouve son groupe (`spot.rs`). Si le joueur voyage, la vitesse de son groupe
 /// est recalculée aussitôt (`travel::logic::refresh_moving_group`). Craft et fouille ne dépendent
 /// pas des statistiques : rien à recalculer. Renvoie le nom de l'objet.
-pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId) -> Result<String, Error> {
+pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId, spot: crate::item::spot::UseSpot) -> Result<String, Error> {
     use crate::database::inventory::{HolderType, Inventory};
     use crate::database::modifiers::ModifierLevel;
-    use crate::database::travel::SpaceType;
     use crate::item::ItemUsage;
 
     let mut character = crate::database::characters::get_character_by_user_id(universe_id, user_id).await?.ok_or("consume__character_not_found")?;
+    // Pendant un échange ouvert, les objets offerts ne doivent pas disparaître.
+    crate::trade::service::ensure_not_trading(universe_id, user_id).await?;
+    crate::theft::service::ensure_not_stealing(universe_id, user_id).await?;
     let item = crate::database::items::get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("consume__item_not_found")?;
     if !matches!(item.item_usage, ItemUsage::Consumable) {
         return Err("consume__not_consumable".into());
     }
 
-    // Position du joueur : effets de lieu sur la route ou le lieu où se trouve son groupe.
-    let group = crate::database::travel::get_group_of_user(universe_id, user_id).await?;
-    let (mut road, mut place) = (None, None);
-    if let Some(g) = &group {
-        match g.actual_space_type {
-            SpaceType::Road => road = crate::database::road::get_road_by_channel_id(universe_id, g.actual_space_id).await?,
-            SpaceType::Place => place = crate::database::places::get_place_by_category_id(universe_id, g.actual_space_id).await?,
-        }
-    }
-    let area_channel = place.as_ref().and_then(|p| p.central_channel_id);
-    let mut area = match area_channel {
-        Some(c) => crate::database::areas::get_area_by_channel_id(universe_id, c).await?,
-        None => None,
-    };
+    // Position du joueur : effets de lieu, de salon ou de route (`spot.rs`).
+    let mut position = crate::item::spot::Position::locate(universe_id, user_id, spot).await?;
 
+    crate::stats_admin::service::add_effect_copies(&mut character, &item.effects).await?;
     let now = chrono::Utc::now().timestamp() as u64;
     let mut stats_changed = false;
+    // Effets sur tout l'univers : ajoutés à la statistique elle-même (comme une action d'objet).
+    let mut universe_mods: Vec<crate::database::modifiers::Modifier> = Vec::new();
     for modifier in &item.effects {
         let mut m = modifier.clone();
         m.source = item_id;
@@ -484,27 +591,13 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
                     stats_changed = true;
                 }
             }
-            ModifierLevel::Place => {
-                if let Some(r) = road.as_mut() {
-                    r.modifiers.push(m);
-                    stats_changed = true;
-                } else if let Some(p) = place.as_mut() {
-                    p.modifiers.push(m);
+            ModifierLevel::Place | ModifierLevel::Area | ModifierLevel::NamedPlace { .. } | ModifierLevel::Salon { .. } => {
+                let level = m.level.clone();
+                if position.push(&level, m).await? {
                     stats_changed = true;
                 }
             }
-            ModifierLevel::Area => {
-                if let Some(channel) = area_channel {
-                    if area.is_none() {
-                        area = Some(crate::database::areas::Area::new(universe_id, channel).await);
-                    }
-                    if let Some(a) = area.as_mut() {
-                        a.modifiers.push(m);
-                    }
-                }
-            }
-            // L'univers n'a pas de modificateurs.
-            ModifierLevel::Universe => {}
+            ModifierLevel::Universe => universe_mods.push(m),
         }
     }
 
@@ -516,14 +609,16 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
             return Err("consume__item_not_found".into());
         }
         character.update_with_session(&mut session).await?;
-        if let Some(r) = road {
-            r.update_with_optional_session(Some(&mut session)).await?;
-        }
-        if let Some(p) = place {
-            p.update_with_optional_session(Some(&mut session)).await?;
-        }
-        if let Some(a) = area {
-            a.update_with_session(&mut session).await?;
+        position.save(&mut session).await?;
+        let stats = client.database(crate::database::db_namespace::VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(crate::database::db_namespace::STATS_COLLECTION_NAME);
+        for m in &universe_mods {
+            let found = stats
+                .update_one(mongodb::bson::doc! {"_id": m.stat_id, "universe_id": universe_id}, mongodb::bson::doc! {"$push": {"modifiers": mongodb::bson::to_bson(m)?}})
+                .session(&mut session)
+                .await?;
+            if found.matched_count == 0 {
+                return Err("consume__item_not_found".into());
+            }
         }
         Ok(())
     }
@@ -536,11 +631,21 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
         }
     }
 
+    crate::audit::Audit::new(universe_id, "item.consume")
+        .by(user_id)
+        .at_position_of(user_id)
+        .named_item(Some(item_id), item.item_name.clone(), 1, Some(crate::audit::Dir::Out))
+        .detail_n("effects", item.effects.len() as u64)
+        .record();
+
     // Vitesse du groupe en route : recalculée maintenant, pas au prochain changement prévu.
     if stats_changed {
         if let Err(e) = crate::travel::logic::refresh_moving_group(user_id).await {
             tracing::warn!(user = user_id, error = %e, "objet consommé : vitesse du groupe non recalculée");
         }
+    }
+    if !universe_mods.is_empty() {
+        crate::travel::logic::refresh_moving_groups_of(universe_id).await;
     }
     Ok(item.item_name)
 }

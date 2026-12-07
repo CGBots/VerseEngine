@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MapView } from '../api';
-import { fitDistance, frameView, viewElevation, initialBox, lerpPoint, markerScale, placesBox, placesFrame, pointAlong, positionOnRoad, roadPath, roadProgress, SCENE_SIZE, smoothToward, splitAlong, terrainHeight, toScene, traveledAt } from './geometry';
+import { fitDistance, frameView, viewElevation, initialBox, lerpPoint, markerScale, placesBox, placesFrame, pointAlong, positionOnRoad, roadPath, roadProgress, SCENE_SIZE, SMOOTH_STEPS, smoothPath, smoothToward, splitAlong, terrainHeight, toScene, traveledAt } from './geometry';
 
 const map: MapView = {
   source: 'Computed',
@@ -101,8 +101,14 @@ describe('suivi du tracé des routes', () => {
     roads: [{ id: '10', name: 'r', from: '1', to: '2', distance_km: 100, secret: false, path: [[0, 250], [500, 100], [1000, 250]] }],
   };
   it("prend le tracé Azgaar, dans le sens du voyage", () => {
-    expect(roadPath(withPath, '1', '2')).toEqual([{ x: 0, y: 250 }, { x: 500, y: 100 }, { x: 1000, y: 250 }]);
-    expect(roadPath(withPath, '2', '1')).toEqual([{ x: 1000, y: 250 }, { x: 500, y: 100 }, { x: 0, y: 250 }]);
+    const forward = roadPath(withPath, '1', '2');
+    expect(forward[0]).toEqual({ x: 0, y: 250 });
+    expect(forward[SMOOTH_STEPS]).toEqual({ x: 500, y: 100 });
+    expect(forward[forward.length - 1]).toEqual({ x: 1000, y: 250 });
+    const back = roadPath(withPath, '2', '1');
+    expect(back[0]).toEqual({ x: 1000, y: 250 });
+    expect(back[SMOOTH_STEPS]).toEqual({ x: 500, y: 100 });
+    expect(back[back.length - 1]).toEqual({ x: 0, y: 250 });
   });
   it('raccorde le tracé aux lieux et se rabat sur la ligne droite', () => {
     const shifted: MapView = { ...withPath, roads: [{ ...withPath.roads[0], path: [[3, 249], [500, 100], [998, 251]] }] };
@@ -111,6 +117,30 @@ describe('suivi du tracé des routes', () => {
     expect(p[p.length - 1]).toEqual({ x: 1000, y: 250 });
     expect(roadPath(map, '1', '2')).toEqual([{ x: 0, y: 250 }, { x: 1000, y: 250 }]);
     expect(roadPath(map, '1', '99')).toEqual([]);
+  });
+});
+
+describe('smoothPath', () => {
+  it('garde droit un tracé de deux points', () => {
+    const line = [{ x: 0, y: 0 }, { x: 10, y: 0 }];
+    expect(smoothPath(line)).toEqual(line);
+  });
+  it('passe par chaque point d’origine et courbe entre eux sans dépasser', () => {
+    const pts = [{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 }, { x: 30, y: 10 }];
+    const s = smoothPath(pts, 4);
+    expect(s).toHaveLength(1 + 3 * 4);
+    pts.forEach((p, i) => {
+      expect(s[i * 4].x).toBeCloseTo(p.x);
+      expect(s[i * 4].y).toBeCloseTo(p.y);
+    });
+    // Entre deux points, la courbe s'écarte de la corde mais reste dans la boîte du tracé.
+    expect(Math.abs(s[2].x - s[2].y)).toBeGreaterThan(0.1);
+    for (const q of s) {
+      expect(q.x).toBeGreaterThanOrEqual(-0.5);
+      expect(q.x).toBeLessThanOrEqual(30.5);
+      expect(q.y).toBeGreaterThanOrEqual(-1.5);
+      expect(q.y).toBeLessThanOrEqual(11.5);
+    }
   });
 });
 

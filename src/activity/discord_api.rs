@@ -98,6 +98,61 @@ pub trait DiscordGateway: Send + Sync {
     fn guild_counts<'a>(&'a self, guild_id: u64) -> BoxFuture<'a, Result<GuildCounts, DiscordError>>;
 }
 
+/// Rôles d'un membre et rôles de son serveur, gardés au plus [`ROLES_TTL`] : chaque requête admin
+/// revérifie les droits, Discord n'est pas appelé à chaque fois. Les évènements Discord (rôle
+/// retiré, permissions changées, membre parti, nouveau propriétaire) vident aussitôt le cache
+/// ([`forget_member`], [`forget_guild`]) : un retrait de droits agit tout de suite ; le délai ne
+/// sert que de filet si un évènement se perdait.
+pub const ROLES_TTL: Duration = Duration::from_secs(30);
+
+static MEMBER_ROLES: std::sync::LazyLock<TtlCache<(u64, u64), Vec<u64>>> = std::sync::LazyLock::new(|| TtlCache::new(ROLES_TTL));
+/// (propriétaire, (id du rôle, permissions)) par serveur.
+static GUILD_ROLES: std::sync::LazyLock<TtlCache<u64, (u64, Vec<(u64, u64)>)>> = std::sync::LazyLock::new(|| TtlCache::new(ROLES_TTL));
+
+/// Rôles d'un membre changés, ou membre parti : relus chez Discord à la prochaine vérification.
+pub fn forget_member(guild_id: u64, user_id: u64) { MEMBER_ROLES.remove(&(guild_id, user_id)); }
+
+/// Rôles ou propriétaire d'un serveur changés : relus chez Discord à la prochaine vérification.
+pub fn forget_guild(guild_id: u64) { GUILD_ROLES.remove(&guild_id); }
+
+/// Petit cache à durée de vie fixe. Une valeur lue avant un oubli n'y entre pas après lui
+/// (génération), pour qu'une lecture lente ne rétablisse pas des droits retirés entre-temps.
+pub struct TtlCache<K, V> {
+    ttl: Duration,
+    entries: std::sync::Mutex<(u64, std::collections::HashMap<K, (std::time::Instant, V)>)>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlCache<K, V> {
+    pub fn new(ttl: Duration) -> Self { Self { ttl, entries: Default::default() } }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, std::collections::HashMap<K, (std::time::Instant, V)>)> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Valeur encore fraîche, ou la génération à rendre à [`TtlCache::put`] après la lecture.
+    pub fn get(&self, key: &K) -> Result<V, u64> {
+        let entries = self.lock();
+        entries.1.get(key).filter(|(at, _)| at.elapsed() < self.ttl).map(|(_, v)| v.clone()).ok_or(entries.0)
+    }
+
+    /// Garde `value`, sauf si un oubli a eu lieu depuis `generation`.
+    pub fn put(&self, generation: u64, key: K, value: V) {
+        let mut entries = self.lock();
+        if entries.0 != generation {
+            return;
+        }
+        let ttl = self.ttl;
+        entries.1.retain(|_, (at, _)| at.elapsed() < ttl);
+        entries.1.insert(key, (std::time::Instant::now(), value));
+    }
+
+    pub fn remove(&self, key: &K) {
+        let mut entries = self.lock();
+        entries.0 += 1;
+        entries.1.remove(key);
+    }
+}
+
 pub struct LiveDiscord {
     client: reqwest::Client,
     base: String,
@@ -196,19 +251,37 @@ impl DiscordGateway for LiveDiscord {
 
     fn member<'a>(&'a self, guild_id: u64, user_id: u64) -> BoxFuture<'a, Result<Option<MemberInfo>, DiscordError>> {
         Box::pin(async move {
-            let member = match self.bot_http.get_member(GuildId::new(guild_id), UserId::new(user_id)).await {
-                Ok(m) => m,
-                Err(serenity::Error::Http(serenity::all::HttpError::UnsuccessfulRequest(e))) if e.status_code.as_u16() == 404 => {
-                    return Ok(None)
+            let (guild, user) = (GuildId::new(guild_id), UserId::new(user_id));
+            // Ce qui manque est lu chez Discord, les deux lectures en parallèle.
+            let member = async {
+                match MEMBER_ROLES.get(&(guild_id, user_id)) {
+                    Ok(roles) => Ok(Some(roles)),
+                    Err(generation) => match self.bot_http.get_member(guild, user).await {
+                        Ok(m) => {
+                            let roles: Vec<u64> = m.roles.iter().map(|r| r.get()).collect();
+                            MEMBER_ROLES.put(generation, (guild_id, user_id), roles.clone());
+                            Ok(Some(roles))
+                        }
+                        Err(serenity::Error::Http(serenity::all::HttpError::UnsuccessfulRequest(e))) if e.status_code.as_u16() == 404 => Ok(None),
+                        Err(e) => Err(upstream(e)),
+                    },
                 }
-                Err(e) => return Err(upstream(e)),
             };
-            let guild = self.bot_http.get_guild(GuildId::new(guild_id)).await.map_err(upstream)?;
-            Ok(Some(MemberInfo {
-                roles: member.roles.iter().map(|r| r.get()).collect(),
-                guild_owner_id: guild.owner_id.get(),
-                guild_roles: guild.roles.values().map(|r| (r.id.get(), r.permissions.bits())).collect(),
-            }))
+            let server = async {
+                match GUILD_ROLES.get(&guild_id) {
+                    Ok(v) => Ok(v),
+                    Err(generation) => {
+                        let g = self.bot_http.get_guild(guild).await.map_err(upstream)?;
+                        let v = (g.owner_id.get(), g.roles.values().map(|r| (r.id.get(), r.permissions.bits())).collect::<Vec<_>>());
+                        GUILD_ROLES.put(generation, guild_id, v.clone());
+                        Ok(v)
+                    }
+                }
+            };
+            let (member, server) = tokio::join!(member, server);
+            let Some(roles) = member? else { return Ok(None) };
+            let (guild_owner_id, guild_roles) = server?;
+            Ok(Some(MemberInfo { roles, guild_owner_id, guild_roles }))
         })
     }
 
@@ -240,5 +313,32 @@ impl DiscordGateway for LiveDiscord {
             let roles = self.bot_http.get_guild_roles(GuildId::new(guild_id)).await.map_err(upstream)?.len() as u32;
             Ok(GuildCounts { channels, roles })
         })
+    }
+}
+
+#[cfg(test)]
+mod ttl_tests {
+    use super::*;
+
+    #[test]
+    fn entries_expire_after_their_ttl() {
+        let fresh = TtlCache::new(Duration::from_secs(60));
+        fresh.put(fresh.get(&1).unwrap_err(), 1, "a");
+        assert_eq!(fresh.get(&1), Ok("a"));
+        assert!(fresh.get(&2).is_err());
+        let stale = TtlCache::new(Duration::ZERO);
+        stale.put(0, 1, "a");
+        assert!(stale.get(&1).is_err());
+    }
+
+    #[test]
+    fn a_read_started_before_a_forget_is_not_kept() {
+        let cache = TtlCache::new(Duration::from_secs(60));
+        let generation = cache.get(&1).unwrap_err();
+        cache.remove(&1); // droits changés pendant la lecture chez Discord
+        cache.put(generation, 1, "admin");
+        assert!(cache.get(&1).is_err());
+        cache.remove(&1);
+        assert!(cache.get(&1).is_err());
     }
 }

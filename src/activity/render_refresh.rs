@@ -49,7 +49,8 @@ pub fn refreshed_map(stored: &UniverseMap, map: &AzgaarMap, now: u64) -> Result<
     let style = map.style.clone().ok_or("activity__render_no_style")?;
     let zone: Vec<[f64; 2]> = stored.zone.as_ref().map(|z| z.polygon.clone()).unwrap_or_default();
     let mut out = stored.clone();
-    out.style = Some(crate::activity::import_exec::hide_outside_zone(style, &zone, map.width, map.height));
+    // Mêmes informations gardées qu'à l'import.
+    out.style = Some(crate::database::universe_maps::strip_style(crate::activity::import_exec::hide_outside_zone(style, &zone, map.width, map.height), stored.kept));
     if let Some(t) = crate::activity::map::azgaar::resample_terrain(map, crate::activity::map::azgaar::MAX_TERRAIN_SIDE) {
         out.terrain = Some(MapTerrain { cols: t.cols as u32, rows: t.rows as u32, heights: t.heights.iter().map(|&h| ((h.min(100) as u32 * 255) / 100) as u8).collect() });
     }
@@ -71,6 +72,11 @@ async fn render_route(State(state): State<AppState>, Authed(s): Authed) -> ApiRe
     let vector = refreshed.style.as_ref().is_some_and(|st| st.pack.is_some());
     crate::database::universe_maps::save_universe_map(&refreshed).await?;
     state.import_drafts.remove(s.guild_id, s.user_id);
+    crate::audit::Audit::new(universe.universe_id, "map.render")
+        .by(s.user_id)
+        .detail("map", draft.map.name.clone().unwrap_or_default().chars().take(100).collect::<String>())
+        .detail("vector", vector)
+        .record();
     // La sauvegarde renvoyée est gardée (c'est la bonne : vérifiée ci-dessus) et envoyée au créateur.
     if let Some(bytes) = draft.source.clone() {
         tokio::spawn(crate::activity::map_source::keep_and_send(state.bot_http.clone(), universe.universe_id, bytes.to_vec(), draft.map.name.clone(), s.user_id, s.locale));
@@ -96,8 +102,7 @@ mod tests {
             id: ObjectId::new(), universe_id: ObjectId::new(), source: MapSource::Azgaar, width: 1000.0, height: 500.0,
             positions: vec![pos(1, 3, 100.0, 100.0), pos(2, 7, 400.0, 250.0)], terrain: None,
             zone: Some(MapZone { polygon: vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]], outside: OutsideZone::Grey }),
-            graph_hash: None, road_paths: vec![], background: None, style: None, updated_at: 1,
-        }
+            graph_hash: None, road_paths: vec![], background: None, style: None, updated_at: 1, kept: Default::default() }
     }
 
     fn azgaar(burgs: &[(u64, f64, f64)], width: f64) -> AzgaarMap {

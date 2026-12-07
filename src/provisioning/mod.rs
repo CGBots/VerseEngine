@@ -15,6 +15,7 @@
 //!   environ 6 h ; les créations sont espacées d'au moins [`ROLE_CREATION_INTERVAL`].
 
 pub mod place;
+pub mod rename;
 pub mod road;
 pub mod server_setup;
 pub mod universe;
@@ -34,6 +35,19 @@ use tokio::time::Instant;
 
 use crate::database::db_client::get_db_client;
 use crate::database::db_namespace::{PLACES_COLLECTION_NAME, PROVISIONING_JOBS_COLLECTION_NAME, ROADS_COLLECTION_NAME, SERVERS_COLLECTION_NAME, STATS_COLLECTION_NAME, UNIVERSES_COLLECTION_NAME, VERSEENGINE_DB_NAME};
+
+/// Collections du monde d'un univers créé par une tâche, supprimées avec lui au retour en arrière.
+pub fn universe_world_collections() -> [&'static str; 7] {
+    [
+        crate::database::db_namespace::ITEM_COLLECTION_NAME,
+        crate::database::db_namespace::ITEM_ACTIONS_COLLECTION_NAME,
+        crate::database::recipe::RECIPE_COLLECTION_NAME,
+        crate::database::db_namespace::LOOT_TABLES_COLLECTION_NAME,
+        crate::database::db_namespace::ADMIN_SHOPS_COLLECTION_NAME,
+        crate::database::db_namespace::AREAS_COLLECTION_NAME,
+        crate::database::db_namespace::UNIVERSE_MAPS_COLLECTION_NAME,
+    ]
+}
 
 /// Intervalle minimal entre deux créations de rôles (Q8).
 pub const ROLE_CREATION_INTERVAL: Duration = Duration::from_millis(1500);
@@ -71,6 +85,9 @@ pub enum Phase {
     Waiting,
     /// Import : suppression des anciens lieux et routes sur Discord (après le point de non-retour).
     Deleting,
+    /// Édition de la carte : renommage des lieux et de leurs routes sur Discord (après le point
+    /// de non-retour).
+    Renaming,
     RollingBack,
     Done,
     RolledBack,
@@ -213,6 +230,7 @@ impl Provisioner {
         self.job_id
     }
 
+    #[cfg(test)] // seulement utilisé par les tests
     pub fn created(&self) -> &[Created] {
         &self.created
     }
@@ -357,7 +375,13 @@ async fn rollback_entries(http: &Http, created: &[Created], progress: Option<&wa
                 let u = db.collection::<mongodb::bson::Document>(UNIVERSES_COLLECTION_NAME).delete_one(doc! {"_id": universe_id}).await.is_ok();
                 let s = db.collection::<mongodb::bson::Document>(SERVERS_COLLECTION_NAME).delete_many(doc! {"universe_id": universe_id}).await.is_ok();
                 let st = db.collection::<mongodb::bson::Document>(STATS_COLLECTION_NAME).delete_many(doc! {"universe_id": universe_id}).await.is_ok();
-                u && s && st
+                // Monde d'un fichier d'univers (EXPORT_SPEC.md) ou carte, écrits dans la
+                // transaction finale : présents seulement si le bot s'est arrêté juste après.
+                let mut world = true;
+                for coll in universe_world_collections() {
+                    world &= db.collection::<mongodb::bson::Document>(coll).delete_many(doc! {"universe_id": universe_id}).await.is_ok();
+                }
+                u && s && st && world
             }
             Created::ServerDoc { guild_id } => db.collection::<mongodb::bson::Document>(SERVERS_COLLECTION_NAME).delete_one(doc! {"server_id": guild_id.to_string()}).await.is_ok(),
             Created::Channel { channel_id } => match ChannelId::new(*channel_id).delete(http).await {
@@ -516,7 +540,7 @@ mod tests {
                 assert_eq!(p.created().len(), 4, "role, category, channel, document");
 
                 // Catégorie invalide : le salon de la route ne peut pas être créé.
-                let err = provision_road(&mut p, guild, central, &place, &place, 3, false).await.expect_err("an invalid category");
+                let err = provision_road(&mut p, guild, central, &place, &place, 3, false, false).await.expect_err("an invalid category");
                 assert_eq!(err.key, "create_road__create_channel_failed");
                 assert!(err.left_over.is_empty(), "everything is deleted: {:?}", err.left_over);
                 assert!(!exists_channel(&http, central).await);

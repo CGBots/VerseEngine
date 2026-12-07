@@ -23,7 +23,6 @@ use futures::TryStreamExt;
 use mongodb::bson::{doc, oid::ObjectId};
 use serde::{Deserialize, Serialize};
 
-use crate::activity::admin_import::access_on;
 use crate::activity::craft_view::{usage_name, EffectDto};
 use crate::activity::error::{ApiError, ApiResult};
 use crate::activity::events::{Event, EventKind};
@@ -71,15 +70,16 @@ pub fn allowed(need: Need, access: AccessLevel) -> bool {
 
 /// Vérifie les droits d'après Discord et la base ; renvoie l'univers de la session et le niveau
 /// d'accès recalculé. Le serveur doit toujours être relié à l'univers de la session.
-async fn require(state: &AppState, s: &Session, need: Need) -> ApiResult<(ObjectId, AccessLevel)> {
+pub(crate) async fn require(state: &AppState, s: &Session, need: Need) -> ApiResult<(ObjectId, AccessLevel)> {
     let universe_id = s.universe()?;
-    let server = crate::database::server::get_server_by_id(s.guild_id).await?;
+    // Le serveur (base) et les rôles du membre (Discord) se lisent en parallèle.
+    let (server, member) = tokio::join!(crate::database::server::get_server_by_id(s.guild_id), state.discord.member(s.guild_id, s.user_id));
+    let server = server?;
     if server.as_ref().map(|sv| sv.universe_id) != Some(universe_id) {
         return Err(ApiError::forbidden("activity__admin_forbidden"));
     }
-    let access = access_on(state.discord.as_ref(), s.guild_id, s.user_id, server.as_ref())
-        .await?
-        .ok_or_else(|| ApiError::forbidden("activity__not_a_member"))?;
+    let member = member.map_err(|_| ApiError::upstream())?.ok_or_else(|| ApiError::forbidden("activity__not_a_member"))?;
+    let access = crate::activity::admin_import::member_level(s.guild_id, s.user_id, &member, server.as_ref());
     if !allowed(need, access) {
         return Err(ApiError::forbidden("activity__admin_forbidden"));
     }
@@ -171,9 +171,11 @@ pub(crate) async fn groups_of(universe_id: ObjectId) -> mongodb::error::Result<V
 
 async fn list_players(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     let (universe_id, _) = require(&state, &s, Need::View).await?;
-    let places = crate::teleport::service::all_places(universe_id).await?;
-    let roads: Vec<Road> = crate::database::road::get_roads_by_universe(universe_id).await?.try_collect().await?;
-    let players = player_rows(&characters_of(universe_id).await?, &groups_of(universe_id).await?, &places, &roads);
+    let roads = async { crate::database::road::get_roads_by_universe(universe_id).await?.try_collect::<Vec<Road>>().await };
+    let (places, roads, characters, groups) =
+        tokio::join!(crate::teleport::service::all_places(universe_id), roads, characters_of(universe_id), groups_of(universe_id));
+    let places = places?;
+    let players = player_rows(&characters?, &groups?, &places, &roads?);
     let mut choices: Vec<PlaceChoice> = places.iter().map(|p| PlaceChoice { id: p.category_id.to_string(), name: p.name.clone() }).collect();
     choices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(Json(serde_json::json!({ "players": players, "places": choices, "server_time": now_secs() })))
@@ -226,7 +228,7 @@ async fn teleport(
     // Seuls les joueurs de cet univers (un personnage) : l'admin ne choisit que dans la liste.
     let players: HashSet<u64> = characters_of(universe_id).await?.into_iter().map(|c| c.user_id).collect();
     let (known, unknown): (Vec<u64>, Vec<u64>) = targets.iter().partition(|id| players.contains(id));
-    let outcomes = crate::teleport::service::teleport_players(&http, universe_id, &known, dest).await;
+    let outcomes = crate::teleport::service::teleport_players(&http, universe_id, s.user_id, &known, dest).await;
     let mut results: Vec<TeleportResult> = outcomes
         .into_iter()
         .map(|o| match o.result {
@@ -257,9 +259,12 @@ struct AdminItemDto {
     /// Effets dans la syntaxe de `/item create` (champ éditable).
     effects_text: String,
     effects: Vec<EffectDto>,
+    value: u64,
+    /// Action sur une cible (`docs/activity/ITEM_ACTION_SPEC.md`) ; vide : aucune.
+    action_text: String,
 }
 
-fn item_dto(item: &Item, stats: &[Stat]) -> AdminItemDto {
+fn item_dto(item: &Item, stats: &[Stat], action: Option<&crate::item::action::ItemAction>) -> AdminItemDto {
     // Mêmes effets affichés que les cartes d'inventaire du joueur.
     let card = crate::activity::craft_view::inventory_cards(
         &[crate::database::inventory::Inventory {
@@ -282,6 +287,8 @@ fn item_dto(item: &Item, stats: &[Stat]) -> AdminItemDto {
         inventory_size: item.inventory_size,
         effects_text: effects_text(&item.effects, stats),
         effects: card.into_iter().next().map(|c| c.effects).unwrap_or_default(),
+        value: item.value,
+        action_text: crate::item::action_service::text_of(action, stats),
     }
 }
 
@@ -292,12 +299,29 @@ async fn universe_stats(universe_id: ObjectId) -> ApiResult<Vec<Stat>> {
 
 async fn list_items(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     let (universe_id, access) = require(&state, &s, Need::View).await?;
-    let stats = universe_stats(universe_id).await?;
-    let mut items = get_items_by_universe(universe_id).await?;
+    // Lectures indépendantes : en parallèle.
+    let (stats, items, actions, currency) = tokio::join!(
+        universe_stats(universe_id),
+        get_items_by_universe(universe_id),
+        crate::database::item_actions::of_universe(universe_id),
+        crate::shop::service::currency_of(universe_id),
+    );
+    let (stats, mut items) = (stats?, items?);
     items.sort_by_key(|i| i.item_name.to_lowercase());
-    let items: Vec<AdminItemDto> = items.iter().map(|i| item_dto(i, &stats)).collect();
+    let actions: std::collections::HashMap<ObjectId, crate::item::action::ItemAction> = actions?.into_iter().map(|a| (a.item_id, a)).collect();
+    let items: Vec<AdminItemDto> = items.iter().map(|i| item_dto(i, &stats, actions.get(&i._id))).collect();
     let stat_names: Vec<&str> = stats.iter().map(|s| s.name.as_str()).collect();
-    Ok(Json(serde_json::json!({ "items": items, "stats": stat_names, "can_edit": allowed(Need::Edit, access), "server_time": now_secs() })))
+    let currency = currency.map_err(|e| service_error(&e))?.map(|c| serde_json::json!({ "id": c._id.to_hex(), "name": c.item_name }));
+    // Nature de chaque statistique (même ordre) : elle fixe la syntaxe des effets.
+    let stat_kinds: Vec<&str> = stats
+        .iter()
+        .map(|s| match crate::utility::effect_parser::StatKind::of(&s.base_value) {
+            crate::utility::effect_parser::StatKind::Number => "number",
+            crate::utility::effect_parser::StatKind::Bool => "bool",
+            crate::utility::effect_parser::StatKind::Text => "text",
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "items": items, "stats": stat_names, "stat_kinds": stat_kinds, "can_edit": allowed(Need::Edit, access), "currency": currency, "server_time": now_secs() })))
 }
 
 pub fn parse_usage(s: &str) -> ApiResult<ItemUsage> {
@@ -333,6 +357,11 @@ pub struct ItemBody {
     inventory_size: u64,
     #[serde(default)]
     effects: String,
+    #[serde(default)]
+    value: u64,
+    /// Texte de l'action sur une cible ; absent : inchangée, vide : retirée.
+    #[serde(default)]
+    action: Option<String>,
     /// `keep`, `publish` ou `remove` (création : `publish` ou non).
     #[serde(default = "default_wiki")]
     wiki: String,
@@ -349,6 +378,7 @@ pub fn item_fields(body: &ItemBody) -> ApiResult<(ItemFields, WikiAction)> {
         image: optional(body.image.clone()),
         inventory_size: body.inventory_size,
         effects_raw: body.effects.trim().to_string(),
+        value: body.value,
     };
     validate_fields(&fields).map_err(ApiError::bad_request)?;
     let wiki = match body.wiki.as_str() {
@@ -360,8 +390,8 @@ pub fn item_fields(body: &ItemBody) -> ApiResult<(ItemFields, WikiAction)> {
     Ok((fields, wiki))
 }
 
-/// Effets relus avant tout enregistrement : une faute de frappe donne une erreur claire (le
-/// message du parseur, en français libre, n'est pas une clé traduisible).
+/// Effets relus avant tout enregistrement : une faute renvoie sa ligne et sa cause (clé
+/// `effect__…`), comme les actions d'objets.
 async fn check_effects(universe_id: ObjectId, raw: &str) -> ApiResult<()> {
     if raw.is_empty() {
         return Ok(());
@@ -369,7 +399,16 @@ async fn check_effects(universe_id: ObjectId, raw: &str) -> ApiResult<()> {
     crate::utility::effect_parser::EffectParser::parse(raw, universe_id, universe_id)
         .await
         .map(|_| ())
-        .map_err(|_| ApiError::bad_request("activity__invalid_effects"))
+        .map_err(|e| ApiError::bad_request("item_action__line_error").with_args(serde_json::json!({ "line": e.line, "reason": e.key, "detail": e.detail })))
+}
+
+/// Action relue avant tout enregistrement ; une faute renvoie sa ligne et sa cause.
+async fn check_action(universe_id: ObjectId, item_id: ObjectId, text: Option<&str>) -> ApiResult<Option<Option<crate::item::action::ItemAction>>> {
+    let Some(text) = text else { return Ok(None) };
+    match crate::item::action_service::check_text(universe_id, item_id, text).await.map_err(|e| service_error(&e))? {
+        Ok(a) => Ok(Some(a)),
+        Err(e) => Err(ApiError::bad_request("item_action__line_error").with_args(serde_json::json!({ "line": e.line, "reason": e.key, "detail": e.detail }))),
+    }
 }
 
 async fn create_item(
@@ -387,9 +426,13 @@ async fn create_item(
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     check_effects(universe_id, &fields.effects_raw).await?;
+    let action = check_action(universe_id, ObjectId::new(), body.action.as_deref()).await?;
     let (item, _) = crate::item::service::create_item(&http, universe_id, &name, fields, wiki == WikiAction::Publish, s.locale)
         .await
         .map_err(|e| item_error(&e))?;
+    if let Some(action) = action {
+        crate::item::action_service::save(universe_id, item._id, &item.item_name, action, s.user_id).await.map_err(|e| service_error(&e))?;
+    }
     publish_items_changed(&state, universe_id);
     Ok(Json(serde_json::json!({ "id": item._id.to_hex(), "result": "activity_ui__admin_item_created" })))
 }
@@ -415,7 +458,11 @@ async fn update_item(
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     check_effects(universe_id, &fields.effects_raw).await?;
-    crate::item::service::update_item(&http, universe_id, item_id, fields, wiki, s.locale).await.map_err(|e| item_error(&e))?;
+    let action = check_action(universe_id, item_id, body.action.as_deref()).await?;
+    let item = crate::item::service::update_item(&http, universe_id, item_id, fields, wiki, s.locale).await.map_err(|e| item_error(&e))?;
+    if let Some(action) = action {
+        crate::item::action_service::save(universe_id, item_id, &item.item_name, action, s.user_id).await.map_err(|e| service_error(&e))?;
+    }
     publish_items_changed(&state, universe_id);
     Ok(Json(serde_json::json!({ "id": item_id.to_hex(), "result": "activity_ui__admin_item_saved" })))
 }
@@ -472,10 +519,11 @@ fn recipe_dto(r: &Recipe, names: &HashMap<ObjectId, String>) -> Option<AdminReci
 
 async fn list_recipes(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     let (universe_id, access) = require(&state, &s, Need::View).await?;
-    let mut items = get_items_by_universe(universe_id).await?;
+    let (items, recipes) = tokio::join!(get_items_by_universe(universe_id), Recipe::get_by_universe(universe_id));
+    let mut items = items?;
     items.sort_by_key(|i| i.item_name.to_lowercase());
     let names: HashMap<ObjectId, String> = items.iter().map(|i| (i._id, i.item_name.clone())).collect();
-    let mut recipes: Vec<AdminRecipeDto> = Recipe::get_by_universe(universe_id).await?.iter().filter_map(|r| recipe_dto(r, &names)).collect();
+    let mut recipes: Vec<AdminRecipeDto> = recipes?.iter().filter_map(|r| recipe_dto(r, &names)).collect();
     recipes.sort_by_key(|r| r.name.to_lowercase());
     let choices: Vec<PlaceChoice> = items.iter().map(|i| PlaceChoice { id: i._id.to_hex(), name: i.item_name.clone() }).collect();
     Ok(Json(serde_json::json!({ "recipes": recipes, "items": choices, "can_edit": allowed(Need::Edit, access), "server_time": now_secs() })))

@@ -176,7 +176,7 @@ pub async fn handle_place_interaction(
                         Err(e) => {
                             serenity::all::CreateEmbed::new()
                                 .title(get_by_locale(locale, "item_place__title", None, None))
-                                .description(get_by_locale(locale, "item__error", None, None).replace("{}", &e.to_string()))
+                                .description(get_by_locale(locale, "item__error", None, None).replace("{}", &get_by_locale(locale, &e.to_string(), None, None)))
                                 .color(serenity::all::Color::from_rgb(255, 0, 0))
                         }
                     };
@@ -203,6 +203,9 @@ async fn _apply_place(
     channel_id_val: u64,
     immutable: bool,
 ) -> Result<(String, String), Error> {
+    // Pendant un échange ouvert, les objets offerts ne doivent pas disparaître.
+    crate::trade::service::ensure_character_not_trading(universe_id, character_id).await?;
+    crate::theft::service::ensure_character_not_stealing(universe_id, character_id).await?;
     let db_client = crate::database::db_client::get_db_client().await;
     let mut session = db_client.start_session().await?;
     session.start_transaction().await?;
@@ -263,7 +266,7 @@ async fn _apply_place(
             name: item.item_name.clone(),
             chained: None,
             inventory_id: tool_inventory_id,
-            inventory_size: item.inventory_size,
+            inventory_size: item.inventory_size, protected: false,
         };
 
         if !Inventory::remove_item_with_session(&mut session, inventory_id, 1).await? {
@@ -272,13 +275,21 @@ async fn _apply_place(
 
         tool.save_with_session(&mut session).await?;
 
-        Ok((item.item_name, channel.name))
+        let entry = crate::audit::Audit::new(universe_id, "item.place")
+            .by_character(character_id)
+            .at_place(category_id)
+            .target("container", tool_id.to_hex(), item.item_name.clone())
+            .named_item(Some(item._id), item.item_name.clone(), 1, Some(crate::audit::Dir::Out))
+            .detail("immutable", immutable)
+            .detail_id("channel_id", channel_id_val);
+        Ok((item.item_name, channel.name, entry))
     }.await;
 
     match result {
-        Ok(val) => {
+        Ok((name, channel, entry)) => {
             session.commit_transaction().await?;
-            Ok(val)
+            entry.record();
+            Ok((name, channel))
         }
         Err(e) => {
             session.abort_transaction().await?;

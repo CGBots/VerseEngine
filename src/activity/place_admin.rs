@@ -51,7 +51,7 @@ pub fn sheet_rights(access: AccessLevel) -> (bool, bool) {
 
 /// Vérifie les droits d'après Discord et la base, jamais d'après la session seule. La session
 /// sert de premier filtre (un joueur est refusé sans requête). Retourne l'univers et le niveau.
-async fn require(state: &AppState, s: &Session, write: bool) -> ApiResult<(ObjectId, AccessLevel)> {
+pub(crate) async fn require(state: &AppState, s: &Session, write: bool) -> ApiResult<(ObjectId, AccessLevel)> {
     let refuse = |access: AccessLevel| {
         let (read, edit) = sheet_rights(access);
         if !read {
@@ -125,12 +125,35 @@ struct RoadDto {
     to_name: Option<String>,
     distance_km: f64,
     secret: bool,
+    impassable: bool,
+    /// Condition de franchissement (formule), si l'admin en a écrit une.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crossing: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PlayerDto {
     user_id: String,
     name: Option<String>,
+}
+
+/// Contenant posé dans le lieu (vol : interrupteur « Protégé », `THEFT_SPEC.md`).
+#[derive(Serialize, Debug, PartialEq)]
+pub struct SheetContainerDto {
+    pub tool_id: String,
+    pub name: String,
+    pub protected: bool,
+}
+
+/// Contenants d'un lieu : objets posés de la catégorie qui ont un inventaire, triés par nom.
+pub fn sheet_containers(tools: &[crate::database::tool::Tool], category_id: u64) -> Vec<SheetContainerDto> {
+    let mut out: Vec<SheetContainerDto> = tools
+        .iter()
+        .filter(|t| t.category_id == category_id && t.inventory_id.is_some())
+        .filter_map(|t| Some(SheetContainerDto { tool_id: t._id?.to_hex(), name: t.name.clone(), protected: t.protected }))
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.tool_id.cmp(&b.tool_id)));
+    out
 }
 
 #[derive(Serialize)]
@@ -154,6 +177,7 @@ pub struct SheetDto {
     players: Vec<PlayerDto>,
     players_total: usize,
     loot: LootSummary,
+    containers: Vec<SheetContainerDto>,
     can_edit: bool,
     max_description: usize,
     server_time: u64,
@@ -174,7 +198,7 @@ async fn sheet(universe_id: ObjectId, place: Place, access: AccessLevel) -> ApiR
     for r in roads {
         let other = if r.place_one_id == category_id { r.place_two_id } else { r.place_one_id };
         let to_name = get_place_by_category_id(universe_id, other).await?.map(|p| p.name);
-        road_dtos.push(RoadDto { id: r.channel_id.to_string(), name: r.road_name, to_id: other.to_string(), to_name, distance_km: r.distance as f64, secret: r.secret });
+        road_dtos.push(RoadDto { id: r.channel_id.to_string(), name: r.road_name, to_id: other.to_string(), to_name, distance_km: r.distance as f64, secret: r.secret, impassable: r.impassable, crossing: r.crossing });
     }
     road_dtos.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -196,6 +220,7 @@ async fn sheet(universe_id: ObjectId, place: Place, access: AccessLevel) -> ApiR
         },
     };
     let burg = burg_of(universe_id, category_id).await?;
+    let containers = sheet_containers(&crate::database::tool::Tool::get_by_category_id(universe_id, category_id).await?, category_id);
     Ok(SheetDto {
         id: category_id.to_string(),
         name: place.name,
@@ -215,6 +240,7 @@ async fn sheet(universe_id: ObjectId, place: Place, access: AccessLevel) -> ApiR
         players,
         players_total,
         loot,
+        containers,
         can_edit: sheet_rights(access).1,
         max_description: MAX_DESCRIPTION_CHARS,
         server_time: now_secs(),
@@ -272,7 +298,7 @@ struct PublishResponse {
     report: Vec<ServerReport>,
 }
 
-fn post_error_key(e: PostError) -> &'static str {
+pub(crate) fn post_error_key(e: PostError) -> &'static str {
     match e {
         PostError::Empty => "activity__place_nothing_to_publish",
         PostError::TooLong => "activity__place_post_too_long",
@@ -302,7 +328,7 @@ async fn publish(State(state): State<AppState>, Authed(s): Authed, Path(id): Pat
         .into_iter()
         .map(|sv| ServerTarget { server_id: sv.server_id, forum_id: sv.rp_wiki_channel_id.map(|c| c.id) })
         .collect();
-    let forum = wiki::LiveForum(http);
+    let forum = wiki::LiveForum(http, crate::discord::channels::PLACE_TAG);
     let (posts, report) = wiki::publish(&forum, &servers, &place.wiki.posts, &build).await;
     let published = PublishedText { text: text.trim().to_string(), at: now_secs() };
     if !set_place_publication(universe_id, place.category_id, &published, &posts).await? {
@@ -364,7 +390,7 @@ struct LootDto {
     server_time: u64,
 }
 
-async fn item_names(universe_id: ObjectId) -> ApiResult<Vec<String>> {
+pub(crate) async fn item_names(universe_id: ObjectId) -> ApiResult<Vec<String>> {
     let mut names: Vec<String> = crate::database::items::get_items_by_universe(universe_id).await?.into_iter().map(|i| i.item_name).collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
@@ -457,6 +483,8 @@ struct LoreRoadDto {
     to_id: String,
     to_name: String,
     distance_km: f64,
+    /// Route secrète que le joueur a empruntée (elle reste sur sa carte).
+    secret: bool,
 }
 
 /// Le joueur connaît-il ce lieu ? Même règle que la carte qu'il reçoit : sous brouillard, un lieu
@@ -485,11 +513,12 @@ async fn get_lore(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Json<L
     let roads: Vec<crate::database::road::Road> = crate::database::road::get_roads_of_place(universe_id, category_id).await?.try_collect().await?;
     let mut road_dtos: Vec<LoreRoadDto> = roads
         .into_iter()
-        .filter(|r| !r.secret)
+        // Une route secrète n'apparaît que si elle est sur la carte du joueur (déjà empruntée).
+        .filter(|r| !r.secret || map.roads.iter().any(|m| m.id == r.channel_id.to_string()))
         .filter_map(|r| {
             let other = if r.place_one_id == category_id { r.place_two_id } else { r.place_one_id }.to_string();
             let to = map.places.iter().find(|p| p.id == other)?;
-            Some(LoreRoadDto { to_name: to.name.clone(), to_id: other, distance_km: r.distance as f64 })
+            Some(LoreRoadDto { to_name: to.name.clone(), to_id: other, distance_km: r.distance as f64, secret: r.secret })
         })
         .collect();
     road_dtos.sort_by(|a, b| a.to_name.cmp(&b.to_name));
@@ -573,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn place_routes_need_a_session() {
         let (app, _) = app(AccessLevel::Admin);
-        for (m, uri) in [("GET", "/api/admin/places/1"), ("POST", "/api/admin/places/1/publish"), ("GET", "/api/admin/places/1/loot"), ("GET", "/api/places/1/lore")] {
+        for (m, uri) in [("GET", "/api/admin/places/1"), ("POST", "/api/admin/places/1/publish"), ("GET", "/api/admin/places/1/loot"), ("GET", "/api/places/1/lore"), ("GET", "/api/admin/roads/1"), ("GET", "/api/admin/roads/1/loot")] {
             assert_eq!(call(&app, m, uri, None, None).await.0, StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
@@ -587,6 +616,11 @@ mod tests {
             ("PUT", "/api/admin/places/1/description", Some(r#"{"description":"x"}"#)),
             ("POST", "/api/admin/places/1/publish", None),
             ("PUT", "/api/admin/places/1/loot", Some(r#"{"entries":[]}"#)),
+            ("GET", "/api/admin/roads/1", None),
+            ("PUT", "/api/admin/roads/1/settings", Some(r#"{"secret":false,"impassable":true}"#)),
+            ("PUT", "/api/admin/roads/1/description", Some(r#"{"description":"x"}"#)),
+            ("POST", "/api/admin/roads/1/publish", None),
+            ("PUT", "/api/admin/roads/1/loot", Some(r#"{"entries":[]}"#)),
         ] {
             let (status, body) = call(&app, m, uri, Some(&token), body).await;
             assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__place_admin_only")), "{m} {uri}");
@@ -600,6 +634,10 @@ mod tests {
             ("PUT", "/api/admin/places/1/description", Some(r#"{"description":"x"}"#)),
             ("POST", "/api/admin/places/1/publish", None),
             ("PUT", "/api/admin/places/1/loot?target=central", Some(r#"{"entries":[]}"#)),
+            ("PUT", "/api/admin/roads/1/settings", Some(r#"{"secret":false,"impassable":true,"crossing":"joueur.vol"}"#)),
+            ("PUT", "/api/admin/roads/1/description", Some(r#"{"description":"x"}"#)),
+            ("POST", "/api/admin/roads/1/publish", None),
+            ("PUT", "/api/admin/roads/1/loot", Some(r#"{"entries":[]}"#)),
         ] {
             let (status, body) = call(&app, m, uri, Some(&token), body).await;
             assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__place_edit_forbidden")), "{m} {uri}");
@@ -615,6 +653,9 @@ mod tests {
             ("PUT", "/api/admin/places/1/loot", Some(r#"{"entries":[{"kind":"item","name":"or"}]}"#)),
             ("PUT", "/api/admin/places/1/loot?target=elsewhere", Some(r#"{"entries":[]}"#)),
             ("POST", "/api/admin/places/0/publish", None),
+            ("PUT", "/api/admin/roads/1/settings", Some(r#"{"secret":false,"impassable":true,"extra":1}"#)),
+            ("PUT", "/api/admin/roads/abc/description", Some(r#"{"description":"x"}"#)),
+            ("POST", "/api/admin/roads/0/publish", None),
         ];
         for (m, uri, body) in cases {
             let (status, b) = call(&app, m, uri, Some(&token), body).await;
@@ -662,8 +703,22 @@ mod tests {
             fog: None,
         };
         assert!(lore_visible(&map, "1") && !lore_visible(&map, "3"), "without fog: the places on the map");
-        map.fog = Some(FogDto { radius: 1.0, discovered: vec!["1".into()], glimpsed: vec!["2".into()], roads: vec![] });
+        map.fog = Some(FogDto { radius: 1.0, discovered: vec!["1".into()], glimpsed: vec!["2".into()], roads: vec![], seen_roads: vec![], pockets: vec![] });
         assert!(lore_visible(&map, "1"));
         assert!(!lore_visible(&map, "2"), "a glimpsed destination is not discovered");
+    }
+
+    #[test]
+    fn the_sheet_lists_the_containers_of_the_place_only() {
+        let tool = |name: &str, category_id: u64, container: bool, protected: bool| crate::database::tool::Tool {
+            _id: Some(ObjectId::new()), universe_id: ObjectId::new(), server_id: 1, owner_id: None, category_id, channel_id: 2, area_id: None,
+            original_item: ObjectId::new(), name: name.into(), chained: None, inventory_id: container.then(ObjectId::new), inventory_size: 3, protected,
+        };
+        let tools = [tool("Malle", 10, true, true), tool("Enclume", 10, false, false), tool("Coffre", 10, true, false), tool("Ailleurs", 11, true, false)];
+        let got = sheet_containers(&tools, 10);
+        assert_eq!(got.iter().map(|c| (c.name.as_str(), c.protected)).collect::<Vec<_>>(), vec![("Coffre", false), ("Malle", true)]);
+        assert_eq!(got[1].tool_id, tools[0]._id.unwrap().to_hex());
+        let json = serde_json::to_value(&got[0]).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 3, "tool_id, name, protected");
     }
 }

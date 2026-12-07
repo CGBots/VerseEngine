@@ -21,10 +21,18 @@ use crate::discord::poise_structs::Data;
 use crate::item::item;
 use crate::loot::loot;
 use crate::loot_table::loot_table;
-use crate::tip::support_command::support_command;
 use crate::universe::universe;
 use crate::travel::travel__sub_command::travel;
 use crate::teleport::teleport;
+use crate::trade::trade;
+use crate::shop::shop;
+use crate::shop::admin::adminshop;
+use crate::shuttle::{adminshuttle, shuttle};
+use crate::theft::steal;
+use crate::property::{adminproperty, property};
+use crate::audit::command::journal;
+use crate::dashboard::command::dashboard;
+use crate::stats_admin::command::stat;
 
 #[cfg(not(test))]
 static SHARD_NUMBER: u32 = 1;
@@ -91,11 +99,16 @@ pub(crate) static TEST_PASSED: Mutex<VecDeque<bool>> = Mutex::new(VecDeque::new(
 /// ```
 use crate::recipe::recipe;
 
+/// Toutes les commandes slash du bot, avant traduction.
+pub fn all_commands() -> Vec<poise::Command<Data, crate::discord::poise_structs::Error>> {
+    vec![ping(), universe(), start(), place(), road(), character(), travel(), item(), loot_table(), loot(), recipe(), teleport(), trade(), steal(), journal(), shop(), adminshop(), dashboard(), stat(), shuttle(), adminshuttle(), property(), adminproperty()]
+}
+
 pub async fn connect_bot() -> Result<Client, ()>{
     tracing_subscriber::fmt::init();
     
     
-    let mut commands= vec![ping(), universe(), start(), place(), road(), character(), travel(), support_command(), item(), loot_table(), loot(), recipe(), teleport()];
+    let mut commands = all_commands();
     
     
     let translations = translation::read_ftl().expect("failed to read translation files");

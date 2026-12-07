@@ -130,6 +130,19 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, recipe: Recipe
     }
     session.commit_transaction().await?;
 
+    // Journal : départ (ingrédients consommés) ; recette instantanée : livrée tout de suite.
+    let entry = crate::audit::Audit::new(universe_id, if recipe.delay > 0 { "craft.start" } else { "craft.done" })
+        .by_named(user_id, character.name.clone())
+        .at_position_of(user_id)
+        .target("recipe", recipe_id.to_hex(), recipe.recipe_name.clone())
+        .items(needed.iter().map(|(q, id)| (*id, *q)), Some(crate::audit::Dir::Out))
+        .detail_n("quantity", quantity);
+    if recipe.delay > 0 {
+        entry.detail_n("delay_secs", recipe.delay.saturating_mul(quantity)).record();
+    } else {
+        entry.items(scaled(&recipe.result, quantity).into_iter().map(|(q, id)| (id, q)), Some(crate::audit::Dir::In)).detail("instant", true).record();
+    }
+
     let delay = if recipe.delay > 0 {
         let delay = player_craft.end_timestamp.saturating_sub(player_craft.start_timestamp);
         add_craft(http.clone(), player_craft).await?;

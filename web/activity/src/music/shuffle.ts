@@ -37,20 +37,24 @@ export class ShuffleQueue {
     return this.tracks.length;
   }
 
+  /** Tour fini : un nouveau, qui ne commence pas par le dernier joué. */
+  private refill(): void {
+    if (this.bag.length > 0) return;
+    this.bag = this.shuffled(this.tracks);
+    if (this.bag.length > 1 && this.bag[0] === this.last) this.bag.push(this.bag.shift()!);
+  }
+
   /** Morceau suivant ; `null` si la liste est vide. */
   next(): string | null {
     if (this.tracks.length === 0) return null;
-    if (this.bag.length === 0) {
-      this.bag = this.shuffled(this.tracks);
-      if (this.bag.length > 1 && this.bag[0] === this.last) this.bag.push(this.bag.shift()!);
-    }
+    this.refill();
     this.last = this.bag.shift()!;
     return this.last;
   }
 
   /** Le morceau qui suivra (sans le consommer), pour le précharger. */
   peek(): string | null {
-    if (this.bag.length > 0) return this.bag[0];
-    return this.tracks.length > 1 ? null : this.tracks[0] ?? null;
+    this.refill();
+    return this.bag[0] ?? null;
   }
 }

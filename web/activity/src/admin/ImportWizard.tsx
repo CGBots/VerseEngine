@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, importApi, uploadMapFile, type ImportPlan, type JobState, type MapSourceInfo, type PlanResponse, type RemovalInfo, type ServerList, type UploadedMap } from '../api';
+import { ApiError, importApi, mapEditApi, uploadMapFile, type EditSummary, type ImportPlan, type JobState, type MapEditInfo, type MapSourceInfo, type PlanResponse, type RemovalInfo, type ServerList, type UploadedMap } from '../api';
 import { openExternal } from '../discord';
 import type { Translator } from '../i18n';
 import { AzgaarStudio } from './AzgaarStudio';
 import { GenerateEditor } from './GenerateEditor';
 import { ImportPreview } from './ImportPreview';
+import { MAX_UNIVERSE_FILE_BYTES, uploadUniverseFile, type UniverseFileSummary } from './universeFileApi';
+import { speedField, universeFileChoices, worldLines } from './universeFileModel';
 import {
-  blocker, estimatedMinutes, initialChoices, missingServers, nameConfirmed, optionsForSlot, percent, planRequest, removalChoices, serverColor, setSlot, slotCount, summary,
+  blocker, editChoices, editLines, estimatedMinutes, initialChoices, missingServers, nameConfirmed, optionsForSlot, percent, planRequest, removalChoices, serverColor, setSlot, slotCount, summary,
   simplifyLasso, toggleSecret, type ImportChoices,
 } from './importModel';
 
@@ -21,13 +23,14 @@ const PHASE_LABEL = {
   Creating: 'activity_ui__import_phase_creating',
   Waiting: 'activity_ui__import_phase_waiting',
   Deleting: 'activity_ui__import_phase_deleting',
+  Renaming: 'activity_ui__import_phase_renaming',
   RollingBack: 'activity_ui__import_phase_rolling_back',
   Done: 'activity_ui__import_phase_done',
   RolledBack: 'activity_ui__import_phase_rolled_back_phase',
   RollbackIncomplete: 'activity_ui__import_phase_rollback_incomplete_phase',
 } as const;
 
-type Step = 'intro' | 'upload' | 'azgaar' | 'generate' | 'options' | 'confirm' | 'running' | 'finished';
+type Step = 'intro' | 'edit-intro' | 'upload' | 'azgaar' | 'generate' | 'universe-file' | 'options' | 'confirm' | 'running' | 'finished';
 
 interface Props {
   t: Translator;
@@ -37,13 +40,18 @@ interface Props {
   serversVersion: number;
   onClose?: () => void;
   /** Import terminé, avec le nom de l'univers (affiché par l'animation de naissance). */
-  onDone: (universeName: string) => void;
+  /** `edited` : la carte gardée a été modifiée (MAP_EDIT_SPEC.md), l'univers existait déjà. */
+  onDone: (universeName: string, edited: boolean) => void;
 }
 
 const errKey = (e: unknown) => (e instanceof ApiError ? e.key : 'activity__internal_error');
 
 export function ImportWizard({ t, universeName, serversVersion, onClose, onDone }: Props) {
   const [step, setStep] = useState<Step>('intro');
+  // Édition de la carte gardée : état (sauvegarde, secrets) et sauvegarde chargée dans Azgaar.
+  const [editing, setEditing] = useState(false);
+  const [editInfo, setEditInfo] = useState<MapEditInfo | null>(null);
+  const [editSource, setEditSource] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState<string | null>(null);
   // « Mettre à jour le rendu seulement » : message du résultat, et envoi en cours.
   const [renderResult, setRenderResult] = useState<string | null>(null);
@@ -76,6 +84,28 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
   // Azgaar reste chargé une fois ouvert : revenir en arrière ne fait pas perdre la carte en cours.
   const [azgaarOpened, setAzgaarOpened] = useState(false);
   const [source, setSource] = useState<'upload' | 'azgaar'>('upload');
+  // Fichier d'univers (EXPORT_SPEC.md) : le monde à recréer ; tout le reste est l'import de carte.
+  const [universeFile, setUniverseFile] = useState<UniverseFileSummary | null>(null);
+
+  // Édition : la sauvegarde gardée est lue puis confiée à Azgaar ; sans elle, l'écran le dit et
+  // propose l'import normal.
+  const startEdit = useCallback(async () => {
+    setEditing(true);
+    setStep('edit-intro');
+    setError(null);
+    setEditInfo(null);
+    try {
+      const info = await mapEditApi.info();
+      setEditInfo(info);
+      if (!info.available) return;
+      setEditSource(await mapEditApi.source());
+      setAzgaarOpened(true);
+      setSource('azgaar');
+      setStep('azgaar');
+    } catch (e) {
+      setError(errKey(e));
+    }
+  }, []);
 
   // Liste des serveurs : au départ, et quand le bot rejoint ou quitte un serveur.
   const loadServers = useCallback(() => {
@@ -115,9 +145,33 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
     setError(null);
     try {
       const uploaded = await uploadMapFile(bytes);
+      setUniverseFile(null);
       setMap(uploaded);
-      setChoices(initialChoices(uploaded));
+      setChoices(editing && editInfo ? editChoices(uploaded, editInfo.secret, editInfo.zone) : initialChoices(uploaded));
       setNewName(uploaded.name ?? '');
+      setPlan(null);
+      setStep('options');
+    } catch (e) {
+      setError(errKey(e));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const onUniverseFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > MAX_UNIVERSE_FILE_BYTES) return setError('activity__universe_file_too_big');
+    setUploading(true);
+    setError(null);
+    try {
+      const uploaded = await uploadUniverseFile(await file.arrayBuffer());
+      setUniverseFile(uploaded.universe_file);
+      setMap(uploaded);
+      setChoices(universeFileChoices(uploaded));
+      setNewName(uploaded.universe_file.name);
+      setTimeModifier(speedField(uploaded.universe_file));
+      setFog(uploaded.universe_file.fog_enabled);
+      setPlan(null);
       setStep('options');
     } catch (e) {
       setError(errKey(e));
@@ -171,7 +225,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
   return (
     <div className="import-wizard">
       <header className="import-header">
-        <h2>{t('activity_ui__import_title')}</h2>
+        <h2>{t(editing ? 'activity_ui__map_edit_title' : 'activity_ui__import_title')}</h2>
         {onClose && step !== 'running' && (
           <button type="button" className="secondary small" onClick={onClose}>{t('activity_ui__close')}</button>
         )}
@@ -179,11 +233,33 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
       {error && <p className="import-error" role="alert">{t(error)}</p>}
 
       {step === 'intro' && universeName && <MapSourceBox t={t} />}
+      {step === 'edit-intro' && (
+        <div className="import-upload">
+          {!editInfo && !error && <p className="muted">{t('activity_ui__working')}</p>}
+          {editInfo && !editInfo.available && (
+            <>
+              <p className="import-warning">{t(editInfo.reason ?? 'activity__map_edit_no_source')}</p>
+              <p className="muted">{t('activity_ui__map_edit_use_import')}</p>
+            </>
+          )}
+          <div className="import-nav">
+            {editInfo && !editInfo.available && (
+              <button type="button" onClick={() => { setEditing(false); setStep('intro'); }}>{t('activity_ui__map_edit_go_import')}</button>
+            )}
+            {error && <button type="button" className="secondary" onClick={() => void startEdit()}>{t('activity_ui__retry')}</button>}
+          </div>
+        </div>
+      )}
+
       {step === 'intro' && (
         <div className="import-choices">
-          <button type="button" onClick={() => { setAzgaarOpened(true); setStep('azgaar'); }}>{t('activity_ui__import_in_azgaar')}</button>
+          {universeName && <button type="button" onClick={() => void startEdit()}>{t('activity_ui__map_edit_open')}</button>}
+          <button type="button" className={universeName ? 'secondary' : undefined} onClick={() => { setAzgaarOpened(true); setStep('azgaar'); }}>{t('activity_ui__import_in_azgaar')}</button>
           <button type="button" className="secondary" onClick={() => setStep('upload')}>{t('activity_ui__import_map')}</button>
           <button type="button" className="secondary" onClick={() => setStep('generate')}>{t('activity_ui__generate_map')}</button>
+          {!universeName && (
+            <button type="button" className="secondary" onClick={() => setStep('universe-file')}>{t('activity_ui__universe_file_import')}</button>
+          )}
         </div>
       )}
 
@@ -206,12 +282,30 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
         </div>
       )}
 
+      {step === 'universe-file' && (
+        <div className="import-upload">
+          <h3>{t('activity_ui__universe_file_import')}</h3>
+          <p className="muted">{t('activity_ui__universe_file_help')}</p>
+          <label className="file-input">
+            <input type="file" accept=".gz,.json" disabled={uploading} onChange={(e) => void onUniverseFile(e.target.files?.[0])} />
+            <span>{uploading ? t('activity_ui__working') : t('activity_ui__universe_file_choose')}</span>
+          </label>
+          <div className="import-nav">
+            <button type="button" className="secondary" onClick={() => setStep('intro')}>{t('activity_ui__back')}</button>
+          </div>
+        </div>
+      )}
+
       {azgaarOpened && (
         <AzgaarStudio
+          // Une édition recharge Azgaar avec la sauvegarde gardée.
+          key={editSource ? 'edit' : 'new'}
+          initialMap={editing ? editSource : null}
+          placement={editing ? editInfo?.placement : null}
           t={t}
           hidden={step !== 'azgaar'}
           busy={uploading}
-          onBack={() => setStep('intro')}
+          onBack={() => { setEditing(false); setStep('intro'); }}
           onError={setError}
           onMap={(bytes) => {
             setSource('azgaar');
@@ -225,6 +319,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
           t={t}
           onBack={() => setStep('intro')}
           onReady={(generated) => {
+            setUniverseFile(null);
             setMap(generated);
             setChoices(initialChoices(generated));
             setPlan(null);
@@ -236,7 +331,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
       {step === 'options' && map && choices && (
         <div className="import-options">
           <div className="import-preview-wrap">
-            <div className="lasso-tools" role="toolbar" aria-label={t('activity_ui__import_zone')}>
+            {!universeFile && <div className="lasso-tools" role="toolbar" aria-label={t('activity_ui__import_zone')}>
               <button type="button" className={lasso ? '' : 'secondary'} aria-pressed={lasso} onClick={() => setLasso((l) => !l)}>
                 {t(lasso ? 'activity_ui__import_zone_drawing' : 'activity_ui__import_zone_draw')}
               </button>
@@ -246,12 +341,13 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
               <span className="muted small-text">
                 {t(choices.zone.length >= 3 ? 'activity_ui__import_zone_set' : 'activity_ui__import_zone_hint', { burgs: p?.places.length ?? map.burgs.length })}
               </span>
-            </div>
+            </div>}
             <ImportPreview
               map={map}
               plan={p}
               secret={choices.secret}
-              onToggleSecret={(a, b) => update((c) => ({ ...c, secret: toggleSecret(c.secret, a, b) }))}
+              // Fichier d'univers : les secrets sont ceux du fichier (imposés par le serveur).
+              onToggleSecret={(a, b) => { if (!universeFile) update((c) => ({ ...c, secret: toggleSecret(c.secret, a, b) })); }}
               t={t}
               lasso={lasso}
               zone={choices.zone}
@@ -264,7 +360,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
             />
           </div>
           <aside className="import-settings">
-            {map.has_universe && !map.generated && (
+            {map.has_universe && !map.generated && !editing && (
               <fieldset className="render-only">
                 <legend>{t('activity_ui__import_render_only')}</legend>
                 <p className="muted small-text">{t('activity_ui__import_render_only_hint')}</p>
@@ -279,7 +375,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
               </fieldset>
             )}
             <p className="muted">{t('activity_ui__import_map_info', { name: map.generated ? t('activity_ui__generate_map_name') : map.name ?? '—', burgs: map.burgs.length })}</p>
-            {map.has_universe && (
+            {map.has_universe && !editing && (
               <fieldset>
                 <legend>{t('activity_ui__import_mode')}</legend>
                 {(['merge', 'reimport', 'replace'] as const).map((m) => (
@@ -290,11 +386,34 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
                 ))}
               </fieldset>
             )}
-            <label>
-              <input type="checkbox" checked={choices.includeSea} onChange={(e) => update((c) => ({ ...c, includeSea: e.target.checked }))} />
-              {t('activity_ui__import_include_sea')}
-            </label>
-            <p className="muted small-text">{t('activity_ui__import_secret_hint')}</p>
+            {universeFile && <UniverseFileSection summary={universeFile} t={t} />}
+            {!universeFile && (
+              <>
+                <label>
+                  <input type="checkbox" checked={choices.includeSea} onChange={(e) => update((c) => ({ ...c, includeSea: e.target.checked }))} />
+                  {t('activity_ui__import_include_sea')}
+                </label>
+                <p className="muted small-text">{t(editing ? 'activity_ui__map_edit_sea_hint' : 'activity_ui__import_secret_hint')}</p>
+              </>
+            )}
+            {editing && plan?.edit && <EditSection edit={plan.edit} t={t} />}
+
+            {/* Informations d'Azgaar à garder : imposées, certaines brideraient la créativité. */}
+            {!universeFile && !editing && <fieldset className="import-keep">
+              <legend>{t('activity_ui__import_keep')}</legend>
+              {([
+                ['nations', 'activity_ui__import_keep_nations'],
+                ['populations', 'activity_ui__import_keep_populations'],
+                ['cultures', 'activity_ui__import_keep_cultures'],
+                ['city_details', 'activity_ui__import_keep_city_details'],
+              ] as const).map(([k, label]) => (
+                <label key={k}>
+                  <input type="checkbox" checked={choices.keep[k]} onChange={(e) => update((c) => ({ ...c, keep: { ...c.keep, [k]: e.target.checked } }))} />
+                  {t(label)}
+                </label>
+              ))}
+              <p className="muted small-text">{t('activity_ui__import_keep_help')}</p>
+            </fieldset>}
 
             <fieldset>
               <legend>{t('activity_ui__import_servers', { count: slotCount(p, choices) })}</legend>
@@ -305,7 +424,8 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
                     <span>{servers?.servers.find((s) => s.current)?.name ?? t('activity_ui__import_this_server')}</span>
                   ) : (
                     <select
-                      value={choices.extraServers[i - 1] ?? ''}
+                      // Édition : les serveurs de l'univers sont ajoutés par le serveur (plan).
+                      value={choices.extraServers[i - 1] ?? (editing ? p?.servers[i]?.guild_id : null) ?? ''}
                       onChange={(e) => update((c) => setSlot(c, i, e.target.value || null))}
                     >
                       <option value="">{t('activity_ui__import_pick_server')}</option>
@@ -313,6 +433,12 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
                     </select>
                   )}
                   {p?.servers[i] && <span className="muted small-text">{t('activity_ui__import_server_budget', { places: p.servers[i].budget.places, channels: p.servers[i].budget.channels })}</span>}
+                  {p?.servers[i]?.shape && (
+                    <span className="muted small-text">{t('activity_ui__import_server_shape', { pieces: p.servers[i].shape!.pieces, cut: p.servers[i].shape!.cut_roads })}</span>
+                  )}
+                  {(p?.servers[i]?.shape?.extra_pieces ?? 0) > 0 && (
+                    <span className="import-warning small-text">{t('activity_ui__import_server_split', { count: p!.servers[i].shape!.extra_pieces })}</span>
+                  )}
                 </div>
               ))}
               {missingServers(p) > 0 && <p className="import-warning">{t('activity_ui__import_servers_missing_help', { count: missingServers(p) })}</p>}
@@ -360,7 +486,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
             {p && removal && <RemovalSection plan={p} removal={removal} choices={choices} update={update} t={t} />}
             {p && <PlanSummary plan={plan!} t={t} />}
             <div className="import-nav">
-              <button type="button" className="secondary" onClick={() => setStep(map.generated ? 'generate' : source)}>{t('activity_ui__back')}</button>
+              <button type="button" className="secondary" onClick={() => setStep(editing ? 'azgaar' : universeFile ? 'universe-file' : map.generated ? 'generate' : source)}>{t('activity_ui__back')}</button>
               <button type="button" disabled={planning || !!blockKey} title={blockKey ? t(blockKey) : undefined} onClick={() => setStep('confirm')}>
                 {planning ? t('activity_ui__working') : t('activity_ui__import_next')}
               </button>
@@ -373,6 +499,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
       {step === 'confirm' && plan && (
         <div className="import-confirm">
           <PlanSummary plan={plan} t={t} />
+          {editing && plan.edit && <EditSection edit={plan.edit} t={t} />}
           {plan.removal && (
             <p className="import-warning">
               {t('activity_ui__import_removal_warning', { places: plan.plan.remove_places.length, roads: plan.plan.remove_roads.length, characters: plan.removal.characters })}
@@ -402,7 +529,7 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
           <div className="import-nav">
             <button type="button" className="secondary" onClick={() => setStep('options')}>{t('activity_ui__back')}</button>
             <button type="button" className="danger" disabled={!nameConfirmed(expectedName, typedName) || !!blocker(plan.plan, plan.removal, choices)} onClick={() => void execute()}>
-              {t('activity_ui__import_start')}
+              {t(editing ? 'activity_ui__map_edit_start' : 'activity_ui__import_start')}
             </button>
           </div>
         </div>
@@ -420,8 +547,8 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
           )}
           {job.outcome.status === 'done' && (
             <>
-              <p>{t('activity_ui__import_done')}</p>
-              <button type="button" onClick={() => onDone(expectedName)}>{t('activity_ui__import_open_universe')}</button>
+              <p>{t(editing ? 'activity_ui__map_edit_done' : 'activity_ui__import_done')}</p>
+              <button type="button" onClick={() => onDone(expectedName, editing)}>{t(editing ? 'activity_ui__close' : 'activity_ui__import_open_universe')}</button>
             </>
           )}
           {job.outcome.status === 'failed' && (
@@ -434,6 +561,53 @@ export function ImportWizard({ t, universeName, serversVersion, onClose, onDone 
         </div>
       )}
     </div>
+  );
+}
+
+/** Monde du fichier d'univers : ce qui sera recréé, et les salons ajoutés à la main (X11). */
+function UniverseFileSection({ summary, t }: { summary: UniverseFileSummary; t: Translator }) {
+  return (
+    <fieldset>
+      <legend>{t('activity_ui__universe_file_world', { name: summary.name })}</legend>
+      <ul className="import-summary small-text">
+        {worldLines(summary).map((l) => <li key={l.key}>{t(l.key, { count: l.count })}</li>)}
+        {summary.has_map_source && <li>{t('activity_ui__universe_file_map_source')}</li>}
+      </ul>
+      {summary.moved_to_central > 0 && <p className="muted small-text">{t('activity_ui__universe_file_moved_to_central', { count: summary.moved_to_central })}</p>}
+      {summary.dropped > 0 && <p className="import-warning small-text">{t('activity_ui__universe_file_dropped', { count: summary.dropped })}</p>}
+      <p className="muted small-text">{t('activity_ui__universe_file_players_excluded')}</p>
+    </fieldset>
+  );
+}
+
+/** Édition de la carte : ce qui change, rubrique par rubrique, avec les noms (MAP_EDIT_SPEC.md). */
+function EditSection({ edit, t }: { edit: EditSummary; t: Translator }) {
+  const lines = editLines(edit);
+  const names: Record<string, string[]> = {
+    activity_ui__map_edit_created_places: edit.created_places,
+    activity_ui__map_edit_renamed_places: edit.renamed_places.map((r) => `${r.from} → ${r.to}`),
+    activity_ui__map_edit_removed_places: edit.removed_places,
+    activity_ui__map_edit_out_of_zone_places: edit.out_of_zone_places,
+    activity_ui__map_edit_created_roads: edit.created_roads,
+    activity_ui__map_edit_updated_roads: edit.updated_roads.map((r) =>
+      t('activity_ui__map_edit_road_change', { name: r.name, from: r.distance_from, to: r.distance_to })
+      + (r.secret_from === r.secret_to ? '' : ` · ${t(r.secret_to ? 'activity_ui__map_edit_now_secret' : 'activity_ui__map_edit_now_public')}`)),
+    activity_ui__map_edit_removed_roads: edit.removed_roads,
+  };
+  return (
+    <fieldset className="map-edit-diff">
+      <legend>{t('activity_ui__map_edit_changes')}</legend>
+      {lines.length === 0 && <p className="muted small-text">{t('activity_ui__map_edit_no_change')}</p>}
+      {lines.map((l) => (
+        <details key={l.key}>
+          <summary>{t(l.key, { count: l.count })}</summary>
+          <ul className="small-text">
+            {names[l.key].map((n, i) => <li key={i}>{n}</li>)}
+          </ul>
+        </details>
+      ))}
+      <p className="muted small-text">{t('activity_ui__map_edit_untouched')}</p>
+    </fieldset>
   );
 }
 
@@ -469,6 +643,7 @@ function RemovalSection({ plan, removal, choices, update, t }: {
       <p className="small-text">
         {t('activity_ui__import_removal_counts', { places: plan.remove_places.length, roads: plan.remove_roads.length, characters: removal.characters, travelling: removal.travelling })}
       </p>
+      {!!removal.returned && <p className="small-text">{t('activity_ui__map_edit_returned', { count: removal.returned })}</p>}
       {removal.characters > 0 && (
         <label>
           {t('activity_ui__import_start_place')}

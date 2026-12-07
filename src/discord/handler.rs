@@ -51,6 +51,53 @@ impl EventHandler for Handler {
         }
     }
 
+    /// Message d'un joueur : son salon `local` (effets d'objets) suit l'endroit où il écrit.
+    async fn message(&self, ctx: Context, msg: serenity::all::Message) {
+        crate::item::spot::on_message(&ctx, &msg).await;
+    }
+
+    /// Salon supprimé à la main : la propriété qui l'utilisait disparaît.
+    async fn channel_delete(&self, _ctx: Context, channel: serenity::all::GuildChannel, _messages: Option<Vec<serenity::all::Message>>) {
+        if let Err(e) = crate::property::service::on_channel_deleted(channel.id.get()).await {
+            tracing::warn!(error = %e, "property: salon supprimé non traité");
+        }
+    }
+
+    /// Catégorie renommée à la main : si c'est celle d'un lieu, le bot suit (MAP_EDIT_SPEC.md § 9).
+    async fn channel_update(&self, ctx: Context, _old: Option<serenity::all::GuildChannel>, new: serenity::all::GuildChannel) {
+        if new.kind == ChannelType::Category {
+            let http = ctx.http.clone();
+            tokio::spawn(crate::place::rename::on_discord_rename(http, crate::place::rename::RenameSource::Category, new.id.get(), new.name));
+        }
+    }
+
+    /// Rôle renommé à la main : si c'est celui d'un lieu, le bot suit (MAP_EDIT_SPEC.md § 9).
+    /// Un rôle modifié peut aussi changer ses permissions : droits des joueurs revérifiés.
+    async fn guild_role_update(&self, ctx: Context, _old: Option<serenity::all::Role>, new: serenity::all::Role) {
+        tokio::spawn(crate::activity::events::notify_access_changed(new.guild_id.get(), None));
+        tokio::spawn(crate::place::rename::on_discord_rename(ctx.http.clone(), crate::place::rename::RenameSource::Role, new.id.get(), new.name));
+    }
+
+    /// Rôle supprimé : droits des joueurs du serveur revérifiés.
+    async fn guild_role_delete(&self, _ctx: Context, guild_id: serenity::all::GuildId, _role: serenity::all::RoleId, _data: Option<serenity::all::Role>) {
+        tokio::spawn(crate::activity::events::notify_access_changed(guild_id.get(), None));
+    }
+
+    /// Serveur modifié (propriétaire changé, par exemple) : droits revérifiés.
+    async fn guild_update(&self, _ctx: Context, _old: Option<serenity::all::Guild>, new: serenity::all::PartialGuild) {
+        tokio::spawn(crate::activity::events::notify_access_changed(new.id.get(), None));
+    }
+
+    /// Rôles d'un membre changés : ses droits sont revérifiés aussitôt (mode admin retiré s'il les perd).
+    async fn guild_member_update(&self, _ctx: Context, _old: Option<Member>, _new: Option<Member>, event: serenity::all::GuildMemberUpdateEvent) {
+        tokio::spawn(crate::activity::events::notify_access_changed(event.guild_id.get(), Some(event.user.id.get())));
+    }
+
+    /// Membre parti ou exclu : sa session d'activité est close à la vérification.
+    async fn guild_member_removal(&self, _ctx: Context, guild_id: serenity::all::GuildId, user: serenity::all::User, _data: Option<Member>) {
+        tokio::spawn(crate::activity::events::notify_access_changed(guild_id.get(), Some(user.id.get())));
+    }
+
     /// Le bot quitte un serveur (ou en est retiré).
     async fn guild_delete(&self, _ctx: Context, _incomplete: serenity::all::UnavailableGuild, _full: Option<serenity::all::Guild>) {
         crate::activity::events::notify_servers_changed();
@@ -117,6 +164,7 @@ impl EventHandler for Handler {
         let _ = crate::travel::logic::setup().await;
         let _ = crate::craft::logic::setup().await;
         let _ = crate::loot::logic::setup().await;
+        crate::shuttle::runner::setup().await;
         let _ = crate::universe::time::setup_universal_time().await;
     }
 
@@ -214,13 +262,14 @@ impl EventHandler for Handler {
                             }
                         } else if modal_data.starts_with("item_consume:") {
                             let parts: Vec<&str> = modal_data.split(':').collect();
-                            if parts.len() == 5 {
-                                // format: item_consume:action:char_id:univ_id:page
+                            if parts.len() == 5 || parts.len() == 6 {
+                                // format: item_consume:action:char_id:univ_id[:salon]:page (salon 0 : aucun)
                                 let action = parts[1];
                                 let char_id = parts[2];
                                 let univ_id = parts[3];
-                                let page = parts[4].parse::<usize>().unwrap_or(0);
-                                crate::item::consume_subcommand::handle_consume_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, page).await.map(|_| "")
+                                let salon = if parts.len() == 6 { parts[4].parse::<u64>().ok().filter(|&c| c != 0) } else { None };
+                                let page = parts[parts.len() - 1].parse::<usize>().unwrap_or(0);
+                                crate::item::consume_subcommand::handle_consume_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, salon, page).await.map(|_| "")
                             } else {
                                 println!("item_consume: parts.len() = {}", parts.len());
                                 return;
@@ -239,6 +288,26 @@ impl EventHandler for Handler {
                                 println!("item_place: parts.len() = {}", parts.len());
                                 return;
                             }
+                        } else if modal_data.starts_with("theft:") {
+                            // Vol : Arrêter / Fermer les yeux (salon, message privé de la victime ;
+                            // anciens S'opposer), menus de `/steal start`, panneau du voleur.
+                            // Identifiants dans `theft::components` : valables après un redémarrage.
+                            crate::theft::handle_component(&ctx, &modal).await.map(|_| "")
+                        } else if modal_data.starts_with("property:") {
+                            // Propriétés : Arrêter une effraction, Entrer par effraction, Expulser.
+                            crate::property::handle_component(&ctx, &modal).await.map(|_| "")
+                        } else if modal_data.starts_with("shop:") {
+                            // Carrousel `/shop browse` : filtres dans l'identifiant.
+                            crate::shop::handle_browse_component(&ctx, &modal).await.map(|_| "")
+                        } else if modal_data.starts_with("shopadm:") {
+                            // Carrousel `/adminshop search`.
+                            crate::shop::admin::handle_search_component(&ctx, &modal).await.map(|_| "")
+                        } else if modal_data.starts_with("statadm:") {
+                            // Carrousel `/stat liste`.
+                            crate::stats_admin::command::handle_list_component(&ctx, &modal).await.map(|_| "")
+                        } else if modal_data.starts_with("audit:") {
+                            // Journal (`/journal`) : pages et export ; filtres dans l'identifiant.
+                            crate::audit::command::handle_component(&ctx, &modal).await.map(|_| "")
                         } else if modal_data.starts_with("tool_sel:") {
                             let parts: Vec<&str> = modal_data.split(':').collect();
                             if parts.len() == 5 {

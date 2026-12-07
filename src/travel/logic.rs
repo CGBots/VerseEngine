@@ -155,6 +155,16 @@ async fn process_due_move() -> Option<u64> {
             match next_step_logic(&current_move).await {
                 Ok(updated_move) => {
                     if current_move.is_end {
+                        // Journal : arrivée du groupe (le chef en acteur, les membres en détail).
+                        if let (Some(&leader), Some(dest)) = (current_move.members.first(), current_move.destination_id) {
+                            crate::audit::Audit::new(current_move.universe_id, "travel.arrive")
+                                .by(leader)
+                                .at_place(dest)
+                                .detail("members", current_move.members.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+                                .detail("from", current_move.source_id.map(|s| s.to_string()).unwrap_or_default())
+                                .detail("road_id", current_move.road_id.map(|r| r.to_string()).unwrap_or_default())
+                                .record();
+                        }
                         // Le voyage est totalement fini (le temps d'attente pour l'arrivée est écoulé)
                         let current = Local::now();
                         let date = format!("{:02}:{:02}:{:02}", current.hour(), current.minute(), current.second());
@@ -1045,6 +1055,10 @@ pub fn earliest_timestamp(current: Option<u64>, candidate: Option<u64>) -> Optio
     }
 }
 
+/// Un trajet (ou le reste d'un trajet) plus court que ceci est instantané : le groupe arrive
+/// aussitôt, sans attendre la seconde entière.
+pub const INSTANT_TRAVEL_SECS: f64 = 1.0;
+
 /// Résultat du calcul du prochain segment d'un voyage (voir [`plan_step`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepPlan {
@@ -1093,7 +1107,13 @@ pub fn plan_step(
     }
 
     // remaining_distance_km / speed_kmh => heures ; *3600 => secondes
-    let full_time_needed_secs = ((remaining_distance_km / speed_kmh) * 3600.0).ceil() as u64;
+    let exact_secs = (remaining_distance_km / speed_kmh) * 3600.0;
+    // Moins d'une seconde : trajet instantané, arrivée immédiate (même si un modificateur de
+    // vitesse expire entre-temps : il n'a pas le temps de jouer).
+    if exact_secs < INSTANT_TRAVEL_SECS {
+        return Ok(StepPlan::Step { remaining_distance_km, full_time_needed_secs: 0, time_to_wait_secs: 0, is_end: true });
+    }
+    let full_time_needed_secs = exact_secs.ceil() as u64;
 
     let mut time_to_wait_secs = full_time_needed_secs;
     if let Some(mod_end_ts) = modifier_end_ts {
@@ -1288,6 +1308,19 @@ mod travel_pure_tests {
         assert_eq!(plan_step(10.0, 10.0, 5.0, None, 0).unwrap(), StepPlan::Arrived);
         // dépassement de la distance (arrondis) : toujours "arrivé", jamais de distance négative
         assert_eq!(plan_step(10.0, 10.4, 5.0, None, 0).unwrap(), StepPlan::Arrived);
+    }
+
+    #[test]
+    fn a_trip_shorter_than_a_second_is_instant() {
+        let instant = |p: StepPlan| matches!(p, StepPlan::Step { time_to_wait_secs: 0, full_time_needed_secs: 0, is_end: true, .. });
+        // 10 km à 100 000 km/h : 0,36 s.
+        assert!(instant(plan_step(10.0, 0.0, 100_000.0, None, 1_000).unwrap()));
+        // Un modificateur qui expire avant ne coupe pas un trajet instantané.
+        assert!(instant(plan_step(10.0, 0.0, 100_000.0, Some(1_000 + 1), 1_000).unwrap()));
+        // Exactement une seconde : pas instantané (36 000 km/h sur 10 km).
+        assert!(matches!(plan_step(10.0, 0.0, 36_000.0, None, 0).unwrap(), StepPlan::Step { time_to_wait_secs: 1, is_end: true, .. }));
+        // Le reste d'un trajet, après un changement de vitesse, aussi.
+        assert!(instant(plan_step(10.0, 9.999, 5_000.0, None, 0).unwrap()));
     }
 
     #[test]
@@ -1511,6 +1544,16 @@ pub async fn refresh_moving_group(user_id: u64) -> Result<(), anyhow::Error> {
             // Le groupe reprend son étape d'avant : il ne doit pas rester hors de la file.
             add_move(group).await;
             Err(e)
+        }
+    }
+}
+
+/// Recalcule l'étape de tous les groupes en voyage de l'univers (vitesse du temps modifiée).
+pub async fn refresh_moving_groups_of(universe_id: mongodb::bson::oid::ObjectId) {
+    let players: Vec<u64> = MOVES.lock().await.iter().filter(|m| m.universe_id == universe_id).filter_map(|m| m.members.first().copied()).collect();
+    for user_id in players {
+        if let Err(e) = refresh_moving_group(user_id).await {
+            tracing::warn!(user = user_id, error = %e, "voyage non recalculé après le changement de vitesse du temps");
         }
     }
 }

@@ -22,6 +22,10 @@ pub struct Item {
     pub wiki_post_id: Option<ObjectId>,
     pub inventory_id: Option<ObjectId>,
     pub inventory_size: u64,
+    /// Valeur de l'objet en monnaie de l'univers (`docs/activity/SHOP_SPEC.md`) : prix par
+    /// défaut dans les adminshops. Absente des objets antérieurs : 0.
+    #[serde(default)]
+    pub value: u64,
 }
 
 pub async fn get_item_by_name(universe_id: ObjectId, item_name: &str) -> mongodb::error::Result<Option<Item>> {
@@ -62,10 +66,6 @@ impl Item {
         self.save_with_optional_session(None).await
     }
 
-    pub async fn save_with_session(self, session: &mut mongodb::ClientSession) -> mongodb::error::Result<InsertOneResult> {
-        self.save_with_optional_session(Some(session)).await
-    }
-
     pub async fn save_with_optional_session(self, session: Option<&mut mongodb::ClientSession>) -> mongodb::error::Result<InsertOneResult> {
         let db_client = get_db_client().await;
         let coll = db_client
@@ -77,6 +77,7 @@ impl Item {
         }
     }
 
+    #[cfg(test)] // seulement utilisé par les tests
     pub async fn delete(universe_id: ObjectId, item_name: &str) -> mongodb::error::Result<bool> {
         Self::delete_with_optional_session(universe_id, item_name, None).await
     }

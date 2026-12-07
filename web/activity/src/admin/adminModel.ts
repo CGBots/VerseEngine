@@ -59,11 +59,15 @@ export interface ItemDraft {
   image: string;
   inventorySize: number;
   effects: string;
+  /** Action sur une cible (texte, une ligne par réglage ou effet). */
+  action: string;
+  /** Valeur en monnaie (texte saisi). */
+  value: string;
   wiki: WikiAction;
 }
 
 export function itemDraft(item: AdminItem | null): ItemDraft {
-  if (!item) return { id: null, name: '', usage: 'none', description: '', secret: '', image: '', inventorySize: 0, effects: '', wiki: 'publish' };
+  if (!item) return { id: null, name: '', usage: 'none', description: '', secret: '', image: '', inventorySize: 0, effects: '', action: '', value: '0', wiki: 'publish' };
   return {
     id: item.id,
     name: item.name,
@@ -73,6 +77,8 @@ export function itemDraft(item: AdminItem | null): ItemDraft {
     image: item.image ?? '',
     inventorySize: item.inventory_size,
     effects: item.effects_text,
+    action: item.action_text ?? '',
+    value: String(item.value ?? 0),
     // L'objet ne retient pas ses posts wiki : par défaut, on n'y touche pas.
     wiki: 'keep',
   };
@@ -83,7 +89,17 @@ export function itemDraftError(d: ItemDraft): string | null {
   if (d.id === null && (!ITEM_NAME_RE.test(d.name) || d.name.length > 100)) return 'create_item__invalid_name';
   if (!Number.isInteger(d.inventorySize) || d.inventorySize < 0 || d.inventorySize > 10000) return 'activity_ui__admin_invalid_number';
   if (d.image.trim() && !d.image.trim().startsWith('https://')) return 'activity__invalid_image_url';
+  if (itemValue(d.value) === null) return 'item_value__invalid';
   return null;
+}
+
+/** Valeur saisie : entier de 0 à 1 000 000 000 (vide : 0), sinon `null`. */
+export function itemValue(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return 0;
+  if (!/^\d{1,10}$/.test(s)) return null;
+  const n = Number(s);
+  return n <= 1_000_000_000 ? n : null;
 }
 
 export function itemBody(d: ItemDraft): ItemBody {
@@ -94,6 +110,8 @@ export function itemBody(d: ItemDraft): ItemBody {
     image: d.image.trim(),
     inventory_size: d.inventorySize,
     effects: d.effects.trim(),
+    action: d.action.trim(),
+    value: itemValue(d.value) ?? 0,
     wiki: d.wiki,
   };
   if (d.id === null) body.name = d.name.trim();
@@ -163,4 +181,13 @@ export function bestUnit(seconds: number): { value: number; unit: 's' | 'm' | 'h
     if (seconds > 0 && seconds % f === 0) return { value: seconds / f, unit };
   }
   return { value: seconds, unit: 's' };
+}
+
+/** Message d'une erreur du serveur ; une faute dans le texte d'action donne sa ligne et sa cause. */
+export function describeError(t: (key: string, args?: Record<string, string | number>) => string, key: string, args?: Record<string, string | number>): string {
+  if (key === 'item_action__line_error' && args && typeof args.reason === 'string') {
+    const error = t(args.reason, { detail: String(args.detail ?? '') });
+    return Number(args.line) > 0 ? t(key, { line: args.line, error }) : error;
+  }
+  return t(key, args);
 }

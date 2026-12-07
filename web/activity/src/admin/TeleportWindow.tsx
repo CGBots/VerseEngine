@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { adminApi, type TeleportResponse } from '../api';
 import type { Translator } from '../i18n';
-import { filterByName, filterPlayers, selectedIds, toggle, toggleAll } from './adminModel';
+import { filterPlayers, selectedIds, toggle, toggleAll } from './adminModel';
+import { SearchSelect } from '../components/SearchSelect';
 import { AdminWindowFrame, errorKey, useServerData } from './AdminWindow';
 
 /**
@@ -12,7 +13,6 @@ import { AdminWindowFrame, errorKey, useServerData } from './AdminWindow';
 export function TeleportWindow({ t, onClose }: { t: Translator; onClose: () => void }) {
   const { data, error, reload } = useServerData(adminApi.players);
   const [query, setQuery] = useState('');
-  const [placeQuery, setPlaceQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [destination, setDestination] = useState('');
   const [busy, setBusy] = useState(false);
@@ -21,13 +21,7 @@ export function TeleportWindow({ t, onClose }: { t: Translator; onClose: () => v
 
   const players = data?.players ?? [];
   const visible = useMemo(() => filterPlayers(players, query), [players, query]);
-  // Le lieu choisi reste dans la liste même s'il ne correspond plus à la recherche.
-  const places = useMemo(() => {
-    const all = data?.places ?? [];
-    const found = filterByName(all, placeQuery, (p) => [p.name]);
-    const current = all.find((p) => p.id === destination);
-    return current && !found.includes(current) ? [current, ...found] : found;
-  }, [data, placeQuery, destination]);
+  const places = useMemo(() => (data?.places ?? []).map((p) => ({ id: p.id, label: p.name })), [data]);
   const chosen = selectedIds(players, selected);
   const names = new Map(players.map((p) => [p.user_id, p.name]));
   const allVisible = visible.length > 0 && visible.every((p) => selected.has(p.user_id));
@@ -89,13 +83,14 @@ export function TeleportWindow({ t, onClose }: { t: Translator; onClose: () => v
 
           <section className="admin-section">
             <h3>{t('activity_ui__admin_destination')}</h3>
-            <div className="admin-toolbar">
-              <input type="search" placeholder={t('activity_ui__admin_search_place')} aria-label={t('activity_ui__admin_search_place')} value={placeQuery} onChange={(e) => setPlaceQuery(e.target.value)} />
-              <select aria-label={t('activity_ui__admin_destination')} value={destination} onChange={(e) => setDestination(e.target.value)}>
-                <option value="">{t('activity_ui__admin_pick_place')}</option>
-                {places.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </select>
-            </div>
+            <SearchSelect
+              options={places}
+              value={destination}
+              label={t('activity_ui__admin_destination')}
+              placeholder={t('activity_ui__admin_pick_place')}
+              empty={t('activity_ui__shop_place_none')}
+              onChange={setDestination}
+            />
           </section>
 
           <div className="row admin-actions-row">

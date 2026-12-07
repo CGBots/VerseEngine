@@ -97,6 +97,7 @@ pub async fn create_item_detail_embed(locale: &str, item: &crate::database::item
         for effect in &item.effects {
             let res = Stat::get_stat_by_id(effect.stat_id).await;
             let stat_name = match res {
+                Ok(Some(stat)) if stat.hidden => continue,
                 Ok(Some(stat)) => stat.name,
                 _ => effect.stat_id.to_string(),
             };
@@ -105,7 +106,13 @@ pub async fn create_item_detail_embed(locale: &str, item: &crate::database::item
                 get_by_locale(locale, "item_lookup_value", None, None), effect.value.as_f64(), 
                 get_by_locale(locale, "item_lookup_type", None, None), effect.modifier_type));
         }
-        embed = embed.field(get_by_locale(locale, "item_lookup_effects", None, None), effects_text, false);
+        if !effects_text.is_empty() {
+            embed = embed.field(get_by_locale(locale, "item_lookup_effects", None, None), effects_text, false);
+        }
+    }
+
+    if let Some(action) = crate::item::service::public_action_text(item.universe_id, item._id).await {
+        embed = embed.field(get_by_locale(locale, "item_action_title", None, None), crate::item::service::action_field(&action), false);
     }
 
     if let Some(image_url) = &item.image {

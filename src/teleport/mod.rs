@@ -105,13 +105,13 @@ async fn universe_of(ctx: &Context<'_>) -> Result<ObjectId, Error> {
 async fn teleport_player(ctx: &Context<'_>, user_id: u64, destination: &str) -> Result<String, Error> {
     let universe_id = universe_of(ctx).await?;
     let dest = find_place(universe_id, destination).await?;
-    service::teleport_player(&ctx.serenity_context().http, universe_id, user_id, &dest, true).await
+    service::teleport_player(&ctx.serenity_context().http, universe_id, ctx.author().id.get(), user_id, &dest, true).await
 }
 
 async fn teleport_place(ctx: &Context<'_>, origin: &str, destination: &str) -> Result<(i64, String, String), Error> {
     let universe_id = universe_of(ctx).await?;
     let from = find_place(universe_id, origin).await?;
     let dest = find_place(universe_id, destination).await?;
-    let count = service::teleport_place(&ctx.serenity_context().http, universe_id, &from, &dest).await?;
+    let count = service::teleport_place(&ctx.serenity_context().http, universe_id, ctx.author().id.get(), &from, &dest).await?;
     Ok((count, from.name, dest.name))
 }

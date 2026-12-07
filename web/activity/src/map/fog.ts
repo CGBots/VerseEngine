@@ -13,13 +13,19 @@ export interface FogShapes {
   circles: FogCircle[];
   /** Couloirs le long des routes empruntées. */
   corridors: { points: MapPoint[]; width: number }[];
+  /** Poches entre lieux découverts proches (triangles), où la brume ne reste pas prise. */
+  pockets: MapPoint[][];
 }
 
 /** Rayon d'une destination entrevue, relatif au rayon d'un lieu découvert. */
 export const GLIMPSE = 0.45;
+/** Largeur du couloir d'une route empruntée, relative au rayon (le serveur dégage 0,6 de part et d'autre). */
+const ROAD_WIDTH = 0.9;
+/** Largeur du couloir d'une route aperçue (le serveur dégage 0,35 de part et d'autre). */
+const SEEN_ROAD_WIDTH = 0.45;
 
 /** Zones dégagées : lieux découverts (rayon plein), destinations entrevues (rayon réduit),
- * couloirs des routes empruntées. `null` : pas de brouillard. */
+ * couloirs des routes empruntées (larges) et aperçues (étroits). `null` : pas de brouillard. */
 export function fogShapes(map: MapView): FogShapes | null {
   const fog = map.fog;
   if (!fog) return null;
@@ -34,11 +40,14 @@ export function fogShapes(map: MapView): FogShapes | null {
     if (p) circles.push({ x: p.x, y: p.y, r: fog.radius * GLIMPSE });
   }
   const known = new Set(fog.roads);
+  // Routes aperçues (qui partent d'ici, ou entre deux lieux découverts) : couloir étroit.
+  const seen = new Set(fog.seen_roads ?? []);
   const corridors = map.roads
-    .filter((r) => known.has(r.id))
-    .map((r) => ({ points: roadPath(map, r.from, r.to), width: fog.radius * 0.9 }))
+    .filter((r) => known.has(r.id) || seen.has(r.id))
+    .map((r) => ({ points: roadPath(map, r.from, r.to), width: fog.radius * (known.has(r.id) ? ROAD_WIDTH : SEEN_ROAD_WIDTH) }))
     .filter((c) => c.points.length >= 2);
-  return { circles, corridors };
+  const pockets = (fog.pockets ?? []).map((t) => t.map(([x, y]) => ({ x, y })));
+  return { circles, corridors, pockets };
 }
 
 /** Rectangle dans le repère de la carte. */
@@ -60,6 +69,7 @@ export function fogFocus(map: MapView, shapes: FogShapes | null = fogShapes(map)
   const ys: number[] = [];
   for (const c of shapes.circles) xs.push(c.x - c.r, c.x + c.r), ys.push(c.y - c.r, c.y + c.r);
   for (const c of shapes.corridors) for (const p of c.points) xs.push(p.x), ys.push(p.y);
+  for (const t of shapes.pockets) for (const p of t) xs.push(p.x), ys.push(p.y);
   if (!xs.length) return null;
   const r = map.fog.radius;
   const pad = 2 * r;
@@ -108,7 +118,20 @@ export function drawFogMask(ctx: CanvasRenderingContext2D, shapes: FogShapes, sc
     c.points.forEach((p, i) => (i ? ctx.lineTo(p.x * scale, p.y * scale) : ctx.moveTo(p.x * scale, p.y * scale)));
     ctx.stroke();
   }
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  for (const t of shapes.pockets) {
+    ctx.beginPath();
+    t.forEach((p, i) => (i ? ctx.lineTo(p.x * scale, p.y * scale) : ctx.moveTo(p.x * scale, p.y * scale)));
+    ctx.fill();
+  }
   ctx.restore();
+}
+
+/** Point dans un triangle (bords compris). */
+export function insideTriangle(p: MapPoint, t: MapPoint[]): boolean {
+  const cross = (a: MapPoint, b: MapPoint) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+  const d = [cross(t[0], t[1]), cross(t[1], t[2]), cross(t[2], t[0])];
+  return !(d.some((v) => v < 0) && d.some((v) => v > 0));
 }
 
 function distToSegment(px: number, py: number, a: MapPoint, b: MapPoint): number {
@@ -138,6 +161,7 @@ export function flattenUnderFog(heights: number[], cols: number, rows: number, w
     for (const k of shapes.corridors) {
       for (let j = 1; j < k.points.length; j++) d = Math.min(d, distToSegment(x, y, k.points[j - 1], k.points[j]) - k.width / 2);
     }
+    if (d > 0 && shapes.pockets.some((t) => insideTriangle({ x, y }, t))) d = 0;
     const keep = Math.min(1, Math.max(0, 1 - d / fade));
     return Math.round(sea + (h - sea) * keep * keep * (3 - 2 * keep));
   });

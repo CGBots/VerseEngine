@@ -42,6 +42,7 @@ pub async fn populate_test(ctx: Context<'_>) -> Result<(), Error> {
             wiki_post_id: None,
             inventory_id: None,
             inventory_size: 0,
+            value: 0,
         };
 
         let item_id = item._id;

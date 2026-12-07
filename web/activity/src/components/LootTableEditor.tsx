@@ -1,9 +1,11 @@
 import { useEffect, useId, useMemo, useState } from 'react';
-import { ApiError, placeApi, type LootState, type LootTarget } from '../api';
+import { ApiError, placeApi, roadApi, type LootState, type LootTarget } from '../api';
 import type { Translator } from '../i18n';
 import { formFromState, formToBody, newEntry, newItemRow, type EntryRow, type ItemRow, type LootError, type LootForm } from '../placeSheet';
 import { formatDuration } from '../time';
 import { CloseIcon } from './icons/Icons';
+import { HelpButton } from '../help/HelpButton';
+import { movable } from '../windowMove';
 
 const errorKey = (e: unknown) => (e instanceof ApiError ? e.key : 'activity__internal_error');
 
@@ -12,6 +14,8 @@ interface Props {
   placeId: string;
   placeName: string;
   hasCentral: boolean;
+  /** `road` : `placeId` est le salon d'une route (une seule table, celle de la route). */
+  kind?: 'place' | 'road';
   onClose: () => void;
   /** Table enregistrée : la fiche relit son résumé. */
   onSaved: () => void;
@@ -73,7 +77,7 @@ function RowFields({ t, row, readOnly, isSetHeader, inSet, listId, onChange, onR
 /** Éditeur complet de la table de butin d'un lieu (catégorie ou salon central) : objets seuls et
  *  ensembles, probabilités, quantités, stock, secret, recharge et délai. Validé ici puis par le
  *  serveur ; l'état affiché après l'enregistrement est celui relu sur le serveur. */
-export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, onSaved }: Props) {
+export function LootTableEditor({ t, placeId, placeName, hasCentral, kind = 'place', onClose, onSaved }: Props) {
   const listId = useId();
   const [target, setTarget] = useState<LootTarget>('category');
   const [state, setState] = useState<LootState | null>(null);
@@ -88,8 +92,7 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
     setForm(null);
     setError(null);
     setSaved(false);
-    placeApi
-      .loot(placeId, target)
+    (kind === 'road' ? roadApi.loot(placeId) : placeApi.loot(placeId, target))
       .then((s) => {
         if (!alive) return;
         setState(s);
@@ -99,7 +102,7 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
     return () => {
       alive = false;
     };
-  }, [placeId, target, t]);
+  }, [placeId, target, kind, t]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -131,7 +134,7 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
     setBusy(true);
     setError(null);
     try {
-      const fresh = await placeApi.saveLoot(placeId, target, checked.value);
+      const fresh = kind === 'road' ? await roadApi.saveLoot(placeId, checked.value) : await placeApi.saveLoot(placeId, target, checked.value);
       setState(fresh);
       setForm(formFromState(fresh));
       setSaved(true);
@@ -147,7 +150,7 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog loot-dialog" role="dialog" aria-modal="true" aria-labelledby={`${listId}-title`} onClick={(e) => e.stopPropagation()}>
+      <div ref={movable('loot')} className="dialog loot-dialog" role="dialog" aria-modal="true" aria-labelledby={`${listId}-title`} onClick={(e) => e.stopPropagation()}>
         <header>
           <h2 id={`${listId}-title`}>{t('activity_ui__loot_title', { place: placeName })}</h2>
           <button type="button" className="icon-button" aria-label={t('activity_ui__close')} onClick={onClose}>
@@ -163,7 +166,7 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
             ))}
           </div>
         )}
-        <p className="muted">{target === 'category' ? t('activity_ui__loot_target_category_help') : t('activity_ui__loot_target_central_help')}</p>
+        <p className="muted">{kind === 'road' ? t('activity_ui__loot_target_road_help') : target === 'category' ? t('activity_ui__loot_target_category_help') : t('activity_ui__loot_target_central_help')}</p>
         {!form ? (
           <p className="muted">{error ?? t('activity_ui__loading')}</p>
         ) : (
@@ -231,7 +234,10 @@ export function LootTableEditor({ t, placeId, placeName, hasCentral, onClose, on
                 <button type="button" className="secondary" onClick={() => update((rows) => [...rows, newEntry('set')])}>{t('activity_ui__loot_add_set')}</button>
               </div>
             )}
-            <p className="muted">{t('activity_ui__loot_help')}</p>
+            <p className="muted">
+              {t('activity_ui__loot_help')}
+              <HelpButton t={t} topic="loot" />
+            </p>
             {error && <p className="travel-message" role="alert">{error}</p>}
             {saved && <p className="travel-message" role="status">{t('activity_ui__loot_saved')}</p>}
             <div className="row end">

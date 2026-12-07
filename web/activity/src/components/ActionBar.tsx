@@ -5,7 +5,7 @@ import { Countdown } from './Countdown';
 import { TimedProgress } from './TimedProgress';
 
 /** Fenêtres du mode admin ouvertes depuis la barre d'actions. */
-export type AdminWindow = 'recipes' | 'items' | 'teleport';
+export type AdminWindow = 'recipes' | 'items' | 'teleport' | 'universe' | 'audit' | 'shops' | 'dashboard' | 'stats' | 'shuttles' | 'properties' | 'music';
 
 interface Props {
   t: Translator;
@@ -18,9 +18,23 @@ interface Props {
   travelOpen: boolean;
   craftOpen: boolean;
   inventoryOpen: boolean;
+  tradeOpen: boolean;
+  /** Un joueur est présent, ou un échange existe : « Échanger » a un sens. */
+  tradePossible: boolean;
+  /** Proposition reçue : le bouton pulse. */
+  tradePulse: boolean;
+  /** Fenêtre de vol ouverte. */
+  theftOpen: boolean;
+  /** Quelqu'un ou un contenant à viser ici, ou un vol en cours : « Voler » a un sens. */
+  theftPossible: boolean;
+  /** Fenêtre des boutiques du lieu ouverte. */
+  shopOpen: boolean;
+  onShop: () => void;
+  onTheft: () => void;
   onTravel: () => void;
   onCraft: () => void;
   onInventory: () => void;
+  onTrade: () => void;
   onFarm: () => void;
   onStopCraft: () => void;
   onStopFarm: () => void;
@@ -33,11 +47,11 @@ interface Props {
  * n'est pas permis est grisé, d'après l'état relu par l'API. L'inventaire se consulte toujours.
  * Voyage est tout en bas.
  */
-export function ActionBar({ t, occupation, busy, craft, farm, message, travelOpen, craftOpen, inventoryOpen, onTravel, onCraft, onInventory, onFarm, onStopCraft, onStopFarm, onElapsed }: Props) {
+export function ActionBar({ t, occupation, busy, craft, farm, message, travelOpen, craftOpen, inventoryOpen, tradeOpen, tradePossible, tradePulse, theftOpen, theftPossible, shopOpen, onShop, onTheft, onTravel, onCraft, onInventory, onTrade, onFarm, onStopCraft, onStopFarm, onElapsed }: Props) {
   const can = availability(occupation, busy);
   return (
     <nav className="actions" aria-label={t('activity_ui__actions')}>
-      <button type="button" className={`action${occupation === 'farm' ? ' active' : ''}`} disabled={!can.farm} onClick={onFarm}>
+      <button type="button" className={`action secondary${occupation === 'farm' ? ' active' : ''}`} disabled={!can.farm} onClick={onFarm}>
         {occupation === 'farm' ? t('activity_ui__farm_in_progress') : t('activity_ui__farm')}
       </button>
       {farm && (
@@ -52,7 +66,7 @@ export function ActionBar({ t, occupation, busy, craft, farm, message, travelOpe
 
       <button
         type="button"
-        className={`action${occupation === 'craft' ? ' active' : ''}`}
+        className={`action secondary${occupation === 'craft' ? ' active' : ''}`}
         disabled={!can.craft}
         aria-pressed={craftOpen}
         onClick={onCraft}
@@ -70,15 +84,39 @@ export function ActionBar({ t, occupation, busy, craft, farm, message, travelOpe
         </div>
       )}
 
+      <button
+        type="button"
+        className={`action secondary${occupation === 'trade' ? ' active' : ''}${tradePulse ? ' pulse' : ''}`}
+        disabled={!can.trade || (!tradePossible && !tradePulse)}
+        aria-pressed={tradeOpen}
+        onClick={onTrade}
+      >
+        {occupation === 'trade' ? t('activity_ui__trade_in_progress') : t('activity_ui__trade')}
+      </button>
+
+      <button
+        type="button"
+        className={`action secondary${occupation === 'theft' ? ' active' : ''}`}
+        disabled={!can.theft || (!theftPossible && occupation !== 'theft')}
+        aria-pressed={theftOpen}
+        onClick={onTheft}
+      >
+        {occupation === 'theft' ? t('activity_ui__theft_in_progress') : t('activity_ui__theft')}
+      </button>
+
       <button type="button" className="action secondary" disabled={!can.inventory} aria-pressed={inventoryOpen} onClick={onInventory}>
         {t('activity_ui__inventory')}
+      </button>
+
+      <button type="button" className="action secondary" disabled={occupation === 'travel' || occupation === 'trade' || occupation === 'theft'} aria-pressed={shopOpen} onClick={onShop}>
+        {t('activity_ui__shop')}
       </button>
 
       {message && <p className="action-message" role="status">{message}</p>}
 
       <button
         type="button"
-        className={`action action-travel${occupation === 'travel' ? ' active' : ''}`}
+        className={`action secondary action-travel${occupation === 'travel' ? ' active' : ''}`}
         disabled={!can.travel}
         aria-pressed={travelOpen}
         onClick={onTravel}
@@ -101,7 +139,6 @@ interface AdminProps {
   canMusic: boolean;
   onOpen: (w: AdminWindow) => void;
   onImport: () => void;
-  onMusic: () => void;
 }
 
 /**
@@ -109,27 +146,31 @@ interface AdminProps {
  * d'Inventaire), Carte (import), Musique, et Téléporter tout en bas, à la place de Voyage. Farm n'a pas
  * d'équivalent : l'admin gère l'univers, il ne joue pas. Le serveur revérifie les droits.
  */
-export function AdminActionBar({ t, open, canImport, canTeleport, canMusic, onOpen, onImport, onMusic }: AdminProps) {
-  const button = (w: AdminWindow, label: string, extra = '') => (
-    <button type="button" className={`action${extra}`} aria-pressed={open === w} onClick={() => onOpen(w)}>
+export function AdminActionBar({ t, open, canImport, canTeleport, canMusic, onOpen, onImport }: AdminProps) {
+  // Toutes les fenêtres admin se valent : même couleur, même espacement.
+  const button = (w: AdminWindow, label: string) => (
+    <button type="button" className="action secondary" aria-pressed={open === w} onClick={() => onOpen(w)}>
       {t(label)}
     </button>
   );
   return (
     <nav className="actions admin-actions" aria-label={t('activity_ui__admin_actions')}>
       {button('recipes', 'activity_ui__admin_recipes')}
-      {button('items', 'activity_ui__admin_items', ' secondary')}
+      {button('items', 'activity_ui__admin_items')}
+      {button('shops', 'activity_ui__shop_admin_title')}
+      {button('shuttles', 'activity_ui__shuttle_admin_title')}
+      {button('properties', 'activity_ui__property_admin_title')}
+      {button('stats', 'activity_ui__stats_title')}
       {canImport && (
         <button type="button" className="action secondary" onClick={onImport}>
           {t('activity_ui__import_title')}
         </button>
       )}
-      {canMusic && (
-        <button type="button" className="action secondary" onClick={onMusic}>
-          {t('activity_ui__music_admin_title')}
-        </button>
-      )}
-      {canTeleport && button('teleport', 'activity_ui__admin_teleport', ' action-travel')}
+      {canMusic && button('music', 'activity_ui__music_admin_title')}
+      {canTeleport && button('teleport', 'activity_ui__admin_teleport')}
+      {canImport && button('universe', 'activity_ui__universe_settings')}
+      {canTeleport && button('audit', 'activity_ui__audit_title')}
+      {canTeleport && button('dashboard', 'activity_ui__dashboard_title')}
     </nav>
   );
 }

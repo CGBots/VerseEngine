@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ApiError, placeApi, type PlaceSheetView, type PublishReport, type PublishStatus } from '../api';
+import { theftApi } from '../theft/api';
 import { openExternal } from '../discord';
 import type { Translator } from '../i18n';
 import { charCount, formatPopulation } from '../placeSheet';
 import { CloseIcon } from './icons/Icons';
+import { movable } from '../windowMove';
 import { LootTableEditor } from './LootTableEditor';
+import { PlaceProperties } from '../property/PlaceProperties';
 import { burgSummary } from './PlaceLore';
 
 // Clés écrites en entier : le test des traductions les cherche telles quelles dans le code.
-const STATUS_KEY: Record<PublishStatus, string> = {
+export const STATUS_KEY: Record<PublishStatus, string> = {
   created: 'activity_ui__wiki_created',
   updated: 'activity_ui__wiki_updated',
   recreated: 'activity_ui__wiki_recreated',
@@ -24,12 +27,14 @@ interface Props {
   locale: string;
   /** Incrémenté à chaque `map_updated` : la fiche se relit (lieu modifié ailleurs). */
   version: number;
+  /** Clic sur une route : ouvre sa fenêtre (`RoadSheet`). */
+  onOpenRoad: (id: string) => void;
   onClose: () => void;
 }
 
 /** Fiche d'un lieu en mode admin : informations, texte de la fiche (enregistrer, publier dans le
  *  forum wiki de chaque serveur) et accès à l'éditeur de sa table de butin. */
-export function PlaceSheet({ placeId, t, locale, version, onClose }: Props) {
+export function PlaceSheet({ placeId, t, locale, version, onOpenRoad, onClose }: Props) {
   const [sheet, setSheet] = useState<PlaceSheetView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -84,11 +89,25 @@ export function PlaceSheet({ placeId, t, locale, version, onClose }: Props) {
     try {
       await action();
     } catch (e) {
-      setMessage(t(errorKey(e)));
+      setMessage(t(errorKey(e), e instanceof ApiError ? e.args : undefined));
     } finally {
       setBusy(false);
     }
   };
+  /** Protège ou expose un contenant du lieu ; la fiche affichée suit la réponse du serveur. */
+  const onProtect = async (toolId: string, isProtected: boolean) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await theftApi.setContainerProtected(toolId, isProtected);
+      setSheet((s) => (s ? { ...s, containers: s.containers?.map((c) => (c.tool_id === r.tool_id ? { ...c, protected: r.protected } : c)) } : s));
+    } catch (e) {
+      setMessage(t(e instanceof ApiError ? e.key : 'activity__internal_error'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const onSave = () => void run(async () => {
     await save();
     setMessage(t('activity_ui__place_saved'));
@@ -112,7 +131,7 @@ export function PlaceSheet({ placeId, t, locale, version, onClose }: Props) {
   );
   if (!sheet)
     return (
-      <div className="place-sheet floating-window" role="dialog" aria-label={t('activity_ui__place_sheet')}>
+      <div ref={movable('place-sheet')} className="place-sheet floating-window" role="dialog" aria-label={t('activity_ui__place_sheet')}>
         {header}
         <p className="muted">{loadError ? t(loadError) : t('activity_ui__loading')}</p>
       </div>
@@ -124,7 +143,7 @@ export function PlaceSheet({ placeId, t, locale, version, onClose }: Props) {
     <a href={url} onClick={(e) => { e.preventDefault(); void openExternal(url); }}>{label}</a>
   );
   return (
-    <div className="place-sheet floating-window" role="dialog" aria-label={t('activity_ui__place_sheet')}>
+    <div ref={movable('place-sheet')} className="place-sheet floating-window" role="dialog" aria-label={t('activity_ui__place_sheet')}>
       {header}
       <dl className="place-facts">
         <dt>{t('activity_ui__place_channels')}</dt>
@@ -167,13 +186,45 @@ export function PlaceSheet({ placeId, t, locale, version, onClose }: Props) {
         )}
         <dt>{t('activity_ui__place_roads')}</dt>
         <dd>
-          {sheet.roads.length === 0
-            ? t('activity_ui__place_no_road')
-            : sheet.roads.map((r) => `${r.to_name ?? r.name} (${r.distance_km} km${r.secret ? `, ${t('activity_ui__place_secret_road')}` : ''})`).join(' · ')}
+          {sheet.roads.length === 0 ? (
+            t('activity_ui__place_no_road')
+          ) : (
+            <ul className="place-roads">
+              {sheet.roads.map((r) => (
+                <li key={r.id}>
+                  <button type="button" className="link-button" title={t('activity_ui__road_open')} onClick={() => onOpenRoad(r.id)}>
+                    {`${r.to_name ?? r.name} (${r.distance_km} km${r.secret ? `, ${t('activity_ui__place_secret_road')}` : ''})`}
+                  </button>
+                  {r.impassable && <span className="place-road-impassable">{t('activity_ui__place_impassable')}{r.crossing ? ` · ${t('activity_ui__place_crossing')}` : ''}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
         </dd>
         <dt>{t('activity_ui__place_players', { count: sheet.players_total })}</dt>
         <dd>{sheet.players.length === 0 ? t('activity_ui__place_nobody') : sheet.players.map((p) => p.name ?? p.user_id).join(', ')}</dd>
+        {!!sheet.containers?.length && (
+          <>
+            <dt>{t('activity_ui__theft_containers_here')}</dt>
+            <dd className="place-containers">
+              {sheet.containers.map((c) => (
+                // Contenant protégé : impossible à voler (THEFT_SPEC.md). Modifiable par un admin.
+                <label key={c.tool_id} className="place-container">
+                  <input
+                    type="checkbox"
+                    checked={c.protected}
+                    disabled={busy || !sheet.can_edit}
+                    onChange={(e) => void onProtect(c.tool_id, e.target.checked)}
+                  />
+                  {c.name} · {t(c.protected ? 'activity_ui__protect_on' : 'activity_ui__protect_toggle')}
+                </label>
+              ))}
+            </dd>
+          </>
+        )}
       </dl>
+
+      <PlaceProperties t={t} placeId={sheet.id} version={version} readOnly />
 
       <label className="place-description">
         <span className="label">{t('activity_ui__place_description')}</span>

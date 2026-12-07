@@ -7,7 +7,15 @@ export type ServerEvent =
   | 'inventory_updated'
   | 'craft_updated'
   | 'farm_updated'
+  | 'trade_updated'
+  | 'theft_updated'
   | 'music_updated'
+  | 'universe_updated'
+  | 'shop_updated'
+  | 'shuttle_updated'
+  | 'property_updated'
+  | 'access_updated'
+  | 'presence_updated'
   | 'resync';
 
 const KNOWN: readonly string[] = [
@@ -18,7 +26,15 @@ const KNOWN: readonly string[] = [
   'inventory_updated',
   'craft_updated',
   'farm_updated',
+  'trade_updated',
+  'theft_updated',
   'music_updated',
+  'universe_updated',
+  'shop_updated',
+  'shuttle_updated',
+  'property_updated',
+  'access_updated',
+  'presence_updated',
   'resync',
 ];
 
@@ -55,11 +71,21 @@ export function coalesce(onEvents: (events: ServerEvent[]) => void, delayMs = 40
   };
 }
 
+/** Sans message du serveur (battement toutes les 25 s) pendant ce délai, la connexion est morte. */
+const SILENCE_MS = 60_000;
+/** Délai d'ouverture : au-delà, la tentative est abandonnée. */
+const OPEN_TIMEOUT_MS = 10_000;
+
 /**
  * WebSocket authentifiée par premier message (le jeton n'apparaît pas dans l'URL). Se reconnecte
- * avec back-off et émet `resync` à chaque reconnexion, pour tout relire.
+ * avec back-off et émet `resync` à chaque reconnexion, pour tout relire. `onRefused` : le serveur
+ * ne connaît plus la session (redémarrage) ; `onStatus` : connexion établie ou perdue.
  */
-export function connectRealtime(getToken: () => string | null, onEvent: (e: ServerEvent) => void): () => void {
+export function connectRealtime(
+  getToken: () => string | null,
+  onEvent: (e: ServerEvent) => void,
+  { onRefused, onStatus }: { onRefused?: () => Promise<boolean>; onStatus?: (up: boolean) => void } = {},
+): () => void {
   let socket: WebSocket | null = null;
   let attempt = 0;
   let stopped = false;
@@ -69,14 +95,23 @@ export function connectRealtime(getToken: () => string | null, onEvent: (e: Serv
     const token = getToken();
     if (stopped || !token) return;
     const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`;
-    socket = new WebSocket(url);
+    let refused = false;
+    const ws = new WebSocket(url);
+    socket = ws;
+    // Le relais de Discord peut laisser une connexion ouverte sans jamais répondre.
+    let watchdog = window.setTimeout(() => ws.close(), OPEN_TIMEOUT_MS);
     socket.onopen = () => socket?.send(JSON.stringify({ type: 'auth', token }));
     socket.onmessage = (msg) => {
+      window.clearTimeout(watchdog);
+      watchdog = window.setTimeout(() => ws.close(), SILENCE_MS);
       try {
         const data = JSON.parse(String(msg.data)) as { type?: string };
         if (data.type === 'hello') {
           if (attempt > 0) onEvent('resync');
           attempt = 0;
+          onStatus?.(true);
+        } else if (data.type === 'error') {
+          refused = true;
         } else if (data.type && KNOWN.includes(data.type)) {
           onEvent(data.type as ServerEvent);
         }
@@ -85,9 +120,16 @@ export function connectRealtime(getToken: () => string | null, onEvent: (e: Serv
       }
     };
     socket.onclose = () => {
+      window.clearTimeout(watchdog);
       if (stopped) return;
-      timer = window.setTimeout(open, backoffMs(attempt));
-      attempt += 1;
+      onStatus?.(false);
+      const again = (delay: number) => {
+        if (stopped) return;
+        timer = window.setTimeout(open, delay);
+        attempt += 1;
+      };
+      if (refused && onRefused) void onRefused().then((ok) => again(ok ? 0 : backoffMs(attempt)));
+      else again(backoffMs(attempt));
     };
   };
 

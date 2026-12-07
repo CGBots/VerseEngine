@@ -82,7 +82,7 @@ pub enum PreviousAccess {
 }
 
 /// Accès à retirer pour un groupe à sa position actuelle.
-async fn previous_access(group: &TravelGroup) -> Result<PreviousAccess, Error> {
+pub(crate) async fn previous_access(group: &TravelGroup) -> Result<PreviousAccess, Error> {
     Ok(match group.actual_space_type {
         SpaceType::Place => match get_place_by_category_id(group.universe_id, group.actual_space_id).await.map_err(|_| "teleport__database_error")? {
             Some(p) => PreviousAccess::PlaceRole { server_id: p.server_id, role_id: p.role },
@@ -162,10 +162,15 @@ async fn write_groups(groups: &[&TravelGroup]) -> Result<(), Error> {
 /// supprimé). S'il voyage en groupe, il le quitte ; les autres continuent. Renvoie le nom du lieu.
 ///
 /// `announce` : annoncer l'arrivée dans le salon générique du lieu (une téléportation groupée
-/// l'annonce une seule fois pour tous, voir [`teleport_players`]).
-pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, user_id: u64, dest: &Place, announce_arrival: bool) -> Result<String, Error> {
+/// l'annonce une seule fois pour tous, voir [`teleport_players`]). `admin` : qui téléporte
+/// (journal).
+pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, admin: u64, user_id: u64, dest: &Place, announce_arrival: bool) -> Result<String, Error> {
     let group = get_group_of_user(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
     let plan = plan_player_move(universe_id, user_id, group.as_ref(), dest)?;
+    // Un échange suppose les deux joueurs au même lieu : il est annulé avant le déplacement.
+    crate::trade::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
+    // Le voleur téléporté quitte le lieu : son vol est annulé.
+    crate::theft::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
     let previous = match &group {
         Some(g) => previous_access(g).await?,
         None => PreviousAccess::Nothing,
@@ -175,6 +180,8 @@ pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, user_id: u
     let mut groups = vec![&plan.moved];
     groups.extend(plan.rest.as_ref());
     write_groups(&groups).await?;
+    // Navette : le groupe téléporté (ou le joueur seul) n'est plus à bord.
+    crate::shuttle::service::forget_group(universe_id, plan.moved._id).await;
 
     // File des voyages : le groupe quitte la file ; s'il reste des voyageurs, ils y reviennent.
     if plan.was_moving {
@@ -184,6 +191,7 @@ pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, user_id: u
         }
     }
 
+    audit(universe_id, admin, user_id, group.as_ref(), dest).detail("was_moving", plan.was_moving).record();
     apply_access(http, user_id, &previous, dest).await;
     if announce_arrival {
         announce(http, universe_id, &[user_id], dest).await;
@@ -202,10 +210,10 @@ pub struct TeleportOutcome {
 
 /// Téléporte plusieurs joueurs vers `dest`, un par un (mêmes règles que `/teleport player`), puis
 /// annonce en un seul message ceux qui sont arrivés.
-pub async fn teleport_players(http: &Arc<Http>, universe_id: ObjectId, user_ids: &[u64], dest: &Place) -> Vec<TeleportOutcome> {
+pub async fn teleport_players(http: &Arc<Http>, universe_id: ObjectId, admin: u64, user_ids: &[u64], dest: &Place) -> Vec<TeleportOutcome> {
     let mut outcomes = Vec::with_capacity(user_ids.len());
     for &user_id in user_ids {
-        let result = teleport_player(http, universe_id, user_id, dest, false).await.map_err(|e| e.to_string());
+        let result = teleport_player(http, universe_id, admin, user_id, dest, false).await.map_err(|e| e.to_string());
         outcomes.push(TeleportOutcome { user_id, result });
     }
     let arrived: Vec<u64> = outcomes.iter().filter(|o| o.result.is_ok()).map(|o| o.user_id).collect();
@@ -214,7 +222,7 @@ pub async fn teleport_players(http: &Arc<Http>, universe_id: ObjectId, user_ids:
 }
 
 /// Téléporte tous les groupes arrêtés dans `from` vers `dest`. Renvoie le nombre de joueurs.
-pub async fn teleport_place(http: &Arc<Http>, universe_id: ObjectId, from: &Place, dest: &Place) -> Result<i64, Error> {
+pub async fn teleport_place(http: &Arc<Http>, universe_id: ObjectId, admin: u64, from: &Place, dest: &Place) -> Result<i64, Error> {
     if from.category_id == dest.category_id {
         return Err("teleport__same_place".into());
     }
@@ -222,16 +230,39 @@ pub async fn teleport_place(http: &Arc<Http>, universe_id: ObjectId, from: &Plac
     if groups.is_empty() {
         return Err("teleport__nobody_here".into());
     }
+    // Un échange suppose les deux joueurs au même lieu : il est annulé avant le déplacement.
+    for user_id in groups.iter().flat_map(|g| g.members.iter().copied()) {
+        crate::trade::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
+        crate::theft::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
+    }
     let moved: Vec<TravelGroup> = groups.iter().map(|g| relocate(g, dest)).collect();
     write_groups(&moved.iter().collect::<Vec<_>>()).await?;
+    for g in &moved {
+        crate::shuttle::service::forget_group(universe_id, g._id).await;
+    }
 
     let previous = PreviousAccess::PlaceRole { server_id: from.server_id, role_id: from.role };
     let members: Vec<u64> = moved.iter().flat_map(|g| g.members.iter().copied()).collect();
+    for g in &groups {
+        for &user_id in &g.members {
+            audit(universe_id, admin, user_id, Some(g), dest).detail("whole_place", true).record();
+        }
+    }
     for &user_id in &members {
         apply_access(http, user_id, &previous, dest).await;
     }
     announce(http, universe_id, &members, dest).await;
     Ok(members.len() as i64)
+}
+
+/// Entrée du journal `teleport.player` : l'admin, le joueur, la destination et d'où il venait.
+fn audit(universe_id: ObjectId, admin: u64, user_id: u64, group: Option<&TravelGroup>, dest: &Place) -> crate::audit::Audit {
+    let a = crate::audit::Audit::new(universe_id, "teleport.player").by(admin).target_player(user_id).at_place_named(dest.category_id, dest.name.clone());
+    match group {
+        Some(g) if g.actual_space_type == SpaceType::Road => a.detail_id("from_road", g.actual_space_id),
+        Some(g) => a.detail_id("from_place", g.actual_space_id),
+        None => a,
+    }
 }
 
 /// Accès Discord : retire celui de l'ancienne position, donne le rôle du lieu de destination.

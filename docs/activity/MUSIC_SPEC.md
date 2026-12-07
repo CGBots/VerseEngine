@@ -81,7 +81,7 @@ Risques signalés à l'utilisateur pour M1 (22/11/2026) : conditions d'utilisati
 ## 8. S3 livrée : lecteur dans l'activité (22/11/2026)
 
 - `web/activity/src/music/` : `shuffle.ts` (aléatoire en boucle, jamais deux fois le même morceau d'affilée, y compris d'un tour à l'autre ; suit les changements de bibliothèque sans relancer le tour), `settings.ts` (volume et coupure, gardés dans ce navigateur seulement, lecture tolérante), `player.ts` (lecteur : fondu de 2 s au changement d'endroit, enchaînement, silence là où rien n'est prévu, morceau illisible sauté sans boucler, préchargement du suivant, URL `blob:` libérées, son bloqué par le navigateur → bouton « Activer la musique »).
-- `MusicControl` : petite commande en haut à droite de la carte (titre, coupure, volume), absente tant qu'aucune musique n'est prévue. La playlist est relue au déplacement (`travel_updated`, actions de voyage, fin d'un trajet), au changement de bibliothèque (`music_updated`) et à la reconnexion.
+- `MusicControl` : petite commande sur une ligne en haut à droite de la carte (titre, coupure ; la barre de volume se montre au survol de l'icône, ou d'un appui sur écran tactile), absente tant qu'aucune musique n'est prévue. La playlist est relue au déplacement (`travel_updated`, actions de voyage, fin d'un trajet), au changement de bibliothèque (`music_updated`) et à la reconnexion.
 - CSP de l'activité : `media-src 'self' blob:` ajouté (sinon le son téléchargé avec le jeton ne pourrait pas être lu).
 - Vérifié dans Chromium (`music-harness.html`, page de développement absente du build ; `web/activity/e2e/music-harness.cjs`, avec la CSP réelle) : lecture depuis `blob:` (temps qui avance), fondu à l'entrée, bascule sur la musique de la route au déplacement, coupure gardée. Le cas « son bloqué » ne se produit pas dans Chromium sans écran : il est couvert par les tests du lecteur.
 - **À vérifier dans le vrai client Discord** : que la CSP de Discord laisse jouer un son depuis `blob:` dans l'activité.
@@ -100,3 +100,16 @@ Risques signalés à l'utilisateur pour M1 (22/11/2026) : conditions d'utilisati
 - Client : `music/youtubeEmbed.ts` (adresse, `sandbox`, protocole de messages), `YouTubeFrame` (lecteur visible), moteur (`player.ts`) qui alterne fichiers et vidéos, respecte « Masquer » et se replie sur les fichiers si le lecteur ne se charge pas ; commande et lecteur empilés en haut à droite de la carte (rien ne recouvre le lecteur). Page admin : formulaire « Ajouter une vidéo YouTube ».
 - Tests : moteur (vidéo affichée et volume transmis, « Masquer » sans pause, silence s'il n'y a que des vidéos, repli) ; protocole (adresse, `sandbox` sans `allow-same-origin` par le proxy, évènements) ; intégration MongoDB (ajout, lien refusé, pas de fichier, playlist mixte) ; Chromium avec la CSP réelle et un faux lecteur au même protocole : 200 × 200, commandes reçues, « Masquer », fichier qui prend le relais.
 - **À vérifier dans le vrai client Discord** (impossible ici, YouTube injoignable) : que le lecteur officiel se charge par le proxy de Discord dans un cadre isolé. Sinon, l'activité joue les seuls fichiers audio, automatiquement.
+
+## 11. YouTube retiré, SoundCloud à la place (25/11/2026)
+
+- **YouTube est retiré** : son lecteur ne peut pas jouer dans Discord (les serveurs de YouTube
+  sont bloqués par Discord). Plus d'ajout (`/api/admin/music/youtube` supprimé), plus de lecteur
+  vidéo, plus de case « Masquer » ; CSP de l'activité : `frame-src 'self'`. Les anciens morceaux
+  YouTube sont lus sans erreur (`TrackOrigin::Removed`), jamais joués, et supprimés au démarrage
+  de l'activité (`database::music::delete_removed_tracks`). Les sections 3.3 et 10 sont caduques.
+- **SoundCloud** (API officielle, `src/music/soundcloud.rs`) : **désactivé tant que
+  `SOUNDCLOUD_CLIENT_ID` et `SOUNDCLOUD_CLIENT_SECRET` ne sont pas fournis**. Le bot relaie le
+  flux AAC (HLS) du morceau en un seul flux audio (`/api/music/sc/{jeton}`), lu par l'élément
+  audio comme un fichier ; le titre affiché renvoie vers la page du morceau (attribution).
+  Origine en base : `{ kind: "soundcloud", urn, permalink_url }`.

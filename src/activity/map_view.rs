@@ -66,8 +66,7 @@ pub fn computed_map(universe_id: ObjectId, places: &[Place], roads: &[Road], now
         road_paths: vec![],
         background: None,
         style: None,
-        updated_at: now,
-    }
+        updated_at: now, kept: Default::default() }
 }
 
 /// Lieux visibles : ceux sans aucune route, ceux reliés par au moins une route visible, et ceux
@@ -292,8 +291,7 @@ mod real_vector {
                 cols: t.cols as u32, rows: t.rows as u32, heights: t.heights.iter().map(|&h| ((h.min(100) as u32 * 255) / 100) as u8).collect(),
             }),
             zone: None, graph_hash: None,
-            road_paths: vec![], background: None, style: Some(style.clone()), updated_at: 1,
-        };
+            road_paths: vec![], background: None, style: Some(style.clone()), updated_at: 1, kept: Default::default() };
         let t = std::time::Instant::now();
         let dto = super::build_map_dto(&map, &[], &[], &Default::default(), &[], 0);
         let first = t.elapsed();
@@ -328,7 +326,21 @@ mod dump {
             let roads: Vec<crate::database::road::Road> = crate::database::road::get_roads_by_universe(id).await.unwrap().try_collect().await.unwrap();
             let visible = roads.iter().map(|r| r.channel_id).collect();
             let always: Vec<u64> = places.iter().map(|p| p.category_id).collect();
-            let dto = super::build_map_dto(&map, &places, &roads, &visible, &always, 0);
+            let mut dto = super::build_map_dto(&map, &places, &roads, &visible, &always, 0);
+            // `MAP_DUMP_USER=<id Discord>` : la carte sous brouillard, telle que ce joueur la voit.
+            if let Ok(user) = std::env::var("MAP_DUMP_USER") {
+                use crate::database::travel::SpaceType;
+                let user: u64 = user.parse().unwrap();
+                let group = crate::database::travel::get_group_of_user(id, user).await.unwrap();
+                let known = crate::database::known_roads::known_road_ids(id, user).await.unwrap();
+                let discovery = crate::activity::fog::Discovery {
+                    here: group.as_ref().filter(|g| g.actual_space_type == SpaceType::Place).map(|g| g.actual_space_id),
+                    trip: group.as_ref().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| [g.source_id, g.destination_id].into_iter().flatten().collect()).unwrap_or_default(),
+                    current_road: group.as_ref().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| g.actual_space_id),
+                    known_roads: known,
+                };
+                dto = crate::activity::fog::apply_fog(dto, &discovery);
+            }
             std::fs::write(std::env::var("MAP_DUMP_FILE").unwrap(), serde_json::to_string(&dto).unwrap()).unwrap();
         });
     }

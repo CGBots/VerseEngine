@@ -96,6 +96,24 @@ pub async fn list(universe_id: ObjectId) -> mongodb::error::Result<Vec<MapSource
     Ok(docs.iter().filter_map(info_of).collect())
 }
 
+/// Remplace le contenu de la sauvegarde `latest` (la plus récente) par `bytes`, en gardant ses
+/// informations (graine, nom, date) : un lieu renommé met à jour le nom du bourg sans pousser
+/// hors des 3 gardées les sauvegardes plus anciennes (`MAP_EDIT_SPEC.md`). Nouveau fichier
+/// d'abord, ancien supprimé ensuite : en cas d'échec, l'ancien reste.
+pub async fn replace_content(universe_id: ObjectId, latest: &MapSourceInfo, bytes: &[u8], now: u64) -> mongodb::error::Result<MapSourceInfo> {
+    let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+    let files = db.collection::<Document>(&format!("{BUCKET}.files"));
+    let old = files.find_one(doc! {"_id": latest.file_id, "metadata.universe_id": universe_id}).await?.ok_or_else(|| mongodb::error::Error::custom("map source not found"))?;
+    let mut metadata = old.get_document("metadata").cloned().unwrap_or_default();
+    metadata.insert("patched_at", now as i64);
+    let file_id = ObjectId::new();
+    let mut up = bucket(&db).open_upload_stream(format!("{}.map", universe_id.to_hex())).id(Bson::ObjectId(file_id)).metadata(metadata).await?;
+    up.write_all(bytes).await.map_err(|e| mongodb::error::Error::custom(e.to_string()))?;
+    up.close().await.map_err(|e| mongodb::error::Error::custom(e.to_string()))?;
+    let _ = bucket(&db).delete(Bson::ObjectId(latest.file_id)).await;
+    Ok(MapSourceInfo { file_id, bytes: bytes.len() as u64, ..latest.clone() })
+}
+
 pub async fn read(file_id: ObjectId) -> mongodb::error::Result<Vec<u8>> {
     let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
     let mut stream = bucket(&db).open_download_stream(Bson::ObjectId(file_id)).await?;

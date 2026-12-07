@@ -38,7 +38,17 @@ patch("src/services/platform.ts", [
 copyFileSync(join(here, "bridge.ts"), join(root, "src", "verseengine-bridge.ts"));
 patch("src/main.ts", [[/(import \{ log \} from "@\/utils\/logger";\n)/, '$1import "./verseengine-bridge";\n']]);
 
-// 4. Polices servies par notre domaine : téléchargées une fois, ici, depuis fonts.gstatic.com.
+// 4. Relief (montagnes, collines, forêts…) affiché dans les jeux de calques « carte » : cette version
+//    d'Azgaar ne l'affiche plus par défaut (les anciennes le faisaient dans « political »).
+patch("src/app/layers-presets.ts", [
+  ...["political", "cultural", "religions", "provinces", "biomes", "physical", "poi", "emblems"].map(name => [
+    new RegExp(`(\\n  ${name}: \\[)`),
+    '$1"relief", ',
+  ]),
+  [/(\n  military: \[\n)/, '$1    "relief",\n'],
+]);
+
+// 5. Polices servies par notre domaine : téléchargées une fois, ici, depuis fonts.gstatic.com.
 const fontsFile = join(root, "src/services/fonts.ts");
 const fontsText = readFileSync(fontsFile, "utf8");
 const urls = [...new Set(fontsText.match(/https:\/\/fonts\.gstatic\.com\/s\/[A-Za-z0-9_./-]+\.woff2/g) ?? [])];

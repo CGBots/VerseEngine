@@ -25,6 +25,10 @@ pub struct KnownRoads {
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[serde(default)]
     pub road_ids: Vec<u64>,
+    /// Moment (secondes UNIX) où le joueur a découvert toute la carte disponible (brouillard) :
+    /// la félicitation ne part qu'une fois.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_completed_at: Option<u64>,
 }
 
 fn collection() -> impl std::future::Future<Output = mongodb::Collection<KnownRoads>> {
@@ -45,6 +49,30 @@ pub async fn remember_road(universe_id: ObjectId, user_ids: &[u64], road_id: u64
     Ok(())
 }
 
+/// Note que `user_id` a découvert toute la carte. Vrai seulement la première fois (écriture
+/// conditionnelle : deux départs simultanés ne félicitent pas deux fois).
+pub async fn mark_map_completed(universe_id: ObjectId, user_id: u64, now: u64) -> mongodb::error::Result<bool> {
+    let r = get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<mongodb::bson::Document>(KNOWN_ROADS_COLLECTION_NAME)
+        .update_one(
+            doc! {"universe_id": universe_id, "user_id": user_id.to_string(), "map_completed_at": {"$exists": false}},
+            doc! {"$set": {"map_completed_at": now as i64}},
+        )
+        .await?;
+    Ok(r.modified_count > 0)
+}
+
+/// Moment où `user_id` a découvert toute la carte, s'il l'a fait.
+pub async fn map_completed_at(universe_id: ObjectId, user_id: u64) -> mongodb::error::Result<Option<u64>> {
+    let found = get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<mongodb::bson::Document>(KNOWN_ROADS_COLLECTION_NAME)
+        .find_one(doc! {"universe_id": universe_id, "user_id": user_id.to_string()})
+        .await?;
+    Ok(found.and_then(|d| d.get_i64("map_completed_at").ok()).map(|t| t.max(0) as u64))
+}
+
 /// Routes (`channel_id`) déjà empruntées par `user_id` dans cet univers.
 pub async fn known_road_ids(universe_id: ObjectId, user_id: u64) -> mongodb::error::Result<HashSet<u64>> {
     let found = collection().await.find_one(doc! {"universe_id": universe_id, "user_id": user_id.to_string()}).await?;
@@ -62,6 +90,26 @@ mod tests {
         let known: KnownRoads = mongodb::bson::from_document(doc).unwrap();
         assert_eq!(known.user_id, 12);
         assert!(known.road_ids.is_empty());
+    }
+
+    #[test]
+    #[ignore = "integration test: needs a running MongoDB (MONGODB_* env vars); run with --ignored"]
+    fn the_whole_map_is_congratulated_once() {
+        block_on(async {
+            let universe_id = ObjectId::new();
+            let user = random_id();
+            remember_road(universe_id, &[user], 10).await.unwrap();
+            let before = map_completed_at(universe_id, user).await.unwrap();
+            let first = mark_map_completed(universe_id, user, 1_000).await.unwrap();
+            let second = mark_map_completed(universe_id, user, 2_000).await.unwrap();
+            let after = map_completed_at(universe_id, user).await.unwrap();
+            let known = known_road_ids(universe_id, user).await.unwrap();
+            collection().await.delete_many(doc! {"universe_id": universe_id}).await.unwrap();
+            assert_eq!(before, None);
+            assert!(first && !second, "only the first completion counts");
+            assert_eq!(after, Some(1_000));
+            assert_eq!(known, HashSet::from([10]), "roads are kept");
+        });
     }
 
     #[test]

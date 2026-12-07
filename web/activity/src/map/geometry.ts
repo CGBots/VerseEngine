@@ -87,6 +87,11 @@ export function roadProgress(m: Extract<PlayerMotion, { kind: 'road' }>, now: nu
   return Math.min(1, Math.max(0, km / m.roadKm));
 }
 
+/** Position du joueur à l'instant `now`. */
+export function positionAt(m: PlayerMotion, now: number): MapPoint {
+  return m.kind === 'place' ? m.at : pointAlong(m.path, roadProgress(m, now));
+}
+
 export function lerpPoint(a: MapPoint, b: MapPoint, t: number): MapPoint {
   return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
 }
@@ -150,7 +155,47 @@ export function roadPath(map: MapView, fromId: string, toId: string): MapPoint[]
   const near = (p: MapPoint, q: MapPoint) => Math.hypot(p.x - q.x, p.y - q.y) < 1e-6;
   if (pts.length === 0 || !near(pts[0], start)) pts = [start, ...pts];
   if (!near(pts[pts.length - 1], end)) pts = [...pts, end];
-  return pts;
+  return smoothPath(pts);
+}
+
+/** Points intermédiaires ajoutés entre deux points du tracé par `smoothPath`. */
+export const SMOOTH_STEPS = 8;
+
+/**
+ * Lisse un tracé en courbe (Catmull-Rom centripète, comme les routes d'Azgaar) : la courbe passe
+ * exactement par chaque point d'origine, sans boucle ni dépassement, et n'invente aucun détour
+ * (un tracé de deux points reste droit).
+ */
+export function smoothPath(pts: MapPoint[], steps = SMOOTH_STEPS): MapPoint[] {
+  if (pts.length < 3) return pts;
+  // Points fantômes aux extrémités, dans le prolongement du premier et du dernier segment.
+  const first = { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y };
+  const n = pts.length;
+  const last = { x: 2 * pts[n - 1].x - pts[n - 2].x, y: 2 * pts[n - 1].y - pts[n - 2].y };
+  const all = [first, ...pts, last];
+  const knot = (a: MapPoint, b: MapPoint) => Math.max(Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y)), 1e-9);
+  const out: MapPoint[] = [pts[0]];
+  for (let i = 1; i < all.length - 2; i++) {
+    const [p0, p1, p2, p3] = [all[i - 1], all[i], all[i + 1], all[i + 2]];
+    const t1 = knot(p0, p1);
+    const t2 = t1 + knot(p1, p2);
+    const t3 = t2 + knot(p2, p3);
+    const lerp = (a: MapPoint, b: MapPoint, ta: number, tb: number, t: number) => {
+      const w = (t - ta) / (tb - ta);
+      return { x: a.x + (b.x - a.x) * w, y: a.y + (b.y - a.y) * w };
+    };
+    for (let k = 1; k < steps; k++) {
+      const t = t1 + ((t2 - t1) * k) / steps;
+      const a1 = lerp(p0, p1, 0, t1, t);
+      const a2 = lerp(p1, p2, t1, t2, t);
+      const a3 = lerp(p2, p3, t2, t3, t);
+      const b1 = lerp(a1, a2, 0, t2, t);
+      const b2 = lerp(a2, a3, t1, t3, t);
+      out.push(lerp(b1, b2, t1, t2, t));
+    }
+    out.push(p2);
+  }
+  return out;
 }
 
 /**

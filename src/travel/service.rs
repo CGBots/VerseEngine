@@ -10,13 +10,14 @@
 //! Les erreurs sont des clés Fluent (`travel__…`), affichées telles quelles par le bot et
 //! renvoyées par l'API.
 //!
-//! Un départ est refusé si un membre du groupe crafte ou farme ([`crate::occupation`]).
+//! Un départ est refusé si un membre du groupe crafte, farme ou échange ([`crate::occupation`]) ;
+//! rejoindre ou quitter un groupe est refusé pendant un échange ouvert (`trade__busy`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use serenity::all::{ChannelId, ChannelType, CreateMessage, GuildId, Http};
+use serenity::all::{ChannelId, ChannelType, CreateMessage, Http};
 
 use crate::database::characters::get_character_by_user_id;
 use crate::database::known_roads::{known_road_ids, remember_road};
@@ -63,6 +64,43 @@ pub fn road_is_visible(road: &Road, known: &HashSet<u64>, current_road: Option<u
     !road.secret || known.contains(&road.channel_id) || current_road == Some(road.channel_id)
 }
 
+/// Décision d'un départ depuis un lieu vers `destination` : on peut viser n'importe quel lieu de
+/// l'univers, pour découvrir les routes secrètes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Route visible du joueur : voyage normal (le délai ne s'applique pas).
+    Known,
+    /// Route secrète encore inconnue : le groupe la découvre et part.
+    Discovered,
+    /// Délai après un essai infructueux pas encore écoulé (fin, secondes UNIX).
+    Cooldown(u64),
+    /// Aucune route, même secrète : échec, le délai commence.
+    NoPath,
+    /// Route connue mais infranchissable seul (mer, gouffre…) : il faut une navette. Pas de délai.
+    Impassable,
+}
+
+/// Règle d'une tentative de voyage (pure). `road` : la route entre le lieu actuel et la
+/// destination, s'il y en a une ; `known` : routes déjà empruntées par le joueur ; `can_cross` :
+/// tout le groupe remplit la condition de franchissement de la route (`travel::crossing`).
+pub fn attempt(road: Option<&Road>, known: &HashSet<u64>, cooldown_until: Option<u64>, now: u64, can_cross: bool) -> Attempt {
+    let blocked = |r: &Road| r.impassable && !can_cross;
+    if road.is_some_and(|r| road_is_visible(r, known, None)) {
+        return if road.is_some_and(blocked) { Attempt::Impassable } else { Attempt::Known };
+    }
+    // Une route secrète infranchissable ne se découvre pas à pied : comme s'il n'y avait rien.
+    let road = road.filter(|r| !blocked(r));
+    if let Some(until) = cooldown_until.filter(|u| *u > now) {
+        return Attempt::Cooldown(until);
+    }
+    if road.is_some() { Attempt::Discovered } else { Attempt::NoPath }
+}
+
+/// Fin du délai de tentative du joueur, s'il court encore.
+pub async fn attempt_cooldown(universe_id: mongodb::bson::oid::ObjectId, user_id: u64, now: u64) -> Result<Option<u64>, Error> {
+    Ok(crate::database::travel_attempts::cooldown_until(universe_id, user_id).await?.filter(|u| *u > now))
+}
+
 /// Salon d'annonce d'un lieu : le premier salon textuel (par position) de sa catégorie.
 /// `channels` : `(id, catégorie parente, type, position)`.
 pub fn pick_place_channel(channels: &[(u64, Option<u64>, ChannelType, u16)], category_id: u64) -> Option<u64> {
@@ -79,7 +117,7 @@ async fn server_and_group(guild_id: u64, user_id: u64) -> Result<(Server, Travel
     Ok((server, group))
 }
 
-async fn display_name(universe_id: mongodb::bson::oid::ObjectId, user_id: u64, fallback: &str) -> String {
+pub(crate) async fn display_name(universe_id: mongodb::bson::oid::ObjectId, user_id: u64, fallback: &str) -> String {
     match get_character_by_user_id(universe_id, user_id).await {
         Ok(Some(c)) => c.name,
         _ => fallback.to_string(),
@@ -87,14 +125,18 @@ async fn display_name(universe_id: mongodb::bson::oid::ObjectId, user_id: u64, f
 }
 
 /// Salon textuel d'annonce d'un lieu (sur le serveur Discord du lieu).
-async fn place_channel(http: &Http, place: &Place) -> Option<ChannelId> {
-    let channels = http.get_channels(GuildId::new(place.server_id)).await.ok()?;
+pub(crate) async fn place_channel(http: &Http, place: &Place) -> Option<ChannelId> {
+    // Salon générique connu : aucune lecture de la liste des salons.
+    if let Some(c) = place.central_channel_id {
+        return Some(ChannelId::new(c));
+    }
+    let channels = crate::discord::channels::guild_channels(http, place.server_id).await.ok()?;
     let list: Vec<_> = channels.iter().map(|c| (c.id.get(), c.parent_id.map(|p| p.get()), c.kind, c.position)).collect();
     pick_place_channel(&list, place.category_id).map(ChannelId::new)
 }
 
 /// Envoie un message public. Un échec est journalisé : l'action de jeu a déjà eu lieu.
-async fn announce(http: &Http, channel: Option<ChannelId>, content: String) {
+pub(crate) async fn announce(http: &Http, channel: Option<ChannelId>, content: String) {
     match channel {
         Some(channel) => {
             if let Err(e) = channel.send_message(http, CreateMessage::new().content(content)).await {
@@ -116,10 +158,72 @@ async fn position_channel(http: &Http, universe_id: mongodb::bson::oid::ObjectId
     }
 }
 
-async fn remember(universe_id: mongodb::bson::oid::ObjectId, members: &[u64], road_id: u64) {
+/// Entrée du journal `travel.*` : acteur, position du groupe (lieu ou route), membres.
+fn audit(universe_id: mongodb::bson::oid::ObjectId, kind: &str, actor: u64, group: &TravelGroup) -> crate::audit::Audit {
+    let a = crate::audit::Audit::new(universe_id, kind).by(actor);
+    let a = match group.actual_space_type {
+        SpaceType::Place => a.at_place(group.actual_space_id),
+        SpaceType::Road => a.on_road(group.actual_space_id),
+    };
+    a.detail("members", group.members.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+}
+
+pub(crate) async fn remember(http: &Arc<Http>, universe_id: mongodb::bson::oid::ObjectId, members: &[u64], road_id: u64, locale: &str) {
     if let Err(e) = remember_road(universe_id, members, road_id).await {
         eprintln!("[travel] cannot remember road {road_id} for {members:?}: {e:?}");
+        return;
     }
+    // Une route de plus peut achever la découverte de la carte : félicitations (une fois).
+    let (http, members, locale) = (http.clone(), members.to_vec(), locale.to_string());
+    tokio::spawn(async move {
+        if let Err(e) = congratulate_explorers(&http, universe_id, &members, &locale).await {
+            tracing::warn!(error = %e, "voyage : découverte de la carte non vérifiée");
+        }
+    });
+}
+
+/// Toute la carte disponible est découverte : chaque lieu relié par une route que le joueur
+/// voit (publique, ou secrète déjà empruntée) est l'extrémité d'une route qu'il a empruntée.
+/// Même règle que la levée du brouillard (`activity::fog::apply_fog`). Un lieu relié seulement
+/// par des routes secrètes inconnues n'est pas compté : il reste à trouver.
+pub fn whole_map_discovered(roads: &[Road], known: &HashSet<u64>) -> bool {
+    let visible: Vec<&Road> = roads.iter().filter(|r| road_is_visible(r, known, None)).collect();
+    let discovered: HashSet<u64> = roads.iter().filter(|r| known.contains(&r.channel_id)).flat_map(|r| [r.place_one_id, r.place_two_id]).collect();
+    !visible.is_empty() && visible.iter().all(|r| discovered.contains(&r.place_one_id) && discovered.contains(&r.place_two_id))
+}
+
+/// Félicite (message privé Discord et activité) les membres qui viennent de découvrir toute la
+/// carte. Seulement sous brouillard : sans lui, la carte est déjà entièrement visible.
+async fn congratulate_explorers(http: &Arc<Http>, universe_id: mongodb::bson::oid::ObjectId, members: &[u64], locale: &str) -> Result<(), Error> {
+    let Some(universe) = get_universe_by_id(universe_id).await? else { return Ok(()) };
+    if !universe.fog_enabled {
+        return Ok(());
+    }
+    let roads: Vec<Road> = crate::database::road::get_roads_by_universe(universe_id).await?.try_collect().await?;
+    for &user_id in members {
+        let known = known_road_ids(universe_id, user_id).await?;
+        if !whole_map_discovered(&roads, &known) {
+            continue;
+        }
+        if !crate::database::known_roads::mark_map_completed(universe_id, user_id, crate::trade::service::now_secs()).await? {
+            continue;
+        }
+        crate::audit::Audit::new(universe_id, "travel.map_complete").by(user_id).record();
+        crate::activity::events::notify_player(crate::activity::events::EventKind::TravelUpdated, universe_id, user_id);
+        if crate::activity::online::is_online(universe_id, user_id) {
+            continue;
+        }
+        let mut args = fluent::FluentArgs::new();
+        args.set("universe", universe.name.clone());
+        let embed = serenity::all::CreateEmbed::new()
+            .title(get_by_locale(locale, "travel__map_complete", Some("title"), Some(&args)))
+            .description(get_by_locale(locale, "travel__map_complete", Some("message"), Some(&args)))
+            .color(serenity::all::Colour::from_rgb(0xd0, 0x63, 0x24));
+        if let Ok(dm) = serenity::all::UserId::new(user_id).create_dm_channel(http).await {
+            let _ = dm.send_message(http, CreateMessage::new().embed(embed)).await;
+        }
+    }
+    Ok(())
 }
 
 /// Destinations possibles depuis la position du joueur (menu de `/travel_start`, carte).
@@ -144,7 +248,15 @@ pub async fn destinations(guild_id: u64, user_id: u64) -> Result<Vec<Destination
         SpaceType::Place => {
             let known = known_road_ids(universe_id, user_id).await?;
             let roads: Vec<Road> = get_roads_of_place(universe_id, group.actual_space_id).await?.try_collect().await?;
-            for road in roads.into_iter().filter(|r| road_is_visible(r, &known, None)) {
+            // Routes infranchissables : seulement si tout le groupe peut les franchir (sinon une
+            // navette les emprunte).
+            let mut open = HashSet::new();
+            for r in roads.iter().filter(|r| r.impassable && r.crossing.is_some() && road_is_visible(r, &known, None)) {
+                if crate::travel::crossing::unable_to_cross(universe_id, group.actual_space_id, &group.members, r.crossing.as_deref()).await?.is_empty() {
+                    open.insert(r.channel_id);
+                }
+            }
+            for road in roads.into_iter().filter(|r| road_is_visible(r, &known, None) && (!r.impassable || open.contains(&r.channel_id))) {
                 let other = if road.place_one_id == group.actual_space_id { road.place_two_id } else { road.place_one_id };
                 if let Some(place) = get_place_by_category_id(universe_id, other).await? {
                     out.push(Destination { place, distance_km: road.distance as f64 });
@@ -163,6 +275,8 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
 
     // Voyage, craft et farm s'excluent, pour tout le groupe : le départ emmène chaque membre.
     let _lock = crate::occupation::lock(server.universe_id, actor.user_id).await;
+    // À bord d'une navette, on en descend d'abord (`docs/activity/SHUTTLE_SPEC.md`).
+    crate::shuttle::service::ensure_not_riding(server.universe_id, actor.user_id).await?;
     crate::occupation::ensure_group_can_travel(server.universe_id, actor.user_id, &group.members).await?;
     let destination = get_place_by_category_id(server.universe_id, destination_id).await?.ok_or("travel__place_not_found")?;
 
@@ -174,12 +288,52 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
     }
 
     match group.actual_space_type {
-        SpaceType::Road => move_from_road(http, destination_id, &server, group).await,
+        SpaceType::Road => {
+            let entry = audit(server.universe_id, "travel.start", actor.user_id, &group).target("place", destination_id, destination.name.clone());
+            let key = move_from_road(http, destination_id, &server, group).await?;
+            // Reprise vers la même destination, ou demi-tour.
+            let how = if key == "travel__already_moving_to_destination" { "resume" } else { "u_turn" };
+            entry.detail("how", how).record();
+            Ok(key)
+        }
         SpaceType::Place => {
             let source_place_id = group.actual_space_id;
+            if destination_id == source_place_id {
+                return Err("travel__already_here".into());
+            }
+            // N'importe quel lieu peut être visé : une route secrète inconnue se découvre en
+            // partant ; sans aucun chemin, l'essai échoue et un délai commence.
+            let now = crate::trade::service::now_secs();
+            let road = crate::database::road::get_road(server.universe_id, source_place_id, destination_id).await?;
+            let known = crate::database::known_roads::known_road_ids(server.universe_id, actor.user_id).await?;
+            let cooldown = crate::database::travel_attempts::cooldown_until(server.universe_id, actor.user_id).await?;
+            let unable = match &road {
+                Some(r) if r.impassable => crate::travel::crossing::unable_to_cross(server.universe_id, source_place_id, &group.members, r.crossing.as_deref()).await?,
+                _ => vec![],
+            };
+            let decision = attempt(road.as_ref(), &known, cooldown, now, unable.is_empty());
+            match decision {
+                Attempt::Known | Attempt::Discovered => {}
+                Attempt::Cooldown(_) => return Err("travel__attempt_cooldown".into()),
+                // L'acteur pourrait passer, pas tout son groupe.
+                Attempt::Impassable if !unable.contains(&actor.user_id) => return Err("travel__road_impassable_group".into()),
+                Attempt::Impassable => return Err("travel__road_impassable".into()),
+                Attempt::NoPath => {
+                    let secs = get_universe_by_id(server.universe_id).await?.map(|u| u.travel_attempt_cooldown_secs).unwrap_or(crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS);
+                    if secs > 0 {
+                        crate::database::travel_attempts::set_cooldown(server.universe_id, actor.user_id, now + secs).await?;
+                    }
+                    audit(server.universe_id, "travel.attempt", actor.user_id, &group).target("place", destination_id, destination.name.clone()).detail("result", "no_path").record();
+                    return Err("travel__no_path_found".into());
+                }
+            }
             let members = group.members.clone();
+            let entry = audit(server.universe_id, "travel.start", actor.user_id, &group).target("place", destination_id, destination.name.clone());
             let (key, road) = move_from_place(http, destination_id, &server, group).await?;
-            remember(server.universe_id, &members, road.channel_id).await;
+            let key = if decision == Attempt::Discovered { "travel__secret_road_found" } else { key };
+            let entry = if decision == Attempt::Discovered { entry.detail("how", "secret_road_found") } else { entry };
+            entry.detail_id("road_id", road.channel_id).detail("road", road.road_name.clone()).record();
+            remember(http, server.universe_id, &members, road.channel_id, actor.locale).await;
 
             let name = display_name(server.universe_id, actor.user_id, actor.fallback_name).await;
             let mut args = fluent::FluentArgs::new();
@@ -269,7 +423,11 @@ pub async fn stop(guild_id: u64, user_id: u64) -> Result<&'static str, Error> {
     if group.members.first().is_some_and(|leader| *leader != user_id) {
         return Err("travel__only_leader_can_stop".into());
     }
-    stop_travel(user_id).await.map_err(|_| Error::from("travel__not_in_move"))?;
+    let stopped = stop_travel(user_id).await.map_err(|_| Error::from("travel__not_in_move"))?;
+    audit(stopped.universe_id, "travel.stop", user_id, &stopped)
+        .detail("distance_km", (stopped.distance_traveled * 10.0).round() / 10.0)
+        .detail("destination", stopped.destination_id.map(|d| d.to_string()).unwrap_or_default())
+        .record();
     Ok("travel__stopped")
 }
 
@@ -290,6 +448,11 @@ pub async fn join(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, target_id: 
     }
     // Rejoindre un groupe en route, c'est partir avec lui : même exclusion qu'un départ.
     let _lock = crate::occupation::lock(server.universe_id, actor.user_id).await;
+    // Un échange ouvert immobilise le joueur : pas de changement de groupe (TRADE_SPEC).
+    crate::trade::service::ensure_not_trading(server.universe_id, actor.user_id).await?;
+    crate::theft::service::ensure_not_stealing(server.universe_id, actor.user_id).await?;
+    crate::shuttle::service::ensure_not_riding(server.universe_id, actor.user_id).await?;
+    crate::shuttle::service::ensure_not_riding(server.universe_id, target_id).await?;
     if target_group.is_in_move {
         crate::occupation::ensure_group_can_travel(server.universe_id, actor.user_id, &my_group.members).await?;
     }
@@ -339,11 +502,12 @@ pub async fn join(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, target_id: 
         }
     }
 
+    audit(server.universe_id, "travel.join", actor.user_id, &target_group).target_player(target_id).record();
     if target_group.is_in_move {
         add_travel(http.clone(), server.server_id, target_group.clone()).await?;
     }
     if let Some(road_id) = target_group.road_id.filter(|_| target_group.actual_space_type == SpaceType::Road) {
-        remember(server.universe_id, &my_group.members, road_id).await;
+        remember(http, server.universe_id, &my_group.members, road_id, actor.locale).await;
     }
 
     let mut args = fluent::FluentArgs::new();
@@ -364,6 +528,9 @@ pub async fn leave(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, announce_i
     if group.members.len() <= 1 {
         return Err("travel__already_alone".into());
     }
+    crate::trade::service::ensure_not_trading(server.universe_id, actor.user_id).await?;
+    crate::theft::service::ensure_not_stealing(server.universe_id, actor.user_id).await?;
+    crate::shuttle::service::ensure_not_riding(server.universe_id, actor.user_id).await?;
 
     let leader_before = group.members[0];
     let quitting_name = display_name(server.universe_id, actor.user_id, actor.fallback_name).await;
@@ -400,6 +567,7 @@ pub async fn leave(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, announce_i
         }
     }
 
+    audit(server.universe_id, "travel.leave", actor.user_id, &new_group).target_player(leader_before).record();
     if group.is_in_move {
         stop_travel(group.members[0]).await?;
         add_travel(http.clone(), server.server_id, group.clone()).await?;
@@ -429,6 +597,59 @@ mod tests {
     #[test]
     fn public_roads_are_always_visible() {
         assert!(road_is_visible(&road(1, false), &HashSet::new(), None));
+    }
+
+    #[test]
+    fn the_whole_map_counts_only_places_reachable_by_visible_roads() {
+        // A–B et B–C publiques ; C–D seulement secrète (D n'est atteignable que par elle).
+        let r = |id, a, b, secret| super::tests_support_road(Default::default(), id, a, b, secret);
+        let roads = vec![r(1, 10, 20, false), r(2, 20, 30, false), r(3, 30, 40, true)];
+        assert!(!whole_map_discovered(&roads, &HashSet::new()), "nothing travelled yet");
+        assert!(!whole_map_discovered(&roads, &HashSet::from([1])), "C not reached");
+        assert!(whole_map_discovered(&roads, &HashSet::from([1, 2])), "D hides behind an unknown secret road: the available map is done");
+        // La route secrète empruntée rend D visible… et découvert du même coup.
+        assert!(whole_map_discovered(&roads, &HashSet::from([1, 2, 3])));
+        // Une route publique encore jamais prise entre deux lieux connus ne manque pas : ses deux
+        // extrémités sont découvertes.
+        let triangle = vec![r(1, 10, 20, false), r(2, 20, 30, false), r(4, 10, 30, false)];
+        assert!(whole_map_discovered(&triangle, &HashSet::from([1, 2])));
+        assert!(!whole_map_discovered(&[], &HashSet::new()), "no road, nothing to discover");
+    }
+
+    #[test]
+    fn attempts_find_secret_roads_and_wait_after_a_failure() {
+        let (public, secret) = (road(1, false), road(7, true));
+        let none = HashSet::new();
+        assert_eq!(attempt(Some(&public), &none, Some(500), 100, false), Attempt::Known, "a visible road ignores the cooldown");
+        assert_eq!(attempt(Some(&secret), &HashSet::from([7]), Some(500), 100, false), Attempt::Known, "an already known secret road");
+        assert_eq!(attempt(Some(&secret), &none, None, 100, false), Attempt::Discovered);
+        assert_eq!(attempt(None, &none, None, 100, false), Attempt::NoPath);
+        assert_eq!(attempt(None, &none, Some(500), 100, false), Attempt::Cooldown(500));
+        assert_eq!(attempt(Some(&secret), &none, Some(500), 100, false), Attempt::Cooldown(500), "the cooldown also hides a secret road");
+        assert_eq!(attempt(None, &none, Some(100), 100, false), Attempt::NoPath, "an elapsed cooldown no longer blocks");
+    }
+
+    #[test]
+    fn impassable_roads_cannot_be_taken_on_foot() {
+        let sea = Road { impassable: true, ..road(3, false) };
+        let hidden_sea = Road { impassable: true, ..road(9, true) };
+        let none = HashSet::new();
+        assert_eq!(attempt(Some(&sea), &none, None, 100, false), Attempt::Impassable);
+        assert_eq!(attempt(Some(&sea), &none, Some(500), 100, false), Attempt::Impassable, "no cooldown involved");
+        assert_eq!(attempt(Some(&hidden_sea), &HashSet::from([9]), None, 100, false), Attempt::Impassable, "known through a shuttle trip");
+        // Inconnue : rien ne trahit son existence, l'essai échoue comme sans route.
+        assert_eq!(attempt(Some(&hidden_sea), &none, None, 100, false), Attempt::NoPath);
+        assert_eq!(attempt(Some(&hidden_sea), &none, Some(500), 100, false), Attempt::Cooldown(500));
+    }
+
+    #[test]
+    fn a_crossing_group_takes_impassable_roads() {
+        let sea = Road { impassable: true, ..road(3, false) };
+        let hidden_sea = Road { impassable: true, ..road(9, true) };
+        let none = HashSet::new();
+        assert_eq!(attempt(Some(&sea), &none, Some(500), 100, true), Attempt::Known);
+        assert_eq!(attempt(Some(&hidden_sea), &none, None, 100, true), Attempt::Discovered, "a crossing group can find a hidden one");
+        assert_eq!(attempt(Some(&hidden_sea), &none, Some(500), 100, true), Attempt::Cooldown(500));
     }
 
     #[test]
@@ -523,6 +744,47 @@ mod integration {
         });
     }
 
+    /// Tentative vers un lieu qu'aucune route ne relie : échec, délai enregistré, puis refus
+    /// tant que le délai court. Rien n'est envoyé à Discord sur ce chemin.
+    #[test]
+    #[ignore = "integration test: needs a running MongoDB replica set (MONGODB_* env vars); run with --ignored"]
+    fn a_try_without_any_path_starts_a_cooldown() {
+        block_on(async {
+            let universe_id = ObjectId::new();
+            let (guild_id, user_id) = (random_id(), random_id());
+            let (a, b) = (random_id(), random_id());
+            let mut server = Server::default();
+            server.server_id(guild_id).universe_id(universe_id);
+            server.insert_server().await.unwrap();
+            for p in [place(universe_id, a, "A"), place(universe_id, b, "B")] {
+                p.insert().await.unwrap();
+            }
+            TravelGroup { _id: ObjectId::new(), universe_id, actual_space_id: a, members: vec![user_id], server_id: guild_id, ..Default::default() }
+                .insert()
+                .await
+                .unwrap();
+            let http = std::sync::Arc::new(serenity::all::Http::new(""));
+            let actor = || Actor { user_id, fallback_name: "Testeur", locale: "fr" };
+            let here = start(&http, guild_id, actor(), a, Announce::AtPosition).await;
+            let first = start(&http, guild_id, actor(), b, Announce::AtPosition).await;
+            let cooldown = crate::database::travel_attempts::cooldown_until(universe_id, user_id).await.unwrap();
+            let second = start(&http, guild_id, actor(), b, Announce::AtPosition).await;
+
+            let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+            for name in [PLACES_COLLECTION_NAME, TRAVELS_COLLECTION_NAME, crate::database::db_namespace::TRAVEL_ATTEMPTS_COLLECTION_NAME, crate::database::db_namespace::AUDIT_LOG_COLLECTION_NAME] {
+                db.collection::<mongodb::bson::Document>(name).delete_many(doc! {"universe_id": universe_id}).await.unwrap();
+            }
+            db.collection::<mongodb::bson::Document>(SERVERS_COLLECTION_NAME).delete_one(doc! {"server_id": guild_id.to_string()}).await.unwrap();
+
+            assert_eq!(here.unwrap_err().to_string(), "travel__already_here");
+            assert_eq!(first.unwrap_err().to_string(), "travel__no_path_found");
+            let until = cooldown.expect("a cooldown is recorded");
+            let now = crate::trade::service::now_secs();
+            assert!(until > now && until <= now + crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS, "{until} vs {now}");
+            assert_eq!(second.unwrap_err().to_string(), "travel__attempt_cooldown");
+        });
+    }
+
     /// Voyage réel par le service partagé (commandes slash et activité) : au départ, le voyageur
     /// reçoit une permission individuelle sur le salon de la route ; à l'arrivée, elle est retirée.
     /// Aucun rôle de route n'est utilisé (Q1). Le serveur VerseEngine est fictif ; seul le salon de
@@ -559,7 +821,7 @@ mod integration {
             road.insert().await.unwrap();
             let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
             // 1 km à 600 km/h : 6 s de trajet.
-            let speed = Stat { _id: ObjectId::new(), universe_id, name: SPEED_STAT.into(), base_value: StatValue::F64(600.0), formula: None, min: None, max: None, modifiers: vec![] };
+            let speed = Stat { _id: ObjectId::new(), universe_id, name: SPEED_STAT.into(), base_value: StatValue::F64(600.0), formula: None, min: None, max: None, modifiers: vec![], hidden: false };
             db.collection::<Stat>(STATS_COLLECTION_NAME).insert_one(&speed).await.unwrap();
             let character = Character { _id: ObjectId::new(), user_id: owner, universe_id, name: "Testeur".into(), stats: vec![], description: None, image: None };
             db.collection::<Character>(CHARACTERS_COLLECTION_NAME).insert_one(&character).await.unwrap();
@@ -616,6 +878,6 @@ pub(crate) fn tests_support_road(universe_id: mongodb::bson::oid::ObjectId, chan
         place_two_id,
         distance: 10,
         secret,
-        modifiers: vec![],
+        modifiers: vec![], impassable: false, crossing: None, wiki: Default::default(),
     }
 }

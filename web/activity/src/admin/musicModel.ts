@@ -31,14 +31,6 @@ export function spots(lib: Pick<MusicLibrary, 'places' | 'roads'>): Spot[] {
   ];
 }
 
-const fold = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
-
-/** Recherche sans accents ni casse ; vide : tout. */
-export function filterSpots(all: Spot[], query: string): Spot[] {
-  const q = fold(query.trim());
-  return q ? all.filter((s) => fold(s.label).includes(q)) : all;
-}
-
 /** Modification en cours d'un morceau. */
 export interface TrackDraft {
   title: string;

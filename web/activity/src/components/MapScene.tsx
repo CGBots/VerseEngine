@@ -5,9 +5,11 @@ import { MapControls } from 'three/examples/jsm/controls/MapControls.js';
 import type { MapView } from '../api';
 import { fitDistance, viewElevation, markerScale, placesFrame, pointAlong, roadPath, SCENE_SIZE, toScene, type MapPoint, type PlayerMotion, type SceneFrame } from '../map/geometry';
 import { flattenUnderFog, fogFocus, fogShapes } from '../map/fog';
-import { useAnimatedPosition } from '../map/useMotion';
+import { useAnimatedPosition, useTween } from '../map/useMotion';
+import { lerp, type RiderMark } from '../map/shuttleMark';
+import type { ShuttleKind } from '../shuttle/api';
 import { biomeColor, LAND, proceduralTerrain, type Heightmap } from '../map/procedural';
-import { labelTexture, PIN_ASPECT, pinTexture } from '../map/sprites';
+import { labelTexture, PIN_ASPECT, PIN_CENTER, PIN_ROUND_BOTTOM, pinTexture, shuttleTexture } from '../map/sprites';
 import { FOG_ORDER, FogLayer } from './FogLayer';
 
 const RELIEF = 7; // hauteur maximale du relief (unités de scène)
@@ -26,8 +28,14 @@ interface Props {
   playerPicture: string | null;
   playerName: string;
   onSelectPlace: (id: string) => void;
+  /** Mode admin (carte 2D seulement pour l'instant) : clic sur une route. */
+  onSelectRoad?: (id: string) => void;
   /** Autres groupes (mode spectateur). */
   others?: OtherGroup[];
+  /** Joueur à bord d'une navette : son épingle prend la forme du médaillon de la navette. */
+  ride?: RiderMark | null;
+  /** Vue à recentrer sur ce point (un nouvel objet à chaque demande). */
+  recenter?: { at: MapPoint } | null;
 }
 
 /** Relief de la carte : heightmap Azgaar si présente, sinon terrain généré ; aplani sous la brume. */
@@ -64,13 +72,15 @@ const FOV = 45;
 /** Hauteur des noms de lieux et de l'épingle du joueur à l'écran (pixels CSS), sur tout écran. */
 const LABEL_PX = 22;
 const PIN_PX = 64;
+/** Hauteur d'une navette (halo compris). */
+const SHUTTLE_PX = 30;
 
 /**
  * Contrôles de carte (glisser = déplacer, molette/pincer = zoom). Rendu à la demande.
  * Vue de départ : `frame` (les lieux, ou la zone découverte sous brouillard) cadré selon le format
  * de l'écran ; recadré si l'écran change (rotation, dépliage) tant que le joueur n'a pas bougé la vue.
  */
-function Controls({ frame, floor, close }: { frame: SceneFrame; floor: number; close: boolean }) {
+function Controls({ frame, floor, close, recenter }: { frame: SceneFrame; floor: number; close: boolean; recenter: { x: number; z: number } | null }) {
   const { camera, gl, invalidate, size, scene } = useThree();
   const aspect = size.width / Math.max(1, size.height);
   const moved = useRef(false);
@@ -80,6 +90,9 @@ function Controls({ frame, floor, close }: { frame: SceneFrame; floor: number; c
     c.enableDamping = false;
     c.maxPolarAngle = Math.PI / 2.5;
     c.minDistance = close ? 3 : 8;
+    // Molette plus douce (même réglage que la carte 2D) ; au doigt, on peut s'approcher plus près.
+    c.zoomSpeed = 0.6;
+    if (matchMedia('(pointer: coarse)').matches) c.minDistance /= 2;
     const onChange = () => invalidate();
     const onStart = () => {
       moved.current = true;
@@ -114,6 +127,18 @@ function Controls({ frame, floor, close }: { frame: SceneFrame; floor: number; c
     c.update();
     invalidate();
   }, [camera, invalidate, frame, floor, aspect, scene]);
+  // Recentrage demandé : même angle, en se rapprochant si la vue est large.
+  useEffect(() => {
+    const c = controls.current;
+    if (!c || !recenter) return;
+    moved.current = true;
+    const back = camera.position.clone().sub(c.target);
+    back.setLength(Math.min(back.length(), Math.max(SCENE_SIZE * 0.3, c.minDistance)));
+    c.target.set(recenter.x, 0, recenter.z);
+    camera.position.copy(c.target).add(back);
+    c.update();
+    invalidate();
+  }, [recenter, camera, invalidate]);
   return null;
 }
 
@@ -196,13 +221,38 @@ function Place({ x, y, z, name, color, aboveFog, scale, onClick }: { x: number; 
 }
 
 /** Épingle du joueur, ancrée par sa pointe, de taille constante à l'écran. */
-function PlayerPin({ x, y, z, picture, name }: { x: number; y: number; z: number; picture: string | null; name: string }) {
+function PlayerPin({ x, y, z, picture, name, docked, ride, onClick }: { x: number; y: number; z: number; picture: string | null; name: string; docked: boolean; ride?: RiderMark | null; onClick?: () => void }) {
   const { invalidate } = useThree();
-  const texture = useMemo(() => pinTexture(picture, name, () => invalidate()), [picture, name, invalidate]);
+  const { texture, aboard } = useMemo(() => pinTexture(picture, name, () => invalidate()), [picture, name, invalidate]);
   useEffect(() => () => texture.dispose(), [texture]);
-  const h = PIN_PX / Math.max(1, useThree((st) => st.size.height));
+  const k = useTween(ride ? 1 : 0);
+  const dock = useTween(docked ? 1 : 0);
+  const lastKind = useRef<ShuttleKind>('land');
+  if (ride) lastKind.current = ride.kind;
+  useEffect(() => aboard(k, lastKind.current), [aboard, k, ride?.kind]);
+  // Médaillon : centré sur la route ; à quai, il flotte au-dessus du lieu.
+  const anchor = k * lerp(PIN_CENTER, PIN_ROUND_BOTTOM - 0.16, dock);
+  const h = (PIN_PX * lerp(1, 0.78, k)) / Math.max(1, useThree((st) => st.size.height));
   return (
-    <sprite position={[x, y, z]} center={new THREE.Vector2(0.5, 0)} scale={[h * PIN_ASPECT, h, 1]} renderOrder={10}>
+    <sprite position={[x, y, z]} center={new THREE.Vector2(0.5, anchor)} scale={[h * PIN_ASPECT, h, 1]} renderOrder={10} onClick={onClick ? (e) => { e.stopPropagation(); onClick(); } : undefined}>
+      <spriteMaterial map={texture} sizeAttenuation={false} depthTest={false} transparent />
+    </sprite>
+  );
+}
+
+/** Navette : petit médaillon posé sur la route, ou à côté du lieu quand elle est à quai. */
+function Shuttle({ map, hm, motion, kind, onClick }: { map: MapView; hm: Heightmap; motion: PlayerMotion; kind: ShuttleKind; onClick?: () => void }) {
+  const animated = useAnimatedPosition(motion);
+  const dock = useTween(motion.kind === 'place' ? 1 : 0);
+  const clickable = !!onClick;
+  const texture = useMemo(() => shuttleTexture(kind, clickable), [kind, clickable]);
+  useEffect(() => () => texture.dispose(), [texture]);
+  const size = SHUTTLE_PX / Math.max(1, useThree((st) => st.size.height));
+  if (!animated) return null;
+  const s = toScene(animated.at.x, animated.at.y, map.width, map.height);
+  return (
+    <sprite position={[s.x, elevation(hm, map, animated.at.x, animated.at.y) + 0.3, s.z]} center={new THREE.Vector2(lerp(0.5, -0.1, dock), lerp(0.5, 0.36, dock))}
+      scale={[size, size, 1]} renderOrder={9} onClick={onClick ? (e) => { e.stopPropagation(); onClick(); } : undefined}>
       <spriteMaterial map={texture} sizeAttenuation={false} depthTest={false} transparent />
     </sprite>
   );
@@ -223,7 +273,7 @@ function terrainTube(map: MapView, hm: Heightmap, points: MapPoint[], radius: nu
 const RADIAL = 8;
 
 /** Joueur : épingle animée en continu et partie parcourue du trajet. */
-function Player({ map, hm, motion, picture, name }: { map: MapView; hm: Heightmap; motion: PlayerMotion; picture: string | null; name: string }) {
+function Player({ map, hm, motion, picture, name, ride }: { map: MapView; hm: Heightmap; motion: PlayerMotion; picture: string | null; name: string; ride?: RiderMark | null }) {
   const animated = useAnimatedPosition(motion);
   const traveled = useMemo(
     () => (motion.kind === 'road' ? terrainTube(map, hm, motion.path, 0.34, 0.3) : null),
@@ -244,12 +294,12 @@ function Player({ map, hm, motion, picture, name }: { map: MapView; hm: Heightma
           <meshBasicMaterial color="#5865f2" />
         </mesh>
       )}
-      <PlayerPin x={s.x} y={elevation(hm, map, animated.at.x, animated.at.y) + 0.3} z={s.z} picture={picture} name={name} />
+      <PlayerPin x={s.x} y={elevation(hm, map, animated.at.x, animated.at.y) + 0.3} z={s.z} picture={picture} name={name} docked={motion.kind === 'place'} ride={ride} onClick={ride?.onClick} />
     </>
   );
 }
 
-export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture, playerName, onSelectPlace, others }: Props) {
+export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture, playerName, onSelectPlace, others, ride, recenter }: Props) {
   const hm = useHeightmap(map);
   const scale = useMemo(() => markerScale(map), [map]);
   // Brume au ras de la mer : le relief est aplani sous elle (`useHeightmap`), les collines
@@ -266,6 +316,7 @@ export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture
   }, [map.width, map.height, JSON.stringify(map.fog ?? null)]);
   const placesKey = map.places.map((p) => p.id).join(',');
   const frame = useMemo(() => fogFrame ?? placesFrame(map), [fogFrame, map.width, map.height, placesKey]);
+  const center = useMemo(() => (recenter ? toScene(recenter.at.x, recenter.at.y, map.width, map.height) : null), [recenter, map.width, map.height]);
   return (
     <Canvas
       frameloop="demand"
@@ -277,7 +328,7 @@ export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture
       <fog attach="fog" args={['#16324f', SCENE_SIZE * 1.1, SCENE_SIZE * 2.6]} />
       <hemisphereLight args={['#fff8ec', '#3a4250', 1.25]} />
       <directionalLight position={[-40, 55, 25]} intensity={1.1} />
-      <Controls frame={frame} floor={fogHeight} close={!!fogFrame} />
+      <Controls frame={frame} floor={fogHeight} close={!!fogFrame} recenter={center} />
       <Terrain map={map} hm={hm} />
       <Roads map={map} hm={hm} scale={scale} />
       {map.places.map((p) => {
@@ -285,8 +336,14 @@ export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture
         const color = p.id === currentPlaceId ? '#57f287' : reachable.has(p.id) ? '#5865f2' : '#f2f3f5';
         return <Place key={p.id} x={s.x} y={elevation(hm, map, p.x, p.y)} z={s.z} name={p.name} color={color} aboveFog={!!map.fog} scale={scale} onClick={() => onSelectPlace(p.id)} />;
       })}
-      {motion && <Player map={map} hm={hm} motion={motion} picture={playerPicture} name={playerName} />}
-      {others?.map((o) => <Player key={o.key} map={map} hm={hm} motion={o.motion} picture={null} name={o.name} />)}
+      {motion && <Player map={map} hm={hm} motion={motion} picture={playerPicture} name={playerName} ride={ride} />}
+      {others?.map((o) =>
+        o.shuttle ? (
+          <Shuttle key={o.key} map={map} hm={hm} motion={o.motion} kind={o.shuttle} onClick={o.onClick} />
+        ) : (
+          <Player key={o.key} map={map} hm={hm} motion={o.motion} picture={null} name={o.name} />
+        ),
+      )}
       {/* Brouillard (E8) : au-dessus du plus haut relief. */}
       {map.fog && <FogLayer map={map} height={fogHeight} />}
     </Canvas>

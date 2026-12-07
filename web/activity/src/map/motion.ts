@@ -1,4 +1,5 @@
 import type { CharacterView, MapView, TravelView } from '../api';
+import type { ShuttleKind } from '../shuttle/api';
 import { roadPath, type PlayerMotion } from './geometry';
 
 /** Mouvement d'un groupe à partir de sa position (lieu ou route) et de son trajet, tels que le
@@ -11,7 +12,13 @@ export function motionOf(map: MapView, loc: CharacterView['location'], travel: T
   }
   const from = map.places.find((x) => x.id === loc.source_id);
   const to = map.places.find((x) => x.id === loc.destination_id);
-  if (!travel || !from || !to) return null;
+  // Un bout du trajet manque sur la carte (carte pas encore relue après un déplacement) : le
+  // pointeur reste sur le bout connu plutôt que de disparaître.
+  if (!from || !to) {
+    const known = from ?? to;
+    return known ? { kind: 'place', at: { x: known.x, y: known.y } } : null;
+  }
+  if (!travel) return { kind: 'place', at: { x: from.x, y: from.y } };
   return {
     kind: 'road',
     from: { x: from.x, y: from.y },
@@ -22,7 +29,7 @@ export function motionOf(map: MapView, loc: CharacterView['location'], travel: T
     roadKm: travel.traveled_km + (travel.remaining_km ?? 0),
     speedKmh: travel.speed_kmh,
     refTime: serverTime,
-    moving: travel.in_move,
+    moving: travel.rolling,
   };
 }
 
@@ -31,4 +38,8 @@ export interface OtherGroup {
   key: string;
   name: string;
   motion: PlayerMotion;
+  /** Navette : médaillon de ce type au lieu d'une épingle. */
+  shuttle?: ShuttleKind;
+  /** Clic (monter à bord). */
+  onClick?: () => void;
 }

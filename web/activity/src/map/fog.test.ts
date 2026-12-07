@@ -1,6 +1,7 @@
+import { SMOOTH_STEPS } from './geometry';
 import { describe, expect, it } from 'vitest';
 import type { MapView } from '../api';
-import { fitRect, flattenUnderFog, fogFocus, fogShapes, GLIMPSE } from './fog';
+import { fitRect, flattenUnderFog, fogFocus, fogShapes, GLIMPSE, insideTriangle } from './fog';
 
 const map = (fog: MapView['fog']): MapView => ({
   source: 'Azgaar', width: 100, height: 100, terrain: null, zone: null, background: null, server_time: 0, fog,
@@ -26,8 +27,17 @@ describe('fog shapes', () => {
   it('opens a corridor along travelled roads, following their path', () => {
     const s = fogShapes(map({ radius: 8, discovered: ['a', 'b'], glimpsed: [], roads: ['r'] }))!;
     expect(s.corridors).toHaveLength(1);
-    expect(s.corridors[0].points).toEqual([{ x: 10, y: 10 }, { x: 30, y: 20 }, { x: 50, y: 10 }]);
+    const pts = s.corridors[0].points;
+    expect(pts[0]).toEqual({ x: 10, y: 10 });
+    expect(pts[SMOOTH_STEPS]).toEqual({ x: 30, y: 20 });
+    expect(pts[pts.length - 1]).toEqual({ x: 50, y: 10 });
     expect(s.corridors[0].width).toBeCloseTo(7.2);
+  });
+
+  it('opens a narrow corridor along seen roads', () => {
+    const s = fogShapes(map({ radius: 8, discovered: ['a'], glimpsed: ['b'], roads: [], seen_roads: ['r'] }))!;
+    expect(s.corridors).toHaveLength(1);
+    expect(s.corridors[0].width).toBeCloseTo(3.6);
   });
 
   it('ignores ids it does not know', () => {
@@ -63,11 +73,23 @@ describe('fog focus', () => {
   });
 });
 
+describe('fog pockets', () => {
+  it('takes the triangles sent by the server and keeps their relief', () => {
+    const tri: [number, number][] = [[0, 0], [10, 0], [0, 10]];
+    const s = fogShapes(map({ radius: 1, discovered: ['a'], glimpsed: [], roads: [], pockets: [tri] }))!;
+    expect(s.pockets).toEqual([[{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }]]);
+    expect(insideTriangle({ x: 2, y: 2 }, s.pockets[0])).toBe(true);
+    expect(insideTriangle({ x: 8, y: 8 }, s.pockets[0])).toBe(false);
+    const flat = flattenUnderFog([200, 200], 2, 1, 10, 1, { circles: [], corridors: [], pockets: s.pockets }, 51);
+    expect(flat).toEqual([200, 200]);
+  });
+});
+
 describe('relief under fog', () => {
-  const shapes = { circles: [{ x: 5, y: 5, r: 2 }], corridors: [] };
+  const shapes = { circles: [{ x: 5, y: 5, r: 2 }], corridors: [], pockets: [] };
   it('keeps the relief in cleared zones and sinks it to sea level in the fog', () => {
     // Ligne de 10 cellules, x = 0,5 … 9,5 ; zone dégagée de 3 à 7, fondu sur 1 unité.
-    const out = flattenUnderFog(new Array(10).fill(200), 10, 1, 10, 1, { circles: [{ x: 5, y: 0.5, r: 2 }], corridors: [] }, 51);
+    const out = flattenUnderFog(new Array(10).fill(200), 10, 1, 10, 1, { circles: [{ x: 5, y: 0.5, r: 2 }], corridors: [], pockets: [] }, 51);
     expect(out.slice(3, 7)).toEqual([200, 200, 200, 200]);
     expect(out[0]).toBe(51);
     expect(out[9]).toBe(51);
@@ -75,7 +97,7 @@ describe('relief under fog', () => {
     expect(out[2]).toBeLessThan(200);
   });
   it('leaves the sea alone and follows corridors', () => {
-    const corridor = { circles: [], corridors: [{ points: [{ x: 0, y: 0.5 }, { x: 10, y: 0.5 }], width: 2 }] };
+    const corridor = { circles: [], corridors: [{ points: [{ x: 0, y: 0.5 }, { x: 10, y: 0.5 }], width: 2 }], pockets: [] };
     expect(flattenUnderFog([10, 200, 200], 3, 1, 10, 1, corridor, 51)).toEqual([10, 200, 200]);
     expect(flattenUnderFog([200], 1, 1, 1, 1, shapes, 51)).toEqual([51]);
   });

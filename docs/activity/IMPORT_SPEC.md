@@ -1,6 +1,6 @@
 # Import et génération de carte — cahier des charges
 
-Rédigé le 19/11/2026 à partir des réponses de l'utilisateur (toutes les questions sont tranchées). Sert de point de départ à une session dédiée. Complète `ARCHITECTURE.md` (décisions D1–D12) et `PROGRESS.md`.
+Rédigé le 19/11/2026 à partir des réponses de l'utilisateur (toutes les questions sont tranchées). Sert de point de départ à une session dédiée. Complète `ARCHITECTURE.md` (décisions D1–D12).
 
 ## 1. Objectif
 
@@ -108,7 +108,7 @@ Algorithme retenu (pur, déterministe, testé hors Discord) :
 
 ## 8. Découpage proposé (à valider par l'utilisateur)
 
-Chaque étape est testée, poussée sur `feature/map-import`, et met à jour `PROGRESS.md` et la PR.
+Chaque étape est testée, poussée sur `feature/map-import` et met à jour la PR.
 
 | # | Étape | Contenu |
 |---|---|---|
@@ -132,7 +132,7 @@ Chaque étape est testée, poussée sur `feature/map-import`, et met à jour `PR
 | Q11 | Choix des serveurs | L'import est bloqué tant que tous les serveurs nécessaires ne sont pas renseignés (§ 13). |
 | Q12 | Unité des distances | Conversion en km gardée (facteur unique, § 12). |
 | Q13 | E9 | Azgaar inclus dans l'activité (accord du 20/11/2026). |
-| Q10 | Serveurs par univers | Plus de limite pour l'instant ; elle reviendra comme fonctionnalité premium (§ 11). |
+| Q10 | Serveurs par univers | Pas de limite (§ 11). |
 | Q9 | Lieux par serveur | **60 au plus** (au lieu de 150). Raison donnée par l'utilisateur : avec 2,5 routes par lieu en moyenne, 60 lieux + 150 extrémités de routes restent sous 250. Mesuré sur Moria (`a_real_map_save_is_read`) : 656 routes terrestres pour 532 bourgs desservis, soit **2,47 routes par bourg** (2,97 avec les routes maritimes). Budget d'un serveur de 60 lieux : 64 rôles, environ 9 + 120 + 75 à 100 routes ≈ 210 à 230 salons. Le quota de 250 créations de rôles permet ainsi plusieurs essais. Moria entière (538 bourgs) demanderait 9 serveurs. |
 
 ## 10. E1 livrée : routes sans rôle (19/11/2026)
@@ -161,7 +161,7 @@ Chaque étape est testée, poussée sur `feature/map-import`, et met à jour `PR
 - CI : les tests Discord portent `discord` dans leur nom et les tests sur une vraie carte commencent par `a_real_` ; le job d'intégration les saute (`--skip discord --skip a_real_`). Les tests Moria faisaient échouer ce job sur la PR #12.
 
 ### Limite de serveurs par univers (Q10)
-Elle était de 2 (`FREE_LIMIT_SERVERS_PER_UNIVERSE`), ce qui plafonnait l'import à 120 lieux. **Décision : supprimée pour l'instant** (`MAX_SERVERS_PER_UNIVERSE = None`), pour l'import comme pour `/universe_add_server`. **À réintroduire plus tard comme fonctionnalité premium** (dépôt privé). La limite de 2 univers par créateur est inchangée.
+Elle était de 2, ce qui plafonnait l'import à 120 lieux. **Décision : supprimée**, pour l'import comme pour `/universe_add_server`. Il n'y a pas non plus de limite d'univers par créateur.
 
 ## 12. E3 livrée : plan d'import (19/11/2026)
 
@@ -272,3 +272,7 @@ Accord du 20/11/2026 (Q13), **version isolée** demandée après la question « 
   - Cartes sans données Azgaar (générées, calculées) : même palette d'après le relief (heightmap, ou relief généré par le client, adouci) ; la 3D reste la vue par défaut avec WebGL.
   - Pas fait : noms des États et des régions, provinces, routes typées (chemins, routes maritimes), reliefs dessinés (icônes de montagnes), texture de papier, image de la 3D aux couleurs d'Azgaar. Les univers importés **avant** ce rendu n'ont pas de `style` (le `.map` n'est pas conservé) : il faut ré-importer la carte pour l'obtenir.
 
+
+## 20. Édition de la carte (01/12/2026)
+
+Rouvrir la sauvegarde `.map` gardée dans Azgaar, la modifier et l'appliquer comme une **différence** : mode de plan `edit` (`ImportMode::Edit`), même chaîne que le ré-import (I10) et les retraits (E6). Règles et décisions : **`MAP_EDIT_SPEC.md`**. Différences avec le ré-import : un lieu prend le nom de son bourg (la sauvegarde rouverte porte les noms actuels, synchronisés depuis Discord) ; la comparaison des routes se fait avec la carte d'origine (distance gardée sur une route inchangée, route supprimée à la main non recréée, routes hors carte jamais retirées) ; zone retraçable, lieux existants fixés sur leur serveur ; informations gardées imposées ; serveurs de l'univers ajoutés d'office ; voyageurs d'une route supprimée ramenés au lieu d'où ils sont partis.

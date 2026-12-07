@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useWheelCapture } from '../map/useWheelCapture';
 import type { ImportPlan, UploadedMap } from '../api';
 import type { Translator } from '../i18n';
 import { roadKey, serverColor } from './importModel';
+import { smoothPath } from '../map/geometry';
 
 const toPoints = (pts: [number, number][]) => pts.map(([x, y]) => `${x},${y}`).join(' ');
 
@@ -60,6 +62,7 @@ export function ImportPreview({ map, plan, secret, onToggleSecret, t, lasso = fa
   const full: Box = { x: 0, y: 0, w: map.width, h: map.height };
   const [box, setBox] = useState<Box>(full);
   const ref = useRef<SVGSVGElement>(null);
+  useWheelCapture(ref);
   const drag = useRef<{ x: number; y: number; box: Box } | null>(null);
   useEffect(() => setBox({ x: 0, y: 0, w: map.width, h: map.height }), [map.width, map.height]);
 
@@ -123,7 +126,7 @@ export function ImportPreview({ map, plan, secret, onToggleSecret, t, lasso = fa
         const k = roadKey(r.burg_a, r.burg_b);
         const isSecret = secret.has(k);
         const cut = serverOf.get(r.burg_a) !== serverOf.get(r.burg_b);
-        const points = r.path.map(([x, y]) => `${x},${y}`).join(' ');
+        const points = smoothPath(r.path.map(([x, y]) => ({ x, y }))).map(({ x, y }) => `${x},${y}`).join(' ');
         return (
           <g key={k} className="preview-road" onClick={() => onToggleSecret(r.burg_a, r.burg_b)}>
             <title>{`${r.distance} km${isSecret ? ` · ${t('activity_ui__import_secret')}` : ''}${cut ? ` · ${t('activity_ui__import_cross_server')}` : ''}`}</title>

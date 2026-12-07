@@ -4,6 +4,7 @@ import type { Translator } from '../i18n';
 import { clampQuantity } from '../occupation';
 import { formatDuration } from '../time';
 import { CloseIcon } from './icons/Icons';
+import { movable } from '../windowMove';
 
 interface Props {
   t: Translator;
@@ -72,7 +73,7 @@ export function CraftWindow({ t, book, canStart, busy, message, onStart, onClose
   const craftable = book?.recipes.filter((r) => r.max_craftable > 0) ?? [];
   const unavailable = book?.recipes.filter((r) => r.max_craftable === 0) ?? [];
   return (
-    <div className="craft-window floating-window" role="dialog" aria-label={t('activity_ui__craft')}>
+    <div ref={movable('craft')} className="craft-window floating-window" role="dialog" aria-label={t('activity_ui__craft')}>
       <header className="window-header">
         <h2>{t('activity_ui__craft')}</h2>
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>

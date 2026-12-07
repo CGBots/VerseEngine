@@ -141,6 +141,132 @@ pub fn parse_map_file(bytes: &[u8]) -> Result<MapFile, AzgaarError> {
     })
 }
 
+/// Renomme des bourgs dans une sauvegarde `.map` (ligne 15), sans toucher au reste : sert à
+/// garder la sauvegarde de l'univers cohérente avec les noms des lieux (`MAP_EDIT_SPEC.md`).
+/// `None` si rien ne change (bourgs absents, supprimés, ou déjà à ce nom) : la sauvegarde est
+/// alors gardée octet pour octet. Le résultat est du texte (non compressé), qu'Azgaar lit aussi.
+pub fn rename_burgs(bytes: &[u8], renames: &std::collections::HashMap<u64, String>) -> Result<Option<Vec<u8>>, AzgaarError> {
+    if renames.is_empty() {
+        return Ok(None);
+    }
+    let text = decode(bytes)?;
+    let text = protect_svg(&text);
+    let mut records: Vec<String> = text.split(SEP).map(str::to_string).collect();
+    let Some(record) = records.get(15) else { return Err(AzgaarError::InvalidJson("not an Azgaar .map file".into())) };
+    let mut burgs: Value = serde_json::from_str(&replace_lone_surrogates(record)).map_err(|e| AzgaarError::InvalidJson(e.to_string()))?;
+    let mut changed = false;
+    for b in burgs.as_array_mut().into_iter().flatten() {
+        let Some(obj) = b.as_object_mut() else { continue };
+        if obj.get("removed").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let Some(new) = obj.get("i").and_then(Value::as_u64).and_then(|i| renames.get(&i)) else { continue };
+        if obj.get("name").and_then(Value::as_str) != Some(new.as_str()) {
+            obj.insert("name".into(), Value::String(new.clone()));
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    records[15] = serde_json::to_string(&burgs).map_err(|e| AzgaarError::InvalidJson(e.to_string()))?;
+    Ok(Some(records.join(SEP).into_bytes()))
+}
+
+/// Champ qui marque, dans un bourg Azgaar, le lieu de l'univers (catégorie) pour lequel
+/// l'activité l'a créé (lieu créé à la main, `MAP_EDIT_SPEC.md`, M16).
+pub const UNIVERSE_PLACE_FIELD: &str = "verseengine_place";
+
+/// Bourgs créés pour des lieux de l'univers (marqués [`UNIVERSE_PLACE_FIELD`]) : lieu → bourg.
+/// Les bourgs supprimés sont ignorés ; une sauvegarde illisible n'en a aucun.
+pub fn placed_burgs(bytes: &[u8]) -> std::collections::HashMap<u64, u64> {
+    let Ok(text) = decode(bytes) else { return Default::default() };
+    let text = protect_svg(&text);
+    let Some(record) = text.split(SEP).nth(15) else { return Default::default() };
+    let Ok(burgs) = serde_json::from_str::<Value>(&replace_lone_surrogates(record)) else { return Default::default() };
+    burgs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| !b.get("removed").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|b| {
+            let place = b.get(UNIVERSE_PLACE_FIELD).and_then(Value::as_str)?.parse::<u64>().ok()?;
+            Some((place, b.get("i").and_then(Value::as_u64)?))
+        })
+        .collect()
+}
+
+/// Champ qui marque, dans une route Azgaar, une route de l'univers ajoutée à la main (salon de la
+/// route) : elle n'existait pas dans la carte, le bot l'y a écrite (`MAP_EDIT_SPEC.md`, M14).
+pub const UNIVERSE_ROAD_FIELD: &str = "verseengine_road";
+
+/// Ajoute à une sauvegarde `.map` une route Azgaar entre deux bourgs : une ligne directe d'un
+/// bourg à l'autre (deux points, sur les cellules des bourgs), groupe `roads`, nommée comme la
+/// route de l'univers et marquée par [`UNIVERSE_ROAD_FIELD`], avec ses liens de cellules (ligne
+/// 36) comme Azgaar les construit (`buildLinks`). `None` : rien à faire (bourg absent, supprimé
+/// ou sans cellule, ou route déjà écrite pour ce salon).
+pub fn add_universe_road(bytes: &[u8], burg_a: u64, burg_b: u64, channel_id: u64, name: &str) -> Result<Option<Vec<u8>>, AzgaarError> {
+    let text = decode(bytes)?;
+    let text = protect_svg(&text);
+    let mut records: Vec<String> = text.split(SEP).map(str::to_string).collect();
+    if records.len() < 38 {
+        records.resize(38, String::new());
+    }
+    let parse = |r: &str| -> Result<Value, AzgaarError> {
+        if r.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&replace_lone_surrogates(r)).map_err(|e| AzgaarError::InvalidJson(e.to_string()))
+    };
+    let burgs = parse(&records[15])?;
+    let point = |id: u64| -> Option<(f64, f64, u64)> {
+        let b = burgs.as_array()?.iter().find(|b| b.get("i").and_then(Value::as_u64) == Some(id))?;
+        if b.get("removed").and_then(Value::as_bool).unwrap_or(false) {
+            return None;
+        }
+        Some((num(b.get("x"))?, num(b.get("y"))?, b.get("cell").and_then(Value::as_u64)?))
+    };
+    let (Some(a), Some(b)) = (point(burg_a), point(burg_b)) else { return Ok(None) };
+    let mut routes = parse(&records[37])?;
+    if routes.is_null() {
+        routes = Value::Array(vec![]);
+    }
+    let Some(list) = routes.as_array_mut() else { return Err(AzgaarError::InvalidJson("routes are not a list".into())) };
+    let marker = channel_id.to_string();
+    if list.iter().any(|r| r.get(UNIVERSE_ROAD_FIELD).and_then(Value::as_str) == Some(marker.as_str())) {
+        return Ok(None);
+    }
+    let id = list.iter().filter_map(|r| r.get("i").and_then(Value::as_u64)).max().map_or(0, |m| m + 1);
+    // Masse de terre : celle d'une route qui passe déjà par la cellule du premier bourg.
+    let touches = |r: &Value, cell: u64| r.get("points").and_then(Value::as_array).is_some_and(|ps| ps.iter().any(|p| p.get(2).and_then(Value::as_u64) == Some(cell)));
+    let feature = list.iter().find(|r| touches(r, a.2) || touches(r, b.2)).and_then(|r| r.get("feature").cloned()).unwrap_or(Value::from(0));
+    list.push(serde_json::json!({
+        "i": id,
+        "group": "roads",
+        "feature": feature,
+        "name": name,
+        "points": [[a.0, a.1, a.2], [b.0, b.1, b.2]],
+        UNIVERSE_ROAD_FIELD: marker,
+    }));
+    let mut links = parse(&records[36])?;
+    if !links.is_object() {
+        links = Value::Object(Default::default());
+    }
+    if a.2 != b.2 {
+        let obj = links.as_object_mut().expect("object");
+        for (from, to) in [(a.2, b.2), (b.2, a.2)] {
+            let entry = obj.entry(from.to_string()).or_insert_with(|| Value::Object(Default::default()));
+            if let Some(e) = entry.as_object_mut() {
+                e.insert(to.to_string(), Value::from(id));
+            }
+        }
+    }
+    let to_text = |v: &Value| serde_json::to_string(v).map_err(|e| AzgaarError::InvalidJson(e.to_string()));
+    records[37] = to_text(&routes)?;
+    records[36] = to_text(&links)?;
+    Ok(Some(records.join(SEP).into_bytes()))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -158,6 +284,63 @@ pub(crate) mod tests {
         records[15] = r#"[{},{"i":1,"name":"Harwick","x":120.5,"y":80,"cell":1,"capital":1},{"i":2,"name":"Westham","x":130,"y":300,"cell":3},{"i":3,"name":"Ruine","x":1,"y":1,"removed":true}]"#.into();
         records[37] = r#"[{"i":0,"group":"roads","points":[[120.5,80,1],[140,150,2],[130,300,3]]}]"#.into();
         records.join("\r\n")
+    }
+
+    #[test]
+    fn burgs_are_renamed_in_the_save_and_nothing_else_changes() {
+        let renames: std::collections::HashMap<u64, String> = [(2, "Westham-sur-Mer".to_string()), (3, "Ruine relevée".to_string())].into_iter().collect();
+        let out = rename_burgs(sample_map_text().as_bytes(), &renames).unwrap().expect("a burg was renamed");
+        let f = parse_map_file(&out).unwrap();
+        assert_eq!(f.map.burgs.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["Harwick", "Westham-sur-Mer"], "a removed burg stays removed");
+        // Comparé au texte tel qu'Azgaar le lit (fins de ligne du SVG protégées).
+        let (before, after) = (sample_map_text(), String::from_utf8(out).unwrap());
+        let before = protect_svg(&before);
+        let (b, a): (Vec<&str>, Vec<&str>) = (before.split(SEP).collect(), after.split(SEP).collect());
+        assert_eq!(b.len(), a.len());
+        assert!(b.iter().zip(&a).enumerate().all(|(i, (x, y))| i == 15 || x == y), "only the burgs record changes");
+        // Rien à changer : la sauvegarde est gardée telle quelle.
+        let same: std::collections::HashMap<u64, String> = [(1, "Harwick".to_string())].into_iter().collect();
+        assert_eq!(rename_burgs(sample_map_text().as_bytes(), &same).unwrap(), None);
+    }
+
+    #[test]
+    fn burgs_created_for_universe_places_are_found() {
+        let text = sample_map_text().replace(
+            r#",{"i":3,"name":"Ruine","x":1,"y":1,"removed":true}]"#,
+            r#",{"i":3,"name":"Ruine","x":1,"y":1,"removed":true,"verseengine_place":"8"},{"i":4,"name":"Manuel","x":600,"y":400,"cell":7,"verseengine_place":"1100433828931194931"}]"#,
+        );
+        assert_eq!(placed_burgs(text.as_bytes()), [(1100433828931194931, 4)].into_iter().collect(), "removed burgs are ignored");
+        assert!(placed_burgs(sample_map_text().as_bytes()).is_empty());
+        assert!(placed_burgs(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn a_hand_made_road_is_written_into_the_save_once() {
+        let mut text = sample_map_text();
+        // Troisième bourg, sans route.
+        text = text.replace(r#",{"i":3,"name":"Ruine","x":1,"y":1,"removed":true}]"#, r#",{"i":3,"name":"Ruine","x":1,"y":1,"removed":true},{"i":4,"name":"Isolé","x":600,"y":400,"cell":7}]"#);
+        let before = parse_map_file(text.as_bytes()).unwrap();
+        assert!(crate::activity::map::network::road_candidates(&before.map, &[1, 4], &Default::default(), false, 0.0).is_empty());
+        let out = add_universe_road(text.as_bytes(), 1, 4, 555, "Harwick-Isolé").unwrap().expect("road written");
+        let f = parse_map_file(&out).unwrap();
+        assert_eq!(f.map.routes.len(), 2);
+        let r = &f.map.routes[1];
+        assert_eq!((r.id, r.group.as_deref(), r.points.len()), (Some(1), Some("roads"), 2));
+        assert_eq!((r.points[0].cell, r.points[1].cell), (Some(1), Some(7)));
+        // La route relie les deux bourgs comme une route importée (même appariement par bourgs).
+        let c = crate::activity::map::network::road_candidates(&f.map, &[1, 4], &Default::default(), false, 0.0);
+        assert_eq!(c.iter().map(|c| (c.burg_a.min(c.burg_b), c.burg_a.max(c.burg_b))).collect::<Vec<_>>(), vec![(1, 4)]);
+        let after = String::from_utf8(out.clone()).unwrap();
+        let records: Vec<&str> = after.split(SEP).collect();
+        let links: Value = serde_json::from_str(records[36]).unwrap();
+        assert_eq!((links["1"]["7"].as_u64(), links["7"]["1"].as_u64()), (Some(1), Some(1)));
+        let routes: Value = serde_json::from_str(records[37]).unwrap();
+        assert_eq!(routes[1][UNIVERSE_ROAD_FIELD], "555");
+        assert_eq!(routes[1]["name"], "Harwick-Isolé");
+        // Déjà écrite, ou bourg absent : rien à faire.
+        assert_eq!(add_universe_road(&out, 1, 4, 555, "x").unwrap(), None);
+        assert_eq!(add_universe_road(text.as_bytes(), 1, 3, 556, "x").unwrap(), None, "removed burg");
+        assert_eq!(add_universe_road(text.as_bytes(), 1, 99, 557, "x").unwrap(), None, "unknown burg");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { exportRequest, mapBytes, MAX_MAP_BYTES, parseAzgaarMessage } from './azgaarBridge';
+import { exportRequest, loadRequest, mapBytes, MAX_MAP_BYTES, needsPlacement, parseAzgaarMessage, placeRequest } from './azgaarBridge';
 
 const frame = { name: 'azgaar' };
 
@@ -24,6 +24,25 @@ describe('Azgaar messages', () => {
 
   it('builds the request', () => {
     expect(exportRequest(7)).toEqual({ type: 'verseengine:export-request', id: 7 });
+  });
+
+  it('asks Azgaar to place the hand-made places and counts its answer', () => {
+    const empty = { places: [], roads: [], burgs: {} };
+    expect(needsPlacement(empty)).toBe(false);
+    expect(needsPlacement(null)).toBe(false);
+    const p = { places: [{ place_id: '1100433828931194931', name: 'Manuel', points: [[1, 2]] as [number, number][] }], roads: [], burgs: {} };
+    expect(needsPlacement(p)).toBe(true);
+    expect(placeRequest(4, p)).toEqual({ type: 'verseengine:place-request', id: 4, data: p });
+    const answer = { type: 'verseengine:placed', id: 4, placed: { '1100433828931194931': 12 }, failed: ['2'] };
+    expect(parseAzgaarMessage({ source: frame, data: answer }, frame)).toEqual({ kind: 'placed', id: 4, placed: 1, failed: 1 });
+  });
+
+  it('asks Azgaar to load the stored map and reads its answer', () => {
+    const data = new ArrayBuffer(4);
+    expect(loadRequest(8, data)).toEqual({ type: 'verseengine:load-request', id: 8, data });
+    expect(parseAzgaarMessage({ source: frame, data: { type: 'verseengine:loaded', id: 8 } }, frame)).toEqual({ kind: 'loaded', id: 8 });
+    expect(parseAzgaarMessage({ source: {}, data: { type: 'verseengine:loaded', id: 8 } }, frame)).toBeNull();
+    expect(parseAzgaarMessage({ source: frame, data: { type: 'verseengine:loaded' } }, frame)).toBeNull();
   });
 });
 

@@ -28,10 +28,22 @@ pub fn parse_channel_id(input: &str) -> Option<u64> {
 ///
 /// # Errors
 /// Retourne une erreur si le joueur est en train de crafter ou si la destination est invalide.
+/// Tous les lieux de l'univers : on peut tenter n'importe lequel (routes secrètes).
+async fn autocomplete_place(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
+    let Some(guild_id) = ctx.guild_id() else { return vec![] };
+    let Ok(Some(server)) = crate::database::server::get_server_by_id(guild_id.get()).await else { return vec![] };
+    let Ok(places) = crate::teleport::service::all_places(server.universe_id).await else { return vec![] };
+    crate::teleport::service::matching_places(&places, partial)
+        .into_iter()
+        .take(25)
+        .map(|p| serenity::AutocompleteChoice::new(p.name.chars().take(100).collect::<String>(), p.category_id.to_string()))
+        .collect()
+}
+
 #[poise::command(slash_command, guild_only, rename = "travel_start")]
 pub async fn start(
     ctx: Context<'_>,
-    destination: Option<String>,
+    #[autocomplete = "autocomplete_place"] destination: Option<String>,
 ) -> Result<(), Error> {
     let author_id = ctx.author().id.get();
     validate_channel(&ctx, author_id).await?;
@@ -40,15 +52,34 @@ pub async fn start(
     match destination {
         None => travel_without_destination(ctx, guild_id).await,
         Some(dest) => {
-            let result = match parse_channel_id(&dest) {
+            // Identifiant (autocomplétion), mention, ou nom d'un lieu de l'univers.
+            let destination_id = match parse_channel_id(&dest) {
+                Some(id) => Some(id),
+                None => {
+                    let server = crate::database::server::get_server_by_id(guild_id).await?.ok_or("travel__server_not_found")?;
+                    let places = crate::teleport::service::all_places(server.universe_id).await?;
+                    crate::teleport::service::resolve_place(&places, &dest).ok().map(|p| p.category_id)
+                }
+            };
+            let result = match destination_id {
                 Some(destination_id) => {
                     let actor = Actor { user_id: author_id, fallback_name: &ctx.author().name, locale: ctx.locale().unwrap_or("fr") };
                     service::start(&ctx.serenity_context().http, guild_id, actor, destination_id, Announce::In(ctx.channel_id())).await
                 }
                 None => Err(Error::from("travel__place_not_found")),
             };
-            let ephemeral = true;
-            let _ = reply_with_args_and_ephemeral(ctx, result, None, ephemeral).await;
+            // Délai après un essai infructueux : quand il finit (horodatage Discord relatif).
+            let mut args = None;
+            if matches!(&result, Err(e) if e.to_string() == "travel__attempt_cooldown") {
+                if let Some(server) = crate::database::server::get_server_by_id(guild_id).await? {
+                    if let Some(until) = service::attempt_cooldown(server.universe_id, author_id, crate::trade::service::now_secs()).await? {
+                        let mut a = fluent::FluentArgs::new();
+                        a.set("until", format!("<t:{until}:R>"));
+                        args = Some(a);
+                    }
+                }
+            }
+            let _ = reply_with_args_and_ephemeral(ctx, result, args, true).await;
             Ok(())
         }
     }

@@ -45,6 +45,34 @@ pub enum EventKind {
     ServersUpdated,
     /// Bibliothèque musicale de l'univers modifiée : les playlists sont à relire.
     MusicUpdated,
+    /// Réglages de l'univers modifiés (vitesse ou origine du temps) : l'horloge est à relire.
+    UniverseUpdated,
+    /// Échange entre joueurs proposé, accepté, modifié, validé ou terminé : `GET /api/trade` est à
+    /// relire. Visible seulement des deux joueurs de l'échange.
+    TradeUpdated,
+    /// Vol lancé, ouvert, ignoré ou terminé : `GET /api/theft` est à relire. Visible seulement des
+    /// joueurs nommés (présents au lieu, voleur, victime). L'évènement ne porte que son type :
+    /// jamais le voleur (D3).
+    TheftUpdated,
+    /// Adminshops de l'univers modifiés (rayon, prix, stock, monnaie) : `GET /api/shops` est à
+    /// relire. Visible de tout l'univers (les prix sont publics).
+    ShopUpdated,
+    /// Navettes modifiées (ligne créée, modifiée, supprimée ; arrêt, départ ; montée, descente) :
+    /// `GET /api/shuttles` est à relire. Visible de tout l'univers (les horaires sont publics ;
+    /// la réponse filtre ce que le brouillard cache).
+    ShuttleUpdated,
+    /// Propriétés privées modifiées (achat, vente, autorisés, présence, effraction) :
+    /// `GET /api/property` est à relire. Sans `users`, tout l'univers (liste publique : nom,
+    /// propriétaire, prix) ; l'évènement ne porte jamais l'intrus.
+    PropertyUpdated,
+    /// Rôles ou permissions changés chez Discord : la connexion temps réel revérifie les droits
+    /// du joueur (session mise à jour), puis l'activité relit `GET /api/me/session` (mode admin
+    /// retiré si les droits sont perdus). Sans `users`, tout le serveur (rôle modifié).
+    AccessUpdated,
+    /// Un groupe est arrivé dans un lieu ou une route, en est parti, ou a changé de membres :
+    /// `GET /api/me/travel` est à relire (liste des présents). Visible de tout l'univers ;
+    /// l'évènement ne dit ni qui ni où.
+    PresenceUpdated,
     /// Des évènements ont pu être perdus : tout relire.
     Resync,
 }
@@ -68,12 +96,13 @@ impl Event {
             }
         }
         match self.kind {
-            EventKind::MapUpdated | EventKind::MusicUpdated | EventKind::Resync => true,
+            EventKind::MapUpdated | EventKind::MusicUpdated | EventKind::UniverseUpdated | EventKind::ShopUpdated | EventKind::ShuttleUpdated | EventKind::PresenceUpdated | EventKind::Resync => true,
             EventKind::ServersUpdated => session.access == AccessLevel::Admin,
-            EventKind::CharacterUpdated | EventKind::InventoryUpdated | EventKind::CraftUpdated | EventKind::FarmUpdated => {
+            EventKind::CharacterUpdated | EventKind::InventoryUpdated | EventKind::CraftUpdated | EventKind::FarmUpdated | EventKind::TradeUpdated | EventKind::TheftUpdated => {
                 self.users.contains(&session.user_id)
             }
             EventKind::TravelUpdated => self.users.contains(&session.user_id) || session.access >= AccessLevel::Moderator,
+            EventKind::PropertyUpdated | EventKind::AccessUpdated => self.users.is_empty() || self.users.contains(&session.user_id),
         }
     }
 }
@@ -109,6 +138,24 @@ pub fn event_from_change(collection: &str, operation: &OperationType, full_docum
         _ => return None,
     };
     Some(Event { kind, universe_id: Some(universe_id), users })
+}
+
+/// Changement de groupe de voyage qui modifie qui est où : création, ou mise à jour de la
+/// position ou des membres. Les autres mises à jour (étapes d'un voyage) n'en sont pas.
+pub fn presence_event(collection: &str, operation: &OperationType, updated_fields: Option<&Document>, full_document: Option<&Document>) -> Option<Event> {
+    if collection != TRAVELS_COLLECTION_NAME {
+        return None;
+    }
+    let moved = match operation {
+        OperationType::Insert | OperationType::Replace => true,
+        OperationType::Update => updated_fields.is_some_and(|f| f.keys().any(|k| k == "actual_space_id" || k == "actual_space_type" || k.starts_with("members"))),
+        _ => false,
+    };
+    if !moved {
+        return None;
+    }
+    let universe_id = full_document?.get_object_id("universe_id").ok()?;
+    Some(Event { kind: EventKind::PresenceUpdated, universe_id: Some(universe_id), users: vec![] })
 }
 
 /// Ligne d'inventaire d'un personnage : `(univers, personnage)`. Le document ne nomme pas le
@@ -153,12 +200,33 @@ pub fn notify_servers_changed() {
     }
 }
 
+/// Droits Discord changés sur un serveur (`user_id` : un seul membre, sinon tous) : le cache des
+/// rôles est vidé et les joueurs de l'univers du serveur revérifient leurs droits. Appelé par le
+/// gestionnaire d'évènements du bot.
+pub async fn notify_access_changed(guild_id: u64, user_id: Option<u64>) {
+    match user_id {
+        Some(u) => crate::activity::discord_api::forget_member(guild_id, u),
+        None => crate::activity::discord_api::forget_guild(guild_id),
+    }
+    let Some(hub) = ACTIVE_HUB.get() else { return };
+    let Ok(Some(server)) = crate::database::server::get_server_by_id(guild_id).await else { return };
+    hub.publish(Event { kind: EventKind::AccessUpdated, universe_id: Some(server.universe_id), users: user_id.into_iter().collect() });
+}
+
 /// Prévient un joueur qu'une de ses occupations (craft, farm) a changé. Appelé par les files du
 /// bot (`craft::logic`, `loot::logic`) : la suppression d'un craft ou d'un farm terminé n'est pas
 /// visible dans un change stream (document supprimé). Sans activité démarrée, ne fait rien.
 pub fn notify_player(kind: EventKind, universe_id: ObjectId, user_id: u64) {
     if let Some(hub) = ACTIVE_HUB.get() {
         hub.publish(Event { kind, universe_id: Some(universe_id), users: vec![user_id] });
+    }
+}
+
+/// Prévient les joueurs `users` (et eux seuls) d'un changement : utilisé par les échanges
+/// (`crate::trade::service`), qui concernent deux joueurs. Sans activité démarrée, ne fait rien.
+pub fn notify_users(kind: EventKind, universe_id: ObjectId, users: Vec<u64>) {
+    if let Some(hub) = ACTIVE_HUB.get() {
+        hub.publish(Event { kind, universe_id: Some(universe_id), users });
     }
 }
 
@@ -226,6 +294,10 @@ impl Hub {
                                 if let Some(event) = event {
                                     self.publish(event);
                                 }
+                                let fields = change.update_description.as_ref().map(|u| &u.updated_fields);
+                                if let Some(event) = presence_event(collection, &change.operation_type, fields, change.full_document.as_ref()) {
+                                    self.publish(event);
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(collection, error = %e, "activity: change stream interrompu");
@@ -246,6 +318,24 @@ impl Hub {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+
+    #[test]
+    fn only_moves_and_member_changes_announce_presence() {
+        let u = ObjectId::new();
+        let full = doc! {"universe_id": u, "members": ["1"]};
+        let ev = |op: OperationType, f: Option<Document>| presence_event(TRAVELS_COLLECTION_NAME, &op, f.as_ref(), Some(&full));
+        assert_eq!(ev(OperationType::Insert, None).map(|e| (e.kind, e.universe_id, e.users)), Some((EventKind::PresenceUpdated, Some(u), vec![])));
+        assert!(ev(OperationType::Update, Some(doc! {"actual_space_id": 5_i64})).is_some());
+        assert!(ev(OperationType::Update, Some(doc! {"members": ["1", "2"]})).is_some());
+        assert!(ev(OperationType::Update, Some(doc! {"members.1": "2"})).is_some());
+        assert!(ev(OperationType::Update, Some(doc! {"distance_traveled": 3.0, "step_end_timestamp": 9_i64})).is_none(), "a travel step moves nobody");
+        assert!(presence_event(PLACES_COLLECTION_NAME, &OperationType::Insert, None, Some(&full)).is_none());
     }
 }
 
@@ -334,6 +424,26 @@ mod tests {
     }
 
     #[test]
+    fn a_trade_event_reaches_its_two_players_only() {
+        let u = ObjectId::new();
+        let e = Event { kind: EventKind::TradeUpdated, universe_id: Some(u), users: vec![1, 2] };
+        assert!(e.is_visible_to(&session(1, u, AccessLevel::Player)));
+        assert!(e.is_visible_to(&session(2, u, AccessLevel::Player)));
+        assert!(!e.is_visible_to(&session(3, u, AccessLevel::Admin)), "not even an admin");
+        assert!(!e.is_visible_to(&session(1, ObjectId::new(), AccessLevel::Player)), "other universe");
+        assert_eq!(serde_json::to_value(EventKind::TradeUpdated).unwrap(), "trade_updated");
+    }
+
+    #[test]
+    fn a_theft_event_reaches_the_named_players_only() {
+        let u = ObjectId::new();
+        let e = Event { kind: EventKind::TheftUpdated, universe_id: Some(u), users: vec![1, 2, 3] };
+        assert!(e.is_visible_to(&session(3, u, AccessLevel::Player)));
+        assert!(!e.is_visible_to(&session(4, u, AccessLevel::Admin)), "not even an admin");
+        assert_eq!(serde_json::to_value(EventKind::TheftUpdated).unwrap(), "theft_updated");
+    }
+
+    #[test]
     fn a_player_only_sees_their_own_group_and_character() {
         let u = ObjectId::new();
         let me = session(1, u, AccessLevel::Player);
@@ -361,6 +471,11 @@ mod tests {
         assert!(Event { kind: EventKind::MapUpdated, universe_id: Some(u), users: vec![] }.is_visible_to(&me));
         assert!(!Event { kind: EventKind::MapUpdated, universe_id: Some(ObjectId::new()), users: vec![] }.is_visible_to(&me));
         assert!(Event { kind: EventKind::Resync, universe_id: None, users: vec![] }.is_visible_to(&me));
+        // Droits : un membre visé, ou tout le serveur (rôle modifié) ; jamais un autre univers.
+        assert!(Event { kind: EventKind::AccessUpdated, universe_id: Some(u), users: vec![] }.is_visible_to(&me));
+        assert!(Event { kind: EventKind::AccessUpdated, universe_id: Some(u), users: vec![me.user_id] }.is_visible_to(&me));
+        assert!(!Event { kind: EventKind::AccessUpdated, universe_id: Some(u), users: vec![me.user_id + 1] }.is_visible_to(&me));
+        assert!(!Event { kind: EventKind::AccessUpdated, universe_id: Some(ObjectId::new()), users: vec![] }.is_visible_to(&me));
     }
 
     /// Une écriture faite hors de l'activité (ici : directement en base, comme le ferait une

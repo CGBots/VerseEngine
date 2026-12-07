@@ -26,7 +26,7 @@ use serde_with::{serde_as, DisplayFromStr};
 use crate::activity::discord_api::DiscordGateway;
 use crate::activity::error::{ApiError, ApiResult};
 use crate::activity::http::{AppState, Authed};
-use crate::activity::map::azgaar::{match_places, resample_terrain, AzgaarMap, MatchStatus, Terrain};
+use crate::activity::map::azgaar::{match_places, resample_terrain, AzgaarMap, MatchStatus};
 use crate::activity::map::import_plan::{build_plan, ExistingPlace, ExistingRoad, ImportMode, ImportOptions, ImportPlan, KnownServer};
 use crate::activity::map::network::Zone;
 use crate::activity::map::partition::{ServerLoad, DEFAULT_MAX_PLACES_PER_SERVER};
@@ -57,11 +57,12 @@ pub fn may_import(access: AccessLevel, universe: Option<&Universe>, user_id: u64
 
 pub struct Draft {
     pub map: Arc<AzgaarMap>,
-    pub terrain: Option<Arc<Terrain>>,
     /// Carte générée (E7) : routes telles que dessinées.
     pub explicit_roads: Option<Arc<Vec<crate::activity::map::network::RoadCandidate>>>,
     /// Sauvegarde `.map` telle qu'envoyée : gardée avec l'univers après l'import (`map_sources`).
     pub source: Option<Bytes>,
+    /// Fichier d'univers (`docs/activity/EXPORT_SPEC.md`) : le monde à recréer avec la carte.
+    pub world: Option<Arc<crate::activity::universe_file::UniverseFile>>,
     pub created: Instant,
 }
 
@@ -71,12 +72,13 @@ pub struct DraftView {
     pub map: Arc<AzgaarMap>,
     pub source: Option<Bytes>,
     pub explicit_roads: Option<Arc<Vec<crate::activity::map::network::RoadCandidate>>>,
+    pub world: Option<Arc<crate::activity::universe_file::UniverseFile>>,
 }
 
 impl DraftView {
-    /// Carte générée par l'activité (et non importée d'Azgaar).
+    /// Carte générée par l'activité (et non importée d'Azgaar ni d'un fichier d'univers).
     pub fn generated(&self) -> bool {
-        self.explicit_roads.is_some()
+        self.explicit_roads.is_some() && self.world.is_none()
     }
 }
 
@@ -102,7 +104,7 @@ impl ImportDrafts {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.get(&(guild_id, user_id))
             .filter(|d| d.created.elapsed() < DRAFT_TTL)
-            .map(|d| DraftView { map: d.map.clone(), source: d.source.clone(), explicit_roads: d.explicit_roads.clone() })
+            .map(|d| DraftView { map: d.map.clone(), source: d.source.clone(), explicit_roads: d.explicit_roads.clone(), world: d.world.clone() })
     }
 
     pub fn remove(&self, guild_id: u64, user_id: u64) {
@@ -117,22 +119,24 @@ impl ImportDrafts {
 /// Niveau d'accès de `user_id` sur `guild_id`, lu par le bot. `None` : pas membre.
 pub(crate) async fn access_on(discord: &dyn DiscordGateway, guild_id: u64, user_id: u64, server: Option<&Server>) -> ApiResult<Option<AccessLevel>> {
     let member = discord.member(guild_id, user_id).await.map_err(|_| ApiError::upstream())?;
-    Ok(member.map(|m| {
-        compute_access(&AccessInput {
-            user_id,
-            guild_owner_id: m.guild_owner_id,
-            member_roles: &m.roles,
-            guild_roles: &m.guild_roles,
-            guild_id,
-            admin_role_id: server.and_then(|s| s.admin_role_id).map(|i| i.id),
-            moderator_role_id: server.and_then(|s| s.moderator_role_id).map(|i| i.id),
-        })
-    }))
+    Ok(member.map(|m| member_level(guild_id, user_id, &m, server)))
+}
+
+/// Droits d'un membre déjà lu chez Discord.
+pub(crate) fn member_level(guild_id: u64, user_id: u64, m: &crate::activity::discord_api::MemberInfo, server: Option<&Server>) -> AccessLevel {
+    compute_access(&AccessInput {
+        user_id,
+        guild_owner_id: m.guild_owner_id,
+        member_roles: &m.roles,
+        guild_roles: &m.guild_roles,
+        guild_id,
+        admin_role_id: server.and_then(|s| s.admin_role_id).map(|i| i.id),
+        moderator_role_id: server.and_then(|s| s.moderator_role_id).map(|i| i.id),
+    })
 }
 
 /// État du serveur de la session pour l'import.
 pub struct ImportContext {
-    pub server: Option<Server>,
     pub universe: Option<Universe>,
 }
 
@@ -149,7 +153,7 @@ pub async fn require_importer(state: &AppState, s: &Session) -> ApiResult<Import
     if !may_import(access, universe.as_ref(), s.user_id) {
         return Err(ApiError::forbidden("activity__import_forbidden"));
     }
-    Ok(ImportContext { server, universe })
+    Ok(ImportContext { universe })
 }
 
 fn check_write(state: &AppState, s: &Session) -> ApiResult<()> {
@@ -299,7 +303,7 @@ async fn upload_map(State(state): State<AppState>, Authed(s): Authed, body: Byte
         "suggestions": suggestions,
         "has_universe": ctx.universe.is_some(),
     });
-    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(file.map), terrain: terrain.map(Arc::new), explicit_roads: None, source: Some(source), created: Instant::now() });
+    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(file.map), explicit_roads: None, source: Some(source), world: None, created: Instant::now() });
     Ok(Json(response))
 }
 
@@ -352,7 +356,7 @@ async fn use_generated(State(state): State<AppState>, Authed(s): Authed, Json(ma
         "has_universe": ctx.universe.is_some(),
         "generated": true,
     });
-    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(azgaar), terrain: None, explicit_roads: Some(Arc::new(roads)), source: None, created: Instant::now() });
+    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(azgaar), explicit_roads: Some(Arc::new(roads)), source: None, world: None, created: Instant::now() });
     Ok(Json(response))
 }
 
@@ -391,6 +395,9 @@ pub struct PlanRequest {
     pub setup: SetupType,
     #[serde(default)]
     pub zone: Vec<[f64; 2]>,
+    /// Informations d'Azgaar à garder (absent : tout).
+    #[serde(default)]
+    pub keep: crate::database::universe_maps::KeptInfo,
 }
 
 fn default_setup() -> SetupType {
@@ -434,6 +441,10 @@ pub struct PlanInputs {
     pub options: ImportOptions,
     pub existing_places: Vec<ExistingPlace>,
     pub existing_roads: Vec<ExistingRoad>,
+    /// Fichier d'univers : le monde à écrire avec la carte.
+    pub world: Option<Arc<crate::activity::universe_file::UniverseFile>>,
+    /// Édition de la carte (`mode: "edit"`, MAP_EDIT_SPEC.md) : carte enregistrée et carte d'origine.
+    pub edit: Option<Arc<crate::activity::map_edit::EditContext>>,
 }
 
 /// Rassemble les données du plan : carte envoyée, lieux et routes existants, serveurs vérifiés.
@@ -442,11 +453,6 @@ pub async fn plan_inputs(state: &AppState, s: &Session, ctx: &ImportContext, req
     let draft = state.import_drafts.get(s.guild_id, s.user_id).ok_or_else(|| ApiError::not_found("activity__import_no_map"))?;
     let map = draft.map.clone();
     let universe_id = ctx.universe.as_ref().map(|u| u.universe_id);
-
-    let mut servers = vec![];
-    for g in req.ordered_servers(s.guild_id) {
-        servers.push(check_target(state, s.user_id, g, universe_id, req.setup).await?);
-    }
 
     let (mut existing_places, mut existing_roads) = (vec![], vec![]);
     if let Some(uid) = universe_id {
@@ -465,12 +471,33 @@ pub async fn plan_inputs(state: &AppState, s: &Session, ctx: &ImportContext, req
             .map(|r| ExistingRoad { channel_id: r.channel_id, place_a: r.place_one_id, place_b: r.place_two_id, distance: r.distance, secret: r.secret, server_id: r.server_id })
             .collect();
     }
-    if req.mode == ImportMode::Reimport && universe_id.is_none() {
+    // Édition : les serveurs de l'univers sont toujours de la partie (ses lieux y sont fixés),
+    // sans que l'admin ait à les choisir.
+    // Ils viennent juste après le serveur courant : les emplacements de l'écran restent stables.
+    let mut guilds = req.ordered_servers(s.guild_id);
+    if req.mode == ImportMode::Edit {
+        let mut with_universe = vec![s.guild_id];
+        for g in edit_guilds(&existing_places, &existing_roads).into_iter().chain(guilds.iter().copied()) {
+            if !with_universe.contains(&g) && with_universe.len() < MAX_SERVERS {
+                with_universe.push(g);
+            }
+        }
+        guilds = with_universe;
+    }
+    let mut servers = vec![];
+    for g in guilds {
+        servers.push(check_target(state, s.user_id, g, universe_id, req.setup).await?);
+    }
+    if matches!(req.mode, ImportMode::Reimport | ImportMode::Edit) && universe_id.is_none() {
         return Err(ApiError::bad_request("activity__import_nothing_to_reimport"));
     }
 
+    // Fichier d'univers : tous ses lieux, ses secrets, rien d'existant (X8, X9).
+    if draft.world.is_some() && universe_id.is_some() {
+        return Err(ApiError::new(axum::http::StatusCode::CONFLICT, "activity__universe_file_needs_empty_server"));
+    }
     let (c, r) = setup_budget(req.setup);
-    let options = ImportOptions {
+    let mut options = ImportOptions {
         mode: req.mode,
         zone: Zone { polygon: req.zone.iter().map(|p| (p[0], p[1])).collect() },
         include_sea: req.include_sea,
@@ -482,8 +509,40 @@ pub async fn plan_inputs(state: &AppState, s: &Session, ctx: &ImportContext, req
         new_server_load: ServerLoad { channels: c, roles: r + 2 },
         max_places: DEFAULT_MAX_PLACES_PER_SERVER,
         explicit_roads: draft.explicit_roads.as_ref().map(|r| r.as_ref().clone()),
+        previous: None,
     };
-    Ok(PlanInputs { map, generated: draft.generated(), options, existing_places, existing_roads })
+    if let Some(world) = &draft.world {
+        options.mode = ImportMode::Replace;
+        options.zone = Zone::default();
+        options.burgs = None;
+        options.attach.clear();
+        options.secret = crate::activity::universe_file::secret_pairs(world);
+    }
+    // Édition : tous les bourgs de la zone demandée (l'écran part de la zone enregistrée ; un
+    // nouveau lasso est permis), comparés à la sauvegarde gardée.
+    let mut edit = None;
+    if let (ImportMode::Edit, Some(uid)) = (options.mode, universe_id) {
+        let e = crate::activity::map_edit::edit_context(uid, &draft).await?;
+        // Bourgs créés dans Azgaar pour des lieux faits à la main (M16) : rattachés à ces lieux.
+        let placed = draft.source.as_ref().map(|b| crate::activity::map::azgaar_file::placed_burgs(b)).unwrap_or_default();
+        crate::activity::map_edit::link_placed(&mut existing_places, &placed);
+        options.burgs = None;
+        options.attach.clear();
+        options.previous = Some(e.previous.clone());
+        edit = Some(Arc::new(e));
+    }
+    Ok(PlanInputs { map, generated: draft.generated(), options, existing_places, existing_roads, world: draft.world.clone(), edit })
+}
+
+/// Serveurs qui portent déjà des lieux ou des routes de l'univers, dans l'ordre (sans doublon).
+pub fn edit_guilds(places: &[ExistingPlace], roads: &[ExistingRoad]) -> Vec<u64> {
+    let mut out: Vec<u64> = vec![];
+    for g in places.iter().map(|p| p.server_id).chain(roads.iter().map(|r| r.server_id)) {
+        if !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    out
 }
 
 pub async fn compute_plan(inputs: &PlanInputs) -> ApiResult<ImportPlan> {
@@ -508,7 +567,9 @@ async fn plan(State(state): State<AppState>, Authed(s): Authed, Json(req): Json<
         "removal": removal,
         "plan": plan,
         "servers_to_create": plan.servers_to_create(),
-        "discord_objects": plan.discord_objects_to_create() + plan.discord_objects_to_delete(),
+        "discord_objects": plan.discord_objects_to_create() + plan.discord_objects_to_delete() + plan.discord_objects_to_rename(),
+        // Édition de la carte : ce qui change, lieu par lieu et route par route.
+        "edit": inputs.edit.as_ref().map(|_| crate::activity::map::import_plan::edit_summary(&plan, &inputs.existing_places, &inputs.existing_roads, &inputs.map.burgs.iter().map(|b| b.id).collect())),
         "estimated_secs": plan.estimated_secs(),
         // Discord bloque déjà des créations (ex. rôles, ~48 h) : l'import échouerait.
         "discord_wait_secs": plan.servers.iter().filter_map(|s| s.guild_id).filter_map(crate::provisioning::discord_wait_for_guild).filter(|s| *s > crate::provisioning::MAX_DISCORD_WAIT.as_secs()).max(),
@@ -534,6 +595,10 @@ async fn set_fog(State(state): State<AppState>, Authed(s): Authed, Json(req): Js
         return Err(ApiError::forbidden("activity__fog_creator_only"));
     }
     crate::database::universe::set_fog_enabled(universe.universe_id, req.enabled).await?;
+    let entry = crate::audit::Audit::new(universe.universe_id, "settings.universe").by(s.user_id).change("fog_enabled", universe.fog_enabled, req.enabled);
+    if entry.has_details() {
+        entry.record();
+    }
     // Les cartes ouvertes se rechargent (avec ou sans brouillard).
     state.hub.publish(crate::activity::events::Event { kind: crate::activity::events::EventKind::MapUpdated, universe_id: Some(universe.universe_id), users: vec![] });
     Ok(Json(serde_json::json!({ "fog_enabled": req.enabled })))
@@ -545,11 +610,14 @@ pub fn routes() -> (Router<AppState>, Router<AppState>) {
         .route("/admin/import/servers", get(list_servers))
         .route("/admin/import/plan", post(plan))
         .route("/admin/import/generate", post(generate_map))
-        .route("/admin/universe/fog", post(set_fog));
+        .route("/admin/universe/fog", post(set_fog))
+        // Export d'univers (`docs/activity/EXPORT_SPEC.md`).
+        .merge(crate::activity::universe_file_api::routes());
     // Une carte générée de 600 lieux, renvoyée après modification, dépasse 64 Kio.
     let upload = Router::new()
         .route("/admin/import/map", post(upload_map))
         .route("/admin/import/generated", post(use_generated))
+        .route("/admin/import/universe-file", post(crate::activity::universe_file_api::upload))
         .layer(DefaultBodyLimit::max(MAX_MAP_BYTES));
     (standard, upload)
 }
@@ -559,7 +627,7 @@ mod tests {
     use super::*;
 
     fn universe(creator: u64) -> Universe {
-        Universe { universe_id: ObjectId::new(), name: "U".into(), creator_id: creator, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false }
+        Universe { universe_id: ObjectId::new(), name: "U".into(), creator_id: creator, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS}
     }
 
     #[test]
@@ -593,6 +661,13 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_brings_every_server_of_the_universe() {
+        let place = |c: u64, g: u64| ExistingPlace { category_id: c, name: String::new(), server_id: g, burg_id: None };
+        let road = |c: u64, g: u64| ExistingRoad { channel_id: c, place_a: 1, place_b: 2, distance: 1, secret: false, server_id: g };
+        assert_eq!(edit_guilds(&[place(1, 7), place(2, 9), place(3, 7)], &[road(5, 9), road(6, 11)]), vec![7, 9, 11]);
+    }
+
+    #[test]
     fn the_current_server_comes_first_once() {
         let r = request(r#"{"mode":"replace","servers":["5","1","5"]}"#).unwrap();
         assert_eq!(r.ordered_servers(1), vec![1, 5]);
@@ -601,7 +676,7 @@ mod tests {
     #[test]
     fn drafts_expire_and_are_bounded() {
         let d = ImportDrafts::default();
-        let map = || Draft { map: Arc::new(crate::activity::map::azgaar::parse(r#"{"pack":{"burgs":[{},{"i":1,"name":"A","x":1,"y":1}]}}"#).unwrap()), terrain: None, explicit_roads: None, source: None, created: Instant::now() };
+        let map = || Draft { map: Arc::new(crate::activity::map::azgaar::parse(r#"{"pack":{"burgs":[{},{"i":1,"name":"A","x":1,"y":1}]}}"#).unwrap()), explicit_roads: None, source: None, world: None, created: Instant::now() };
         for i in 0..(MAX_DRAFTS as u64 + 3) {
             d.put(1, i, map());
         }
@@ -843,6 +918,39 @@ mod tests {
                 let (player, _, _) = app(vec![random_id()], AccessLevel::Player);
                 let res = player.oneshot(post()).await.unwrap();
                 assert_eq!(res.status(), StatusCode::NOT_FOUND);
+            });
+        }
+
+        /// Fichier d'univers (EXPORT_SPEC.md) : envoyé comme une carte, il donne un aperçu avec
+        /// **tous** ses lieux, ses routes, leurs distances et leurs secrets, quoi que demande le
+        /// client (lasso, secrets). Un fichier illisible est refusé.
+        #[test]
+        #[ignore = "integration test: needs a running MongoDB (MONGODB_* env vars); run with --ignored"]
+        fn a_universe_file_gets_a_plan_with_all_its_places() {
+            block_on(async {
+                let (app, _, token) = app(vec![random_id()], AccessLevel::Admin);
+                let file = crate::activity::universe_file::tests::sample();
+                let bytes = crate::activity::universe_file::encode(&file).unwrap();
+                let (st, body) = call(&app, "POST", "/api/admin/import/universe-file", &token, Body::from(bytes), false).await;
+                assert_eq!(st, StatusCode::OK, "{body}");
+                assert_eq!(body["universe_file"]["counts"]["places"], 3);
+                assert_eq!(body["universe_file"]["secret"], serde_json::json!([[2, 3]]));
+                assert_eq!(body["burgs"].as_array().unwrap().len(), 3);
+                assert_eq!(body["has_universe"], false);
+
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                // Le client demande une petite zone et aucun secret : le serveur impose le fichier.
+                let req = r#"{"mode":"replace","zone":[[0,0],[1,0],[1,1]],"secret":[]}"#;
+                let (st, plan) = call(&app, "POST", "/api/admin/import/plan", &token, Body::from(req), true).await;
+                assert_eq!(st, StatusCode::OK, "{plan}");
+                assert_eq!(plan["plan"]["places"].as_array().unwrap().len(), 3);
+                let roads = plan["plan"]["roads"].as_array().unwrap();
+                let got: Vec<(u64, bool)> = roads.iter().map(|r| (r["distance"].as_u64().unwrap(), r["secret"].as_bool().unwrap())).collect();
+                assert_eq!(got, vec![(40, false), (12, true)]);
+
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                let (st, body) = call(&app, "POST", "/api/admin/import/universe-file", &token, Body::from("garbage"), false).await;
+                assert_eq!((st, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("activity__universe_file_invalid")));
             });
         }
 

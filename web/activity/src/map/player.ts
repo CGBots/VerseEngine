@@ -30,7 +30,8 @@ export function initials(name: string): string {
 export function pinPath(r: number, h: number): string {
   const cy = -h + r;
   // Tangentes depuis la pointe jusqu'au cercle.
-  const d = h - r;
+  // Jamais tout à fait 1 : sans pointe (h = 2r), l'arc ferait un tour complet et disparaîtrait.
+  const d = Math.max(h - r, r * 1.0005);
   const a = Math.asin(Math.min(1, r / d));
   const tx = r * Math.cos(a);
   const ty = cy + r * Math.sin(a);

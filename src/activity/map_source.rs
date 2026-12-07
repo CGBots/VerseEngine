@@ -91,6 +91,24 @@ pub async fn keep_and_send(http: Option<Arc<Http>>, universe_id: ObjectId, bytes
     }
 }
 
+/// Après une édition de la carte (MAP_EDIT_SPEC.md, M15) : la sauvegarde modifiée est gardée,
+/// mais **pas** envoyée ; le créateur reçoit seulement un rappel : comment la demander. (L'import
+/// garde son envoi en message privé, `keep_and_send`.) Échecs journalisés.
+pub async fn keep_and_remind(http: Option<Arc<Http>>, universe_id: ObjectId, bytes: Vec<u8>, name: Option<String>, saved_by: u64, locale: &'static str) {
+    if let Err(e) = map_sources::save(universe_id, &bytes, name.as_deref(), saved_by, now_secs()).await {
+        tracing::error!(universe = %universe_id, error = %e, "sauvegarde .map non gardée");
+        return;
+    }
+    let Some(universe) = crate::database::universe::get_universe_by_id(universe_id).await.ok().flatten() else { return };
+    let Some(http) = http else { return };
+    let mut args = fluent::FluentArgs::new();
+    args.set("universe", universe.name.clone());
+    let msg = CreateMessage::new().content(get_by_locale(locale, "map_source__edit_reminder", None, Some(&args)));
+    if let Err(e) = UserId::new(universe.creator_id).direct_message(http.as_ref(), msg).await {
+        tracing::warn!(user = universe.creator_id, error = %e, "édition de la carte : rappel non envoyé");
+    }
+}
+
 async fn list_route(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     let ctx = crate::activity::admin_import::require_importer(&state, &s).await?;
     let Some(universe) = ctx.universe else { return Ok(Json(serde_json::json!({ "sources": [] }))) };

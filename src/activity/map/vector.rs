@@ -13,7 +13,8 @@ use serde::Serialize;
 
 use crate::activity::map::delaunay::{triangulate, voronoi_cells, VoronoiCells};
 use crate::activity::map::isolines::{border_lines, chaikin_closed, chaikin_open, region_loops, svg_path};
-use crate::database::universe_maps::{PackCells, PACK_LAKE, PACK_LAND};
+use crate::activity::map::azgaar_style::relief::{self, ReliefIcon};
+use crate::database::universe_maps::{PackCells, PACK_HIDDEN, PACK_LAKE, PACK_LAND};
 
 /// Cartes gardées en mémoire au plus (une par univers actif).
 const MAX_CACHED: usize = 32;
@@ -25,6 +26,7 @@ pub struct VectorSource {
     pub cells: VoronoiCells,
     pub points: Vec<(f64, f64)>,
     pub pack: PackCells,
+    pub relief: Vec<ReliefIcon>,
 }
 
 impl std::fmt::Debug for VectorSource {
@@ -52,7 +54,7 @@ pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc
     let points = pack.points();
     let d = triangulate(&points);
     let cells = voronoi_cells(&points, &d, pack.real as usize);
-    let src = Arc::new(VectorSource { cells, points, pack: pack.clone() });
+    let src = Arc::new(VectorSource { cells, points, relief: relief::decode(&pack.relief), pack: pack.clone() });
     let mut map = cache().lock().unwrap_or_else(|p| p.into_inner());
     // Une autre version de la même carte ne sert plus.
     map.retain(|k, _| k.0 != map_id);
@@ -78,6 +80,14 @@ pub struct VectorDto {
     pub states: Vec<(u8, String)>,
     /// Frontières entre États (lignes).
     pub borders: String,
+    /// Partie cachée (brouillard, hors de la zone importée), bords lissés : le client la peint
+    /// d'une teinte unie, sans les cases en escalier de l'image de surface.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hidden: String,
+    /// Icônes de relief des terres visibles, dans l'ordre de dessin : par icône, type × 8 +
+    /// variante, puis x, y (coin haut-gauche) et côté en dixièmes d'unité de carte.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relief: Vec<i32>,
 }
 
 /// Contours des cellules visibles (`visible(c)`) : une cellule cachée n'apparaît dans aucun.
@@ -90,6 +100,7 @@ pub fn vector_dto(src: &VectorSource, visible: impl Fn(usize) -> bool) -> Vector
     let smooth = |loops: Vec<Vec<(f64, f64)>>| -> Vec<Vec<(f64, f64)>> { loops.iter().map(|l| chaikin_closed(l, COAST_SMOOTHING)).collect() };
 
     let land_loops = region_loops(&src.cells, |c| land(c).then_some(()));
+    let hidden_loops = region_loops(&src.cells, |c| (!visible(c) || p.water.get(c) == Some(&PACK_HIDDEN)).then_some(()));
     let lake_loops = region_loops(&src.cells, |c| (visible(c) && p.water.get(c) == Some(&PACK_LAKE)).then_some(()));
     let biomes = region_loops(&src.cells, |c| if land(c) { p.biome.get(c).copied() } else { None });
     let states = region_loops(&src.cells, |c| if land(c) { p.state.get(c).copied().filter(|s| *s > 0) } else { None });
@@ -102,13 +113,20 @@ pub fn vector_dto(src: &VectorSource, visible: impl Fn(usize) -> bool) -> Vector
         biomes: biomes.into_iter().map(|(b, l)| (b, svg_path(&soften(l), true))).collect(),
         states: states.into_iter().map(|(s, l)| (s, svg_path(&soften(l), true))).collect(),
         borders: svg_path(&borders, false),
+        hidden: hidden_loops.into_values().map(|l| svg_path(&smooth(l), true)).collect(),
+        relief: src
+            .relief
+            .iter()
+            .filter(|i| land(i.cell as usize))
+            .flat_map(|i| [i.kind as i32 * 8 + i.variant as i32, (i.x * 10.0).round() as i32, (i.y * 10.0).round() as i32, (i.s * 10.0).round() as i32])
+            .collect(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::universe_maps::{PACK_HIDDEN, PACK_OCEAN};
+    use crate::database::universe_maps::PACK_OCEAN;
 
     /// Grille 10 × 10 de cellules (pas 10) entourée d'un anneau de bordure : terre au centre
     /// (biome selon la colonne, État 1 à gauche, 2 à droite), mer autour, un lac.
@@ -131,7 +149,7 @@ mod tests {
             let a = i as f64 / 40.0 * std::f64::consts::TAU;
             pts.push((50.0 + 80.0 * a.cos(), 50.0 + 80.0 * a.sin()));
         }
-        PackCells { real, points: PackCells::encode_points(&pts), biome, state, water }
+        PackCells { real, points: PackCells::encode_points(&pts), biome, state, water, relief: vec![] }
     }
 
     #[test]
@@ -156,13 +174,30 @@ mod tests {
         assert_eq!(v.states.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1]);
         assert!(v.borders.is_empty());
         // Rien de visible : rien du tout.
+        assert!(!v.hidden.is_empty(), "the right half is hidden");
+        assert!(vector_dto(&src, |_| true).hidden.is_empty(), "nothing hidden");
         let none = vector_dto(&src, |_| false);
+        assert!(!none.hidden.is_empty(), "everything hidden");
         assert!(none.land.is_empty() && none.lakes.is_empty() && none.biomes.is_empty() && none.states.is_empty() && none.borders.is_empty());
         // Cellules hors zone (lasso) : comme cachées.
         let mut p = pack();
         p.water.iter_mut().for_each(|w| *w = PACK_HIDDEN);
         let v = vector_dto(&source(ObjectId::new(), 1, &p).unwrap(), |_| true);
         assert!(v.land.is_empty() && v.biomes.is_empty());
+    }
+
+    #[test]
+    fn relief_icons_follow_the_visible_land() {
+        let icon = |cell: u32, x: f32| ReliefIcon { cell, kind: 3, variant: 2, x, y: 40.0, s: 8.25 };
+        let mut p = pack();
+        // Terre à gauche (22), terre à droite (27), mer (0).
+        p.relief = relief::encode(&[icon(22, 20.0), icon(27, 70.0), icon(0, 1.0)]);
+        let src = source(ObjectId::new(), 1, &p).unwrap();
+        assert_eq!(vector_dto(&src, |_| true).relief, vec![3 * 8 + 2, 200, 400, 83, 3 * 8 + 2, 700, 400, 83]);
+        assert_eq!(vector_dto(&src, |c| (c % 10) < 5).relief, vec![3 * 8 + 2, 200, 400, 83]);
+        // Une icône sur une cellule qui n'existe pas : données refusées.
+        p.relief = relief::encode(&[icon(5000, 1.0)]);
+        assert!(source(ObjectId::new(), 1, &p).is_none());
     }
 
     #[test]

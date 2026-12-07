@@ -133,6 +133,9 @@ pub fn biome_colors(record: Option<&&str>) -> Vec<String> {
     colors
 }
 
+#[path = "relief.rs"]
+pub mod relief;
+
 /// Index spatial : points rangés par case carrée, pour trouver le plus proche.
 struct Buckets {
     size: f64,
@@ -530,9 +533,10 @@ pub fn build_style(records: &[&str], width: f64, height: f64) -> Option<MapStyle
         let state: Vec<u8> = (0..pack.points.len())
             .map(|p| if states_used && water[p] == PACK_LAND { pack_state.get(p).copied().unwrap_or(0).min(255) as u8 } else { 0 })
             .collect();
+        let icons = pack_index.as_ref().map(|index| relief::read(records, |x, y| index.nearest(&pack.points, x, y))).unwrap_or_default();
         let mut points = pack.points.clone();
         points.extend(&grid.boundary);
-        PackCells { real: pack.points.len() as u32, points: PackCells::encode_points(&points), biome, state, water }
+        PackCells { real: pack.points.len() as u32, points: PackCells::encode_points(&points), biome, state, water, relief: relief::encode(&icons) }
     });
 
     Some(MapStyle {

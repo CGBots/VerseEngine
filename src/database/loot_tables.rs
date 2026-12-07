@@ -61,11 +61,14 @@ impl LootTableSet {
     }
 }
 
+/// Sans étiquette : la forme décide. **L'ensemble d'abord** : un ensemble a tous les champs d'un
+/// objet (plus `items`), il serait donc lu comme un objet (et perdrait ses objets) si l'objet
+/// était essayé en premier.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum LootTableEntry {
-    Item(LootTableItem),
     Set(LootTableSet),
+    Item(LootTableItem),
 }
 
 impl LootTableEntry {
@@ -157,10 +160,6 @@ impl LootTable {
         }
     }
 
-    pub async fn remove_item_from_all_tables(universe_id: ObjectId, item_name: &str) -> mongodb::error::Result<UpdateResult> {
-        Self::remove_item_from_all_tables_with_optional_session(universe_id, item_name, None).await
-    }
-
     pub async fn remove_item_from_all_tables_with_session(universe_id: ObjectId, item_name: &str, session: &mut mongodb::ClientSession) -> mongodb::error::Result<UpdateResult> {
         Self::remove_item_from_all_tables_with_optional_session(universe_id, item_name, Some(session)).await
     }
@@ -186,6 +185,37 @@ impl LootTable {
             }
         }
     }
+}
+
+/// Toutes les tables de l'univers (renommage d'un objet).
+pub async fn get_by_universe(universe_id: ObjectId) -> mongodb::error::Result<Vec<LootTable>> {
+    use futures::TryStreamExt;
+    get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<LootTable>(LOOT_TABLES_COLLECTION_NAME)
+        .find(doc! {"universe_id": universe_id})
+        .await?
+        .try_collect()
+        .await
+}
+
+/// Renomme l'objet `from` en `to` dans des entrées de table (les ensembles gardent leur nom).
+/// Vrai si une entrée a changé.
+pub fn rename_in_entries(entries: &mut [LootTableEntry], from: &str, to: &str) -> bool {
+    let mut changed = false;
+    let mut rename = |i: &mut LootTableItem| {
+        if i.name == from {
+            i.name = to.to_string();
+            changed = true;
+        }
+    };
+    for e in entries.iter_mut() {
+        match e {
+            LootTableEntry::Item(i) => rename(i),
+            LootTableEntry::Set(s) => s.items.iter_mut().for_each(&mut rename),
+        }
+    }
+    changed
 }
 
 pub async fn get_loot_table_by_channel_id(universe_id: ObjectId, channel_id: u64) -> mongodb::error::Result<Option<LootTable>> {

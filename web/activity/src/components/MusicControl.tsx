@@ -1,12 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { clampDock, loadDock, saveDock, snapDock, type DockPos } from '../music/dock';
-import { musicApi } from '../api';
+import { isOutage, musicApi } from '../api';
+import { downloadTrack } from '../music/download';
 import type { Translator } from '../i18n';
 import { MusicPlayer, type PlayerState } from '../music/player';
 import { loadSettings, saveSettings, type MusicSettings } from '../music/settings';
 import { MusicIcon, MutedIcon, SpeakerIcon } from './icons/Icons';
-import { YouTubeFrame, type VideoController } from './YouTubeFrame';
-import { command, insideDiscord } from '../music/youtubeEmbed';
+import { openExternal } from '../discord';
 
 interface Props {
   t: Translator;
@@ -20,13 +20,21 @@ interface Props {
  */
 export function MusicControl({ t, version }: Props) {
   const player = useRef<MusicPlayer | null>(null);
-  const [state, setState] = useState<PlayerState>({ title: null, blocked: false, video: null, hasVideos: false });
-  // Volume du lecteur YouTube, transmis par messages une fois le lecteur prêt.
-  const video = useRef<VideoController>({ volume: 0, post: null });
+  const [state, setState] = useState<PlayerState>({ title: null, link: null, blocked: false });
   const [settings, setSettings] = useState<MusicSettings>(loadSettings);
   // Lecteur flottant : déplacé par sa poignée, aimanté aux bords de la carte.
   const dock = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<DockPos | null>(loadDock);
+  // Écran tactile (pas de survol) : un premier appui sur l'icône montre la barre de volume.
+  const volume = useRef<HTMLDivElement>(null);
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const touch = useRef(false);
+  useEffect(() => {
+    if (!volumeOpen) return;
+    const away = (e: PointerEvent) => !volume.current?.contains(e.target as Node) && setVolumeOpen(false);
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [volumeOpen]);
   const drag = useRef<{ dx: number; dy: number; id: number } | null>(null);
   const bounds = () => {
     const el = dock.current;
@@ -76,19 +84,11 @@ export function MusicControl({ t, version }: Props) {
       },
       musicApi.trackUrl,
       setState,
-      undefined,
-      {
-        setVolume: (v) => {
-          // Seulement quand le volume change vraiment (le fondu en demande 20 par seconde).
-          const changed = Math.round(v * 100) !== Math.round(video.current.volume * 100);
-          video.current.volume = v;
-          if (changed) video.current.post?.(command('setVolume', [Math.round(v * 100)]));
-        },
-      },
+      (url) => URL.revokeObjectURL(url),
+      // Serveur coupé : le morceau suivant est déjà là, et la lecture reprend ensuite toute seule.
+      downloadTrack,
+      isOutage,
     );
-    // Dans Discord, le lecteur YouTube ne peut pas jouer (la sécurité de Discord bloque les
-    // serveurs de YouTube) : les vidéos sont sautées d'emblée, seuls les fichiers audio jouent.
-    if (insideDiscord(window.location.hostname)) p.videoFailed();
     player.current = p;
     return () => {
       p.dispose();
@@ -117,7 +117,7 @@ export function MusicControl({ t, version }: Props) {
     };
   }, [version]);
 
-  if (!state.title && !state.hasVideos) return null;
+  if (!state.title) return null;
   return (
     <div
       ref={dock}
@@ -149,19 +149,41 @@ export function MusicControl({ t, version }: Props) {
       ) : (
         <>
           {state.title && (
-            <span className="music-title" title={state.title}>
-              <MusicIcon size={14} /> {state.title}
-            </span>
+            state.link ? (
+              // SoundCloud : le titre ouvre la page du morceau dans le navigateur (Discord demande
+              // confirmation) ; attribution demandée par les conditions de l'API SoundCloud.
+              <a
+                className="music-title music-link"
+                href={state.link}
+                title={t('activity_ui__music_open_soundcloud', { title: state.title })}
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (state.link) void openExternal(state.link).catch(() => undefined);
+                }}
+              >
+                <MusicIcon size={14} /> <span>{state.title}</span>
+              </a>
+            ) : (
+              <span className="music-title" title={state.title}>
+                <MusicIcon size={14} /> <span>{state.title}</span>
+              </span>
+            )
           )}
+          <div ref={volume} className={`music-volume${volumeOpen ? ' open' : ''}`}>
           <button
             type="button"
             className="icon-button"
             aria-label={settings.muted ? t('activity_ui__music_unmute') : t('activity_ui__music_mute')}
             aria-pressed={settings.muted}
-            onClick={() => setSettings((s) => ({ ...s, muted: !s.muted }))}
+            onPointerDown={(e) => { touch.current = e.pointerType === 'touch'; }}
+            onClick={() => {
+              if (touch.current && !volumeOpen) return setVolumeOpen(true);
+              setSettings((s) => ({ ...s, muted: !s.muted }));
+            }}
           >
             {settings.muted ? <MutedIcon size={16} /> : <SpeakerIcon size={16} />}
           </button>
+          <span className="music-volume-bar">
           <input
             type="range"
             min={0}
@@ -171,24 +193,11 @@ export function MusicControl({ t, version }: Props) {
             aria-label={t('activity_ui__music_volume')}
             onChange={(e) => setSettings((s) => ({ ...s, volume: Number(e.target.value), muted: false }))}
           />
+          </span>
+          </div>
         </>
       )}
-      {state.hasVideos && (
-        <label className="music-hide-video" title={t('activity_ui__music_hide_video')}>
-          <input type="checkbox" checked={settings.videoHidden} onChange={(e) => setSettings((s) => ({ ...s, videoHidden: e.target.checked }))} />
-          <span>{t('activity_ui__music_hide_video')}</span>
-        </label>
-      )}
     </div>
-    {state.video && (
-      <YouTubeFrame
-        t={t}
-        videoId={state.video}
-        controller={video.current}
-        onEnded={() => player.current?.videoEnded()}
-        onFailed={() => player.current?.videoFailed()}
-      />
-    )}
     </div>
   );
 }

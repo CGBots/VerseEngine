@@ -1,4 +1,4 @@
-import type { ImportMode, ImportPlan, JobState, PlanRequest, RemovalChoices, RemovalInfo, ServerChoice, SetupType, UploadedMap } from '../api';
+import type { EditSummary, ImportMode, ImportPlan, JobState, KeptInfo, PlanRequest, RemovalChoices, RemovalInfo, ServerChoice, SetupType, UploadedMap } from '../api';
 
 /** Choix de l'admin dans l'écran d'import. */
 export interface ImportChoices {
@@ -19,7 +19,12 @@ export interface ImportChoices {
   confirmUnowned: boolean;
   /** Zone tracée au lasso : seuls ses bourgs et ses routes sont importés ; vide = toute la carte. */
   zone: [number, number][];
+  /** Informations d'Azgaar à garder (nations, populations…) : tout par défaut. */
+  keep: KeptInfo;
 }
+
+/** Tout garder (choix par défaut, comme avant). */
+export const KEEP_ALL: KeptInfo = { nations: true, populations: true, cultures: true, city_details: true };
 
 export const roadKey = (a: number, b: number) => (a < b ? `${a}-${b}` : `${b}-${a}`);
 
@@ -30,8 +35,32 @@ export function initialChoices(map: UploadedMap): ImportChoices {
   for (const s of map.suggestions) if (s.status === 'exact' && s.burgs.length === 1) attach.set(s.burgs[0], s.place_id);
   return {
     mode: map.has_universe ? 'merge' : 'replace', includeSea: false, secret: new Set(), attach, extraServers: [], setup: 'FullSetup',
-    startBurg: null, itemActions: new Map(), confirmUnowned: false, zone: [],
+    startBurg: null, itemActions: new Map(), confirmUnowned: false, zone: [], keep: { ...KEEP_ALL },
   };
+}
+
+/**
+ * « Modifier la carte » (MAP_EDIT_SPEC.md) : mode `edit`, secrets actuels de l'univers (par paire
+ * de bourgs), zone enregistrée (retraçable au lasso). Informations gardées et rattachements sont
+ * imposés par le serveur.
+ */
+export function editChoices(map: UploadedMap, secret: [number, number][], zone: [number, number][] = []): ImportChoices {
+  return { ...initialChoices(map), mode: 'edit', attach: new Map(), secret: new Set(secret.map(([a, b]) => roadKey(a, b))), zone };
+}
+
+/** Lignes du résumé d'une édition (clé de traduction et nombre), sans les rubriques vides. */
+export function editLines(e: EditSummary): { key: string; count: number }[] {
+  return ([
+    ['activity_ui__map_edit_created_places', e.created_places.length],
+    ['activity_ui__map_edit_renamed_places', e.renamed_places.length],
+    ['activity_ui__map_edit_removed_places', e.removed_places.length],
+    ['activity_ui__map_edit_out_of_zone_places', e.out_of_zone_places.length],
+    ['activity_ui__map_edit_created_roads', e.created_roads.length],
+    ['activity_ui__map_edit_updated_roads', e.updated_roads.length],
+    ['activity_ui__map_edit_removed_roads', e.removed_roads.length],
+  ] as const)
+    .filter(([, count]) => count > 0)
+    .map(([key, count]) => ({ key, count }));
 }
 
 export function toggleSecret(secret: Set<string>, a: number, b: number): Set<string> {
@@ -54,6 +83,7 @@ export function planRequest(c: ImportChoices): PlanRequest {
     servers,
     setup: c.setup,
     ...(c.zone.length >= 3 ? { zone: c.zone } : {}),
+    keep: c.keep,
   };
 }
 

@@ -40,20 +40,44 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
 COPY src src
 RUN touch src/main.rs && cargo build --release --locked
 
+# ---------- Outils MongoDB (mongodump, pour les sauvegardes : docs/activity/BACKUP_SPEC.md) ----------
+# Paquet officiel téléchargé depuis le dépôt apt signé de MongoDB : la clé est vérifiée par son
+# empreinte, apt vérifie la signature du dépôt et la somme du paquet. Version figée.
+FROM debian:bookworm-slim AS mongotools
+
+ARG MONGO_TOOLS_VERSION=100.16.0
+ARG MONGO_KEY_FINGERPRINT=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+    && curl -fsSL https://pgp.mongodb.com/server-8.0.asc -o /tmp/mongodb.asc \
+    && gpg --show-keys --with-colons /tmp/mongodb.asc | grep -q "^fpr:::::::::${MONGO_KEY_FINGERPRINT}:" \
+    && gpg --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg /tmp/mongodb.asc \
+    && echo "deb [signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg] https://repo.mongodb.org/apt/debian bookworm/mongodb-org/8.0 main" \
+        > /etc/apt/sources.list.d/mongodb-org-8.0.list \
+    && apt-get update \
+    && mkdir /debs && cd /debs \
+    && apt-get download "mongodb-database-tools=${MONGO_TOOLS_VERSION}"
+
 # ---------- Runtime ----------
 # Même base Debian que l'image de build (même glibc), sans toolchain Rust.
 FROM debian:bookworm-slim
 
 # Certificats racine : nécessaires pour les connexions TLS sortantes (Discord, MongoDB distant).
+# mongodump / mongorestore : sauvegardes à chaud (paquet vérifié dans l'étape `mongotools` ; ses
+# dépendances viennent des dépôts Debian).
+COPY --from=mongotools /debs /tmp/debs
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates /tmp/debs/mongodb-database-tools_*.deb \
+    && rm -rf /var/lib/apt/lists/* /tmp/debs
 
 WORKDIR /app
 COPY --from=build /app/target/release/RpBot_reborn ./RpBot_reborn
 COPY translations translations
 # Front statique, servi par le bot sur ACTIVITY_BIND quand ACTIVITY_ENABLED=true.
 COPY --from=web /web/dist web/activity/dist
+# Point de montage des sauvegardes (volume `backups` du compose) : un volume nommé neuf reprend
+# ces droits, seul l'utilisateur du bot peut y lire et écrire.
+RUN mkdir -m 0700 /backups && chown 65534:65534 /backups
 
 # Aucun secret dans l'image : DISCORD_TOKEN et MONGODB_* sont fournis à l'exécution
 # (variables d'environnement, voir docker-compose.yml).

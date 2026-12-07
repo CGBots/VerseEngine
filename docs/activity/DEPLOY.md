@@ -32,13 +32,13 @@ Utilisez l'application **du bot** (D2) : https://discord.com/developers/applicat
 | **OAuth2** → *Redirects* | Ajouter `https://127.0.0.1`, puis enregistrer. | La doc l'exige, mais l'Embedded App SDK gère la redirection lui-même : cette valeur n'est jamais utilisée. |
 | **Installation** → *Installation Contexts* | Garder **Guild Install** coché. | L'activité ne fonctionne que dans un serveur relié à un univers. Le serveur refuse les autres emplacements (`activity__guild_only`). |
 | **Activities** → *Settings* | Cocher **Enable Activities**. | Discord crée alors la commande Entry Point « Launch ». Le bot la conserve quand il réenregistre ses commandes (`src/discord/commands_registration.rs`). |
-| **Activities** → *URL Mappings* | **PREFIX** `/`, **TARGET** `activity.example.com` ; et, pour les vidéos YouTube de la musique, **PREFIX** `/youtube`, **TARGET** `www.youtube-nocookie.com`. | Voir ci-dessous. |
+| **Activities** → *URL Mappings* | **PREFIX** `/`, **TARGET** `activity.example.com` . | Voir ci-dessous. |
 
 Règles de l'URL mapping (documentation Discord) :
 - La cible s'écrit **sans protocole** : `activity.example.com`, pas `https://activity.example.com`. Le mapping sert à tous les protocoles, `https` comme `wss`.
 - La cible doit désigner un répertoire, jamais un fichier comme `…/index.html`.
 - Le mapping `/` sert le front, l'API `/api/*` et la WebSocket `/api/ws`.
-- Le mapping `/youtube` sert le lecteur officiel de YouTube (musique, `MUSIC_SPEC.md` § 3.3), appelé par `/.proxy/youtube/embed/…`. Sans lui, les vidéos YouTube ne se chargent pas et l'activité joue les seuls fichiers audio.
+- L'ancien mapping `/youtube` n'est plus utilisé (YouTube retiré de la musique, `MUSIC_SPEC.md` § 11) : il peut être supprimé du portail.
 - Aucun mapping n'est nécessaire pour les images. `https://cdn.discordapp.com/attachments/`, `/avatars/` et `/icons/` sont des exceptions documentées de la CSP des activités. L'API ne renvoie que des URL de pièces jointes de ce CDN (`src/activity/images.rs`).
 
 Le scope OAuth2 demandé par le front est `identify` uniquement. La guilde et les droits sont vérifiés par le bot (§ 6 d'`ARCHITECTURE.md`).
@@ -120,7 +120,7 @@ Ensuite, dans Discord : rejoignez un salon vocal d'un serveur relié à un unive
 
 ## 6. Limites connues
 
-- Les sessions sont en mémoire : un redémarrage du bot oblige à se reconnecter (le front relance l'authentification silencieuse). Une seule instance du bot doit tourner, car les files de voyage, craft et loot sont aussi en mémoire.
+- Les sessions sont en mémoire et en base (`activity_sessions`, empreinte du jeton seulement, effacées à expiration) : un redémarrage du bot ne déconnecte pas les joueurs. Une seule instance du bot doit tourner, car les files de voyage, craft et loot sont aussi en mémoire.
 - Le proxy Discord masque l'adresse IP des joueurs : la limitation de débit se fait par instance d'activité et par joueur, pas par IP.
 - Discord conseille une IP de sortie fixe pour le serveur. Une IP dynamique peut avoir été bannie par Cloudflare à cause d'un précédent utilisateur, ce qui bloque les appels à l'API Discord pendant une heure.
 
@@ -131,6 +131,86 @@ cloudflared tunnel --url http://localhost:5173
 ```
 
 Pendant le développement, mettez temporairement l'URL du tunnel comme cible du mapping `/`. Lancez `npm run dev` dans `web/activity` : Vite proxifie `/api` vers `127.0.0.1:8787`. Discord rappelle qu'un domaine de tunnel qui ne vous appartient pas peut être réattribué : remettez le mapping de production ensuite.
+
+## 8. Sauvegardes de la base
+
+Le bot sauvegarde lui-même la base du jeu (`VerseEngine`), à chaud, dans le volume `backups` (`BACKUP_DIR=/backups`) :
+
+- **régulières**, tout **sauf les fichiers audio des musiques** : une par heure, gardées 24 h ; une par jour, gardée 15 jours ; une par mois, gardée 3 ans ; plus une juste avant et une juste après chaque import de carte, gardées au moins 30 jours ;
+- **musiques** (fichiers audio seuls, `…-music.archive.gz`) : une par semaine, les 2 dernières gardées. Leur perte est acceptée : un morceau envoyé depuis la dernière sauvegarde des musiques serait à renvoyer.
+ Règles, format des fichiers et sécurité : [`BACKUP_SPEC.md`](BACKUP_SPEC.md).
+
+- L'image contient `mongodump` / `mongorestore` (MongoDB Database Tools, version figée dans le `Dockerfile`).
+- Logs à surveiller : `backup: sauvegardes automatiques activées` au démarrage (2 minutes après), puis `backup: sauvegarde terminée` (taille, durée) chaque heure. `backup: sauvegarde échouée` ou `… désactivées` demandent une action.
+- Prévoir l'espace disque : jusqu'à ~75 archives régulières, plus 2 par import, plus 2 (et une 3e pendant la copie) archives des musiques. Une archive des musiques pèse à peu près autant que tous les fichiers audio (déjà compressés) ; une archive régulière est petite (~1,4 Mo sur la base de test). Vérifier avec `docker compose run --rm --no-deps --entrypoint ls bot -lh /backups`.
+- **Copier les archives hors de la machine** (le volume est sur le même disque que la base) :
+
+```bash
+# Nom réel du volume : `docker volume ls | grep backups` (préfixé par le nom du projet compose).
+docker run --rm -v verseengine_backups:/backups:ro -v /chemin/de/copie:/out alpine \
+  sh -c 'cp -n /backups/*.archive.gz /backups/*.json /out/'
+```
+
+Chaque archive `verseengine-<date UTC>-<raison>.archive.gz` est accompagnée de son `.json` (raison, univers, utilisateur, taille, durée).
+
+### Restaurer
+
+Les commandes passent par le conteneur du bot (`docker compose run`), qui a les outils, le volume et les variables `MONGODB_*`. Le mot de passe est écrit dans un fichier temporaire `0600` du tmpfs `/tmp` et passé par `--config`, jamais en argument (visible dans `ps`). Si le mot de passe contient `"` ou `\`, échappez-les dans ce fichier (`\"`, `\\`).
+
+Définir d'abord l'archive à restaurer (liste : commande `ls` ci-dessus) :
+
+```bash
+ARCHIVE=verseengine-20261201T140000Z-scheduled.archive.gz
+```
+
+**1. Inspecter dans une base séparée** (le bot peut continuer à tourner ; rien n'est écrasé) :
+
+```bash
+docker compose run --rm --no-deps -e ARCHIVE="$ARCHIVE" --entrypoint sh bot -c '
+  umask 077 && printf "password: \"%s\"\n" "$MONGODB_PASSWORD" > /tmp/restore.yaml
+  mongorestore --host "$MONGODB_HOST" --port "$MONGODB_PORT" --username "$MONGODB_USER" \
+    --authenticationDatabase "$MONGODB_AUTH_SOURCE" --config /tmp/restore.yaml \
+    --archive="/backups/$ARCHIVE" --gzip \
+    --nsInclude "VerseEngine.*" --nsFrom "VerseEngine.*" --nsTo "VerseEngine_restore.*"
+  rm -f /tmp/restore.yaml'
+```
+
+La base `VerseEngine_restore` contient alors la copie. Après inspection, la supprimer : `db.getSiblingDB("VerseEngine_restore").dropDatabase()` dans `mongosh`.
+
+Pour vérifier seulement qu'une archive est lisible, remplacer les trois options `--ns…` par `--dryRun`.
+
+**2. Restauration complète** (remplace les données du jeu par l'état de la sauvegarde ; les fichiers audio en place sont gardés) :
+
+```bash
+docker compose stop bot
+docker compose run --rm --no-deps -e ARCHIVE="$ARCHIVE" --entrypoint sh bot -c '
+  umask 077 && printf "password: \"%s\"\n" "$MONGODB_PASSWORD" > /tmp/restore.yaml
+  mongorestore --host "$MONGODB_HOST" --port "$MONGODB_PORT" --username "$MONGODB_USER" \
+    --authenticationDatabase "$MONGODB_AUTH_SOURCE" --config /tmp/restore.yaml \
+    --archive="/backups/$ARCHIVE" --gzip --nsInclude "VerseEngine.*" --drop
+  rm -f /tmp/restore.yaml'
+docker compose start bot
+```
+
+- `--drop` vide chaque collection présente dans l'archive avant de la recharger. Les fichiers audio ne sont pas dans l'archive : ils ne sont pas touchés. Les utilisateurs MongoDB (`admin`) non plus.
+- Les collections sont copiées l'une après l'autre (pas d'`--oplog`, voir `BACKUP_SPEC.md`, « Cohérence ») : une écriture faite pendant la copie (qui dure quelques secondes) peut manquer dans une collection.
+
+**3. Musiques** (facultatif : seulement si les fichiers audio sont perdus ou abîmés). Prendre l'archive `…-music.archive.gz` la plus récente, puis, bot arrêté comme au point 2 :
+
+```bash
+MUSIC=verseengine-20261129T030000Z-music.archive.gz
+docker compose run --rm --no-deps -e ARCHIVE="$MUSIC" --entrypoint sh bot -c '
+  umask 077 && printf "password: \"%s\"\n" "$MONGODB_PASSWORD" > /tmp/restore.yaml
+  mongorestore --host "$MONGODB_HOST" --port "$MONGODB_PORT" --username "$MONGODB_USER" \
+    --authenticationDatabase "$MONGODB_AUTH_SOURCE" --config /tmp/restore.yaml \
+    --archive="/backups/$ARCHIVE" --gzip --nsInclude "VerseEngine.music_files.*" --drop
+  rm -f /tmp/restore.yaml'
+```
+
+Les morceaux envoyés après cette sauvegarde n'ont plus de fichier : ils sont illisibles et à renvoyer depuis l'activité.
+- Les objets Discord (salons, rôles) ne sont pas dans la base : après la restauration d'une sauvegarde `before_import`, les salons créés par l'import restent sur Discord et sont à supprimer à la main.
+
+Procédure testée le 01/12/2026 (mongodump/mongorestore 100.16.0, MongoDB 8) sur la base de test : archives régulière (1,4 Mo) et des musiques (353 Mo) relues par `--dryRun` et restaurées dans des bases séparées (bonnes collections) ; puis, dans un MongoDB jetable, restauration complète (données existantes écrasées, fichiers audio en place gardés, autres bases intactes) suivie de celle des musiques : mêmes collections et même nombre de documents que la base d'origine.
 
 ## Sources
 

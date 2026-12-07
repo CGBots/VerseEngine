@@ -70,6 +70,76 @@ pub struct RoadPath {
     pub points: Vec<[f64; 2]>,
 }
 
+/// Informations d'Azgaar gardées à l'import (choix du créateur) : imposées, certaines peuvent
+/// brider la créativité. Ce qui n'est pas gardé n'est ni stocké ni montré (carte, fiches des
+/// lieux). Absent des univers importés avant : tout est gardé.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct KeptInfo {
+    /// Nations : États (couleurs, frontières), appartenance des villes, capitales.
+    #[serde(default = "yes")]
+    pub nations: bool,
+    /// Populations : nombre d'habitants et taille des icônes des villes.
+    #[serde(default = "yes")]
+    pub populations: bool,
+    /// Cultures des villes.
+    #[serde(default = "yes")]
+    pub cultures: bool,
+    /// Détails des villes : type, groupe, ports et éléments (citadelle, murailles…).
+    #[serde(default = "yes")]
+    pub city_details: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for KeptInfo {
+    fn default() -> Self {
+        Self { nations: true, populations: true, cultures: true, city_details: true }
+    }
+}
+
+/// Retire du rendu les informations non gardées.
+pub fn strip_style(mut style: MapStyle, kept: KeptInfo) -> MapStyle {
+    if !kept.nations {
+        style.states.clear();
+        style.state_colors.clear();
+        if let Some(pack) = style.pack.as_mut() {
+            pack.state.iter_mut().for_each(|s| *s = 0);
+        }
+    }
+    for b in style.burgs.iter_mut() {
+        if !kept.nations {
+            b.capital = false;
+        }
+        if !kept.populations {
+            // Taille neutre : la taille d'icône trahit la population.
+            b.size = 1;
+        }
+        if !kept.city_details {
+            b.port = false;
+        }
+        if let Some(d) = b.details.as_mut() {
+            if !kept.nations {
+                d.state = None;
+            }
+            if !kept.populations {
+                d.population = None;
+            }
+            if !kept.cultures {
+                d.culture = None;
+            }
+            if !kept.city_details {
+                d.kind = None;
+                d.group = None;
+                d.features.clear();
+            }
+        }
+    }
+    style
+}
+
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UniverseMap {
     #[serde(rename = "_id", default = "ObjectId::new")]
@@ -97,6 +167,9 @@ pub struct UniverseMap {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<MapStyle>,
     pub updated_at: u64,
+    /// Informations d'Azgaar gardées (choix fait à l'import ; réappliqué à la mise à jour du rendu).
+    #[serde(default)]
+    pub kept: KeptInfo,
 }
 
 /// Surface de la carte : une valeur par case d'une grille `cols × rows` couvrant la carte.
@@ -155,6 +228,9 @@ pub struct PackCells {
     /// 0 terre, 1 mer, 2 lac.
     #[serde(with = "serde_bytes_compat")]
     pub water: Vec<u8>,
+    /// Icônes de relief (`azgaar_style::relief::encode`), triées par ordre de dessin.
+    #[serde(default, with = "serde_bytes_compat", skip_serializing_if = "Vec::is_empty")]
+    pub relief: Vec<u8>,
 }
 
 /// Nature d'une cellule du pack (`PackCells.water`).
@@ -186,6 +262,8 @@ impl PackCells {
     pub fn is_consistent(&self) -> bool {
         let n = self.real as usize;
         self.biome.len() == n && self.state.len() == n && self.water.len() == n && self.points.len() / 8 >= n && self.points.len() % 8 == 0
+            && self.relief.len() % crate::activity::map::azgaar_style::relief::ICON_BYTES == 0
+            && self.relief.chunks_exact(crate::activity::map::azgaar_style::relief::ICON_BYTES).all(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize) < n)
     }
 }
 
@@ -272,6 +350,30 @@ pub async fn save_universe_map(map: &UniverseMap) -> mongodb::error::Result<()> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unkept_azgaar_information_is_removed() {
+        let details = BurgDetails { name: Some("Wesdagon".into()), population: Some(1200), state: Some("Royaume".into()), culture: Some("Elfe".into()), kind: Some("River".into()), group: Some("capital".into()), features: vec!["walls".into()] };
+        let style = MapStyle {
+            cols: 2, rows: 1, surface: vec![4, 4], states: vec![1, 2], biome_colors: vec![], state_colors: vec![String::new(), "#ff0000".into()], rivers: vec![],
+            burgs: vec![BurgStyle { burg_id: 3, size: 2, capital: true, port: true, details: Some(details.clone()) }], exact: true, pack: None,
+        };
+        assert_eq!(strip_style(style.clone(), KeptInfo::default()), style, "everything kept: unchanged");
+        let out = strip_style(style.clone(), KeptInfo { nations: false, populations: false, cultures: true, city_details: true });
+        assert!(out.states.is_empty() && out.state_colors.is_empty());
+        let b = &out.burgs[0];
+        assert_eq!((b.capital, b.size, b.port), (false, 1, true));
+        let d = b.details.as_ref().unwrap();
+        assert_eq!((d.state.as_deref(), d.population, d.culture.as_deref()), (None, None, Some("Elfe")));
+        let out = strip_style(style, KeptInfo { nations: true, populations: true, cultures: false, city_details: false });
+        let d = out.burgs[0].details.as_ref().unwrap();
+        assert_eq!((d.culture.as_deref(), d.kind.as_deref(), d.group.as_deref(), d.features.len(), out.burgs[0].port), (None, None, None, 0, false));
+        assert_eq!(d.name.as_deref(), Some("Wesdagon"), "the name always stays");
+        // Anciens univers : tout est gardé.
+        let old: KeptInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, KeptInfo::default());
+    }
+
     use super::*;
     use crate::test_support::block_on;
 
@@ -294,8 +396,7 @@ mod tests {
                 burgs: vec![BurgStyle { burg_id: 3, size: 2, capital: true, port: false, details: None }], exact: true,
                 pack: None,
             }),
-            updated_at: 1,
-        }
+            updated_at: 1, kept: Default::default() }
     }
 
     #[test]

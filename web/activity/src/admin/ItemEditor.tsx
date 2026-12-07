@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
-import { adminApi, type AdminItem } from '../api';
+import { adminApi, ApiError, type AdminItem, type AdminItems } from '../api';
 import type { Translator } from '../i18n';
 import { EffectList, UsageBadge, USAGE_KEY } from '../components/ItemCard';
-import { filterByName, itemBody, itemDraft, itemDraftError, USAGES, type ItemDraft } from './adminModel';
+import { HelpButton } from '../help/HelpButton';
+import { describeError, filterByName, itemBody, itemDraft, itemDraftError, itemValue, USAGES, type ItemDraft } from './adminModel';
 import { AdminWindowFrame, DeleteButton, errorKey, useServerData } from './AdminWindow';
 
 /**
@@ -30,7 +31,7 @@ export function ItemEditor({ t, onClose }: { t: Translator; onClose: () => void 
       setMessage(await action());
       if (close) setDraft(null);
     } catch (e) {
-      setMessage(t(errorKey(e)));
+      setMessage(e instanceof ApiError ? describeError(t, e.key, e.args) : t(errorKey(e)));
     } finally {
       setBusy(false);
       // Toujours relire : l'état du serveur fait foi, même après un échec.
@@ -85,7 +86,8 @@ export function ItemEditor({ t, onClose }: { t: Translator; onClose: () => void 
         <ItemForm
           t={t}
           draft={draft}
-          stats={data.stats}
+          stats={data.stats.map((name, i) => statLabel(t, name, data.stat_kinds?.[i]))}
+          currency={data.currency ?? null}
           canEdit={canEdit}
           busy={busy}
           message={message}
@@ -99,10 +101,18 @@ export function ItemEditor({ t, onClose }: { t: Translator; onClose: () => void 
   );
 }
 
+/** Nom d'une statistique suivi de sa nature quand elle n'est pas numérique : « Vol (vrai/faux) ». */
+export function statLabel(t: Translator, name: string, kind?: 'number' | 'bool' | 'text'): string {
+  if (kind === 'bool') return `${name} (${t('activity_ui__stat_kind_bool_hint')})`;
+  if (kind === 'text') return `${name} (${t('activity_ui__stat_kind_text_hint')})`;
+  return name;
+}
+
 interface FormProps {
   t: Translator;
   draft: ItemDraft;
   stats: string[];
+  currency: AdminItems['currency'];
   canEdit: boolean;
   busy: boolean;
   message: string | null;
@@ -112,7 +122,7 @@ interface FormProps {
   onDelete: () => void;
 }
 
-function ItemForm({ t, draft, stats, canEdit, busy, message, onChange, onBack, onSave, onDelete }: FormProps) {
+function ItemForm({ t, draft, stats, currency, canEdit, busy, message, onChange, onBack, onSave, onDelete }: FormProps) {
   const set = <K extends keyof ItemDraft>(k: K, v: ItemDraft[K]) => onChange({ ...draft, [k]: v });
   const problem = itemDraftError(draft);
   const isNew = draft.id === null;
@@ -141,7 +151,12 @@ function ItemForm({ t, draft, stats, canEdit, busy, message, onChange, onBack, o
             {t('activity_ui__admin_inventory_size')}
             <input type="number" inputMode="numeric" min={0} max={10000} value={draft.inventorySize} onChange={(e) => set('inventorySize', Number(e.target.value))} />
           </label>
+          <label>
+            {currency ? t('activity_ui__item_value_in', { currency: currency.name }) : t('activity_ui__item_value')}
+            <input type="text" inputMode="numeric" value={draft.value} aria-invalid={itemValue(draft.value) === null} onChange={(e) => set('value', e.target.value)} />
+          </label>
         </div>
+        {!currency && (itemValue(draft.value) ?? 0) > 0 && <p className="trade-note">{t('activity_ui__item_value_no_currency')}</p>}
         <label>
           {t('activity_ui__description')}
           <textarea rows={3} maxLength={4000} value={draft.description} onChange={(e) => set('description', e.target.value)} />
@@ -151,9 +166,28 @@ function ItemForm({ t, draft, stats, canEdit, busy, message, onChange, onBack, o
           <textarea rows={2} maxLength={1024} value={draft.secret} onChange={(e) => set('secret', e.target.value)} />
         </label>
         <label>
-          {t('activity_ui__admin_effects')}
+          <span>
+            {t('activity_ui__admin_effects')}
+            <HelpButton t={t} topic="item_effects" />
+          </span>
           <textarea className="mono" rows={3} maxLength={1024} spellCheck={false} placeholder="Force: +5 10m player" value={draft.effects} onChange={(e) => set('effects', e.target.value)} />
           <span className="muted small-text">{t('activity_ui__admin_effects_help', { stats: stats.join(', ') || '—' })}</span>
+        </label>
+        <label>
+          <span>
+            {t('activity_ui__admin_item_action')}
+            <HelpButton t={t} topic="item_action" />
+          </span>
+          <textarea
+            className="mono"
+            rows={5}
+            maxLength={4000}
+            spellCheck={false}
+            placeholder={'consommé: non\nrecharge: 30s\nréussite: 60 + lanceur.force * 5\ncible vie: -(1d6 + lanceur.force) immédiat'}
+            value={draft.action}
+            onChange={(e) => set('action', e.target.value)}
+          />
+          <span className="muted small-text">{t('activity_ui__admin_item_action_help')}</span>
         </label>
         <label>
           {t('activity_ui__admin_image')}

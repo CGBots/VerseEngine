@@ -1,5 +1,6 @@
 //! Sessions de l'activité : jeton opaque aléatoire (256 bits, CSPRNG) remis au client ;
-//! seule son empreinte SHA-256 est conservée en mémoire.
+//! seule son empreinte SHA-256 est conservée, en mémoire et en base (`database::activity_sessions`) :
+//! un redémarrage du bot ne déconnecte personne.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -40,6 +41,20 @@ fn digest(token: &str) -> [u8; 32] { Sha256::digest(token.as_bytes()).into() }
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     bytes.iter().flat_map(|b| [HEX[(b >> 4) as usize] as char, HEX[(b & 0xf) as usize] as char]).collect()
+}
+
+/// Empreinte d'un jeton, telle que gardée en base.
+pub fn token_digest(token: &str) -> String { to_hex(&digest(token)) }
+
+fn from_hex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 impl Session {
@@ -96,7 +111,31 @@ impl SessionStore {
         Some(session)
     }
 
-    #[allow(dead_code)] // déconnexion explicite (phase b)
+    /// Droits revérifiés : la session repart pour une durée entière.
+    pub fn extend(&self, token: &str, access: AccessLevel) -> Option<Session> {
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        let s = map.get_mut(&digest(token))?;
+        s.access = access;
+        s.expires_at = Instant::now() + self.ttl;
+        Some(s.clone())
+    }
+
+    /// Droits revérifiés (rôles changés chez Discord) : la session les prend sans être prolongée.
+    pub fn set_access(&self, token: &str, access: AccessLevel) -> Option<Session> {
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        let s = map.get_mut(&digest(token))?;
+        s.access = access;
+        Some(s.clone())
+    }
+
+    /// Session gardée en base, remise en mémoire au démarrage pour le temps qui lui restait.
+    pub fn restore(&self, digest_hex: &str, mut session: Session, remaining: Duration) {
+        let Some(key) = from_hex(digest_hex) else { return };
+        session.expires_at = Instant::now() + remaining.min(self.ttl);
+        self.sessions.write().unwrap_or_else(|p| p.into_inner()).insert(key, session);
+    }
+
+    /// Session close (le joueur n'est plus membre du serveur).
     pub fn revoke(&self, token: &str) {
         self.sessions.write().unwrap_or_else(|p| p.into_inner()).remove(&digest(token));
     }
@@ -164,6 +203,20 @@ mod tests {
         let token = store.create(test_session(2));
         store.revoke(&token);
         assert!(store.get(&token).is_none());
+    }
+
+    #[test]
+    fn a_session_survives_a_restart_and_can_be_extended() {
+        let token = SessionStore::new(Duration::from_secs(60)).create(test_session(9));
+        let store = SessionStore::new(Duration::from_secs(60));
+        store.restore(&token_digest(&token), test_session(9), Duration::from_secs(10));
+        assert_eq!(store.get(&token).unwrap().user_id, 9);
+        assert!(store.get_at(&token, Instant::now() + Duration::from_secs(11)).is_none());
+        store.restore(&token_digest(&token), test_session(9), Duration::from_secs(10));
+        assert_eq!(store.extend(&token, AccessLevel::Moderator).unwrap().access, AccessLevel::Moderator);
+        assert!(store.get_at(&token, Instant::now() + Duration::from_secs(50)).is_some());
+        store.restore("xyz", test_session(1), Duration::from_secs(10));
+        assert!(store.extend(&"0".repeat(64), AccessLevel::Admin).is_none());
     }
 
     #[test]

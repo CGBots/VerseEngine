@@ -6,18 +6,25 @@
 //! Seuls PNG, JPEG et WebP sont acceptés, reconnus à leurs premiers octets : un SVG peut contenir
 //! du script et n'est pas accepté.
 
-use futures::io::{AsyncReadExt, AsyncWriteExt};
+use futures::io::AsyncReadExt;
 use mongodb::bson::{doc, oid::ObjectId, Bson};
 use mongodb::options::GridFsBucketOptions;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use futures::io::AsyncWriteExt;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::database::db_client::get_db_client;
-use crate::database::db_namespace::{UNIVERSE_MAPS_COLLECTION_NAME, VERSEENGINE_DB_NAME};
+use crate::database::db_namespace::VERSEENGINE_DB_NAME;
+#[cfg(test)]
+use crate::database::db_namespace::UNIVERSE_MAPS_COLLECTION_NAME;
 
 /// Taille maximale d'un fond de carte.
+#[cfg(test)] // seulement utilisé par les tests
 pub const MAX_BACKGROUND_BYTES: usize = 15 * 1024 * 1024;
 /// Côté maximal (pixels) : au-delà, le navigateur d'un ordinateur modeste peine à l'afficher.
+#[cfg(test)] // seulement utilisé par les tests
 pub const MAX_BACKGROUND_SIDE: u32 = 16_384;
 const BUCKET: &str = "map_backgrounds";
 
@@ -33,6 +40,7 @@ pub struct MapBackground {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)] // seulement utilisé par les tests
 pub enum BackgroundError {
     TooLarge,
     UnsupportedFormat,
@@ -40,6 +48,7 @@ pub enum BackgroundError {
     TooManyPixels,
 }
 
+#[cfg(test)] // seulement utilisé par les tests
 impl BackgroundError {
     /// Clé Fluent renvoyée à l'administrateur.
     pub fn key(&self) -> &'static str {
@@ -51,20 +60,25 @@ impl BackgroundError {
     }
 }
 
+#[cfg(test)] // seulement utilisé par les tests
 fn be16(b: &[u8], i: usize) -> Option<u32> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32)
 }
+#[cfg(test)] // seulement utilisé par les tests
 fn be32(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_be_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, *b.get(i + 3)?]))
 }
+#[cfg(test)] // seulement utilisé par les tests
 fn le16(b: &[u8], i: usize) -> Option<u32> {
     Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32)
 }
+#[cfg(test)] // seulement utilisé par les tests
 fn le24(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, 0]))
 }
 
 /// Reconnaît le format et lit les dimensions : `(type MIME, largeur, hauteur)`.
+#[cfg(test)] // seulement utilisé par les tests
 pub fn inspect_image(bytes: &[u8]) -> Result<(&'static str, u32, u32), BackgroundError> {
     if bytes.len() > MAX_BACKGROUND_BYTES {
         return Err(BackgroundError::TooLarge);
@@ -103,6 +117,7 @@ pub fn inspect_image(bytes: &[u8]) -> Result<(&'static str, u32, u32), Backgroun
 }
 
 /// Parcourt les segments JPEG jusqu'au premier SOFn (dimensions de l'image).
+#[cfg(test)] // seulement utilisé par les tests
 fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
     let mut i = 2;
     while i + 4 <= b.len() {
@@ -133,6 +148,7 @@ fn bucket(db: &mongodb::Database) -> mongodb::gridfs::GridFsBucket {
 
 /// Enregistre `bytes` comme fond de carte de l'univers et l'attache à sa carte (`universe_maps`).
 /// L'ancien fond est supprimé ensuite. La carte doit exister (positions importées).
+#[cfg(test)] // seulement utilisé par les tests
 pub async fn set_map_background(universe_id: ObjectId, bytes: &[u8]) -> Result<MapBackground, crate::discord::poise_structs::Error> {
     let (mime, width, height) = inspect_image(bytes).map_err(|e| e.key())?;
     let db = get_db_client().await.database(VERSEENGINE_DB_NAME);

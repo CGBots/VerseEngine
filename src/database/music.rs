@@ -1,9 +1,9 @@
 //! Bibliothèque musicale d'un univers (`docs/activity/MUSIC_SPEC.md` § 2).
 //!
 //! Un morceau est soit un fichier audio contrôlé (`music::audio::check_audio`), stocké dans GridFS
-//! (bucket `music_files`), soit une vidéo YouTube (identifiant seul, lue par le lecteur officiel de
-//! YouTube dans l'activité : rien n'est téléchargé). Il est assigné à des lieux (`category_id`)
-//! et/ou des routes (`channel_id`).
+//! (bucket `music_files`), soit un morceau SoundCloud (identifiant et lien seuls, flux relayé par le
+//! bot : `music::soundcloud`). Il est assigné à des lieux (`category_id`) et/ou des routes
+//! (`channel_id`).
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::TryStreamExt;
@@ -22,14 +22,21 @@ pub const MAX_UNIVERSE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 pub const MAX_TRACKS_PER_UNIVERSE: u64 = 300;
 /// Longueur max d'un titre (caractères).
 pub const MAX_TITLE_CHARS: usize = 100;
-const BUCKET: &str = "music_files";
+/// Bucket GridFS des fichiers audio (aussi utilisé par les sauvegardes, `backup`).
+pub const BUCKET: &str = "music_files";
 
 /// D'où vient le morceau.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrackOrigin {
     File,
-    Youtube { video_id: String },
+    /// Morceau SoundCloud (API officielle, `music::soundcloud`) : identifiant d'API et page du
+    /// morceau (lien affiché au joueur). Rien n'est stocké.
+    Soundcloud { urn: String, permalink_url: String },
+    /// Ancien type de morceau, plus pris en charge (vidéos YouTube, illisibles dans Discord) : lu
+    /// sans erreur, jamais joué, retiré au démarrage (`delete_removed_tracks`).
+    #[serde(other)]
+    Removed,
 }
 
 #[serde_as]
@@ -40,10 +47,10 @@ pub struct MusicTrack {
     pub universe_id: ObjectId,
     pub title: String,
     pub origin: TrackOrigin,
-    /// Fichier dans GridFS ; `None` pour une vidéo YouTube.
+    /// Fichier dans GridFS ; `None` pour un morceau SoundCloud.
     #[serde(default)]
     pub file_id: Option<ObjectId>,
-    /// Type servi, issu du contrôle du fichier (vide pour une vidéo YouTube).
+    /// Type servi, issu du contrôle du fichier (vide pour un morceau SoundCloud).
     #[serde(default)]
     pub mime: String,
     pub duration_ms: u64,
@@ -78,6 +85,17 @@ fn bucket(db: &mongodb::Database) -> mongodb::gridfs::GridFsBucket {
 
 async fn db() -> mongodb::Database {
     get_db_client().await.database(VERSEENGINE_DB_NAME)
+}
+
+/// Retire les morceaux d'un type plus pris en charge (anciennes vidéos YouTube) ; renvoie leur
+/// nombre. Rien d'autre à nettoyer : ils n'avaient pas de fichier.
+pub async fn delete_removed_tracks() -> mongodb::error::Result<u64> {
+    let res = db()
+        .await
+        .collection::<mongodb::bson::Document>(MUSIC_TRACKS_COLLECTION_NAME)
+        .delete_many(doc! {"origin.kind": {"$nin": ["file", "soundcloud"]}})
+        .await?;
+    Ok(res.deleted_count)
 }
 
 /// Place occupée et nombre de morceaux d'un univers.
@@ -136,9 +154,9 @@ pub async fn insert_track(new: NewTrack<'_>) -> Result<MusicTrack, crate::discor
     Ok(track)
 }
 
-/// Ajoute une vidéo YouTube (identifiant déjà vérifié) : rien n'est téléchargé ni stocké, hormis
-/// l'identifiant. Compte dans le nombre de morceaux, pas dans la place occupée.
-pub async fn insert_youtube_track(universe_id: ObjectId, title: String, video_id: String, created_by: u64, rights_confirmed: bool) -> Result<MusicTrack, crate::discord::poise_structs::Error> {
+/// Ajoute un morceau SoundCloud (déjà résolu par l'API) : rien n'est téléchargé ni stocké, hormis
+/// son identifiant et son lien. Compte dans le nombre de morceaux, pas dans la place occupée.
+pub async fn insert_soundcloud_track(universe_id: ObjectId, title: String, urn: String, permalink_url: String, duration_ms: u64, created_by: u64) -> Result<MusicTrack, crate::discord::poise_structs::Error> {
     let (_, count) = usage(universe_id).await?;
     if count >= MAX_TRACKS_PER_UNIVERSE {
         return Err("activity__music_quota".into());
@@ -147,16 +165,16 @@ pub async fn insert_youtube_track(universe_id: ObjectId, title: String, video_id
         id: ObjectId::new(),
         universe_id,
         title,
-        origin: TrackOrigin::Youtube { video_id },
+        origin: TrackOrigin::Soundcloud { urn, permalink_url },
         file_id: None,
         mime: String::new(),
-        duration_ms: 0,
+        duration_ms,
         bytes: 0,
         places: vec![],
         roads: vec![],
         created_by,
         created_at: DateTime::now(),
-        rights_confirmed,
+        rights_confirmed: true,
     };
     collection(&db().await).insert_one(&track).await?;
     Ok(track)
@@ -310,10 +328,11 @@ mod tests {
     #[test]
     fn the_origin_is_tagged() {
         assert_eq!(mongodb::bson::to_bson(&TrackOrigin::File).unwrap(), Bson::Document(doc! {"kind": "file"}));
-        assert_eq!(
-            mongodb::bson::to_bson(&TrackOrigin::Youtube { video_id: "dQw4w9WgXcQ".into() }).unwrap(),
-            Bson::Document(doc! {"kind": "youtube", "video_id": "dQw4w9WgXcQ"})
-        );
+        let sc = TrackOrigin::Soundcloud { urn: "soundcloud:tracks:1".into(), permalink_url: "https://soundcloud.com/a/b".into() };
+        assert_eq!(mongodb::bson::from_bson::<TrackOrigin>(mongodb::bson::to_bson(&sc).unwrap()).unwrap(), sc);
+        // Une ancienne vidéo YouTube se lit encore (sans erreur), comme un morceau retiré.
+        let legacy: TrackOrigin = mongodb::bson::from_bson(Bson::Document(doc! {"kind": "youtube", "video_id": "dQw4w9WgXcQ"})).unwrap();
+        assert_eq!(legacy, TrackOrigin::Removed);
     }
 
     /// Bout en bout contre MongoDB : envoi, quota, assignation, playlist, suppression.
@@ -345,11 +364,19 @@ mod tests {
             assert!(delete_track(universe_id, b.id).await.unwrap());
             assert_eq!(usage(universe_id).await.unwrap(), (0, 0));
 
-            // Vidéo YouTube : comptée, sans fichier ni place occupée.
-            let v = insert_youtube_track(universe_id, "Thème".into(), "dQw4w9WgXcQ".into(), 42, true).await.unwrap();
+            // Morceau SoundCloud : compté, sans fichier ni place occupée.
+            let v = insert_soundcloud_track(universe_id, "Thème".into(), "soundcloud:tracks:1".into(), "https://soundcloud.com/a/b".into(), 1000, 42).await.unwrap();
             assert_eq!(usage(universe_id).await.unwrap(), (0, 1));
-            assert_eq!(get_track(universe_id, v.id).await.unwrap().unwrap().origin, TrackOrigin::Youtube { video_id: "dQw4w9WgXcQ".into() });
+            assert!(matches!(get_track(universe_id, v.id).await.unwrap().unwrap().origin, TrackOrigin::Soundcloud { .. }));
             assert!(delete_track(universe_id, v.id).await.unwrap());
+
+            // Ancienne vidéo YouTube : lue sans erreur, puis retirée.
+            let old = doc! {"_id": ObjectId::new(), "universe_id": universe_id, "title": "Vieux", "origin": {"kind": "youtube", "video_id": "dQw4w9WgXcQ"},
+                "mime": "", "duration_ms": 0i64, "bytes": 0i64, "places": [], "roads": [], "created_by": "42", "created_at": DateTime::now(), "rights_confirmed": true};
+            db().await.collection::<mongodb::bson::Document>(MUSIC_TRACKS_COLLECTION_NAME).insert_one(old).await.unwrap();
+            assert_eq!(list_tracks(universe_id).await.unwrap()[0].origin, TrackOrigin::Removed);
+            assert!(delete_removed_tracks().await.unwrap() >= 1);
+            assert!(list_tracks(universe_id).await.unwrap().is_empty());
         });
     }
 }

@@ -6,6 +6,7 @@ import type { DiscordSDK } from '@discord/embedded-app-sdk';
 import { App } from './App';
 import { api, setSessionToken, type SessionInfo } from './api';
 import './styles.css';
+import './themes.css';
 
 async function fakeConnect() {
   const session = await api<SessionInfo>('/auth/token', { method: 'POST', body: '{}' });

@@ -30,3 +30,11 @@ export function formatDuration(totalSeconds: number): string {
   if (m > 0) return `${m} min ${pad(sec)} s`;
   return `${sec} s`;
 }
+
+/** Durée d'un trajet en secondes (`null` sans vitesse) ; moins d'une seconde : instantané (serveur). */
+export const INSTANT_TRAVEL_SECS = 1;
+
+export function travelSeconds(distanceKm: number, speedKmh: number | null): number | null {
+  if (!speedKmh || speedKmh <= 0 || !Number.isFinite(speedKmh)) return null;
+  return (distanceKm / speedKmh) * 3600;
+}

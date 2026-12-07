@@ -264,7 +264,7 @@ mod tests {
         block_on(async {
             let http = serenity::all::Http::new("dummy");
             let universe_id = ObjectId::new();
-            Universe { universe_id, name: "Test admin panel".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false }
+            Universe { universe_id, name: "Test admin panel".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS}
                 .insert_universe()
                 .await
                 .unwrap();
@@ -280,6 +280,7 @@ mod tests {
                 wiki_post_id: None,
                 inventory_id: None,
                 inventory_size: 0,
+                value: 0,
             };
             let (wood, chair) = (item("Bois"), item("Chaise"));
             wood.clone().save().await.unwrap();
@@ -312,7 +313,7 @@ mod tests {
             assert!(Recipe::get_by_id(universe_id, id).await.unwrap().is_none());
 
             // Objet : modifié (nom inchangé), puis supprimé ; la recette qui l'utilise est signalée.
-            let fields = ItemFields { usage: ItemUsage::Usable, description: Some("Du chêne".into()), secret: None, image: None, inventory_size: 3, effects_raw: String::new() };
+            let fields = ItemFields { usage: ItemUsage::Usable, description: Some("Du chêne".into()), secret: None, image: None, inventory_size: 3, effects_raw: String::new(), value: 0 };
             update_item(&http, universe_id, wood._id, fields, WikiAction::Keep, "fr").await.unwrap();
             let stored = get_item_by_id(wood._id).await.unwrap().unwrap();
             assert_eq!((stored.item_name.as_str(), stored.description.as_deref(), stored.inventory_size), ("Bois", Some("Du chêne"), 3));

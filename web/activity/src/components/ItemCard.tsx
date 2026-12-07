@@ -32,7 +32,7 @@ export function EffectList({ effects }: { effects: ItemCard['effects'] }) {
 }
 
 /** Carte d'un objet de l'inventaire : nom, type, quantité, description, effets, secret. */
-export function ItemCardView({ item, t, selected, onSelect, action }: {
+export function ItemCardView({ item, t, selected, onSelect, action, badge }: {
   item: ItemCard;
   t: Translator;
   /** Carte choisie (inventaire) : son bouton d'action s'affiche. */
@@ -40,6 +40,8 @@ export function ItemCardView({ item, t, selected, onSelect, action }: {
   onSelect?: () => void;
   /** Bouton affiché sous la carte choisie (« Utiliser »). */
   action?: React.ReactNode;
+  /** Pastille supplémentaire dans l'en-tête (ex. « Protégé »), visible sans choisir la carte. */
+  badge?: React.ReactNode;
 }) {
   return (
     <li
@@ -52,6 +54,7 @@ export function ItemCardView({ item, t, selected, onSelect, action }: {
       <header>
         <span className="name">{item.name}</span>
         <UsageBadge usage={item.usage} t={t} />
+        {badge}
         <span className="qty" aria-label={t('activity_ui__quantity')}>×{item.quantity}</span>
       </header>
       {item.description && <p className="description">{item.description}</p>}

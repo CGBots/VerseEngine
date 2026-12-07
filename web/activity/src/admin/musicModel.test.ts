@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AdminTrack } from '../api';
-import { draftOf, filterSpots, formatBytes, formatDuration, isDirty, spots, titleFromFileName, toggleSpot, uploadBlocker } from './musicModel';
+import { draftOf, formatBytes, formatDuration, isDirty, spots, titleFromFileName, toggleSpot, uploadBlocker } from './musicModel';
 
 const lib = {
   places: [{ id: '1', name: 'Kérival' }, { id: '2', name: 'Lorroc' }],
@@ -21,11 +21,9 @@ describe('music admin model', () => {
     expect(formatBytes(2048, 'en')).toBe('2 Ko');
   });
 
-  it('lists places then roads, and searches without accents', () => {
+  it('lists places then roads', () => {
     const all = spots(lib);
     expect(all.map((s) => s.label)).toEqual(['Kérival', 'Lorroc', 'Kérival → Lorroc', 'Voie royale (Lorroc → Calval)']);
-    expect(filterSpots(all, 'kerival').map((s) => s.id)).toEqual(['1', '9']);
-    expect(filterSpots(all, '  ')).toHaveLength(4);
   });
 
   it('tracks edits', () => {

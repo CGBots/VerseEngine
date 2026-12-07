@@ -232,8 +232,19 @@ async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), cra
 
     session.commit_transaction().await?;
     crate::activity::events::notify_player(crate::activity::events::EventKind::CraftUpdated, craft.universe_id, craft.user_id);
+    crate::audit::Audit::new(craft.universe_id, "craft.done")
+        .by_named(craft.user_id, character.name.clone())
+        .at_position_of(craft.user_id)
+        .target("recipe", craft.recipe_id.to_hex(), recipe.recipe_name.clone())
+        .items(scaled(&recipe.result, craft.quantity.max(1)).into_iter().map(|(q, id)| (id, q)), Some(crate::audit::Dir::In))
+        .detail_n("quantity", craft.quantity.max(1))
+        .detail("late", is_late)
+        .record();
 
-    // Notifier l'utilisateur
+    // Notifier l'utilisateur (sauf s'il a l'activité ouverte : elle l'affiche déjà)
+    if crate::activity::online::is_online(craft.universe_id, craft.user_id) {
+        return Ok(());
+    }
     if let Some(http) = HTTP_CLIENT.lock().await.as_ref() {
         let mut universe_name = String::new();
         if let Ok(Some(u)) = get_universe_by_id(craft.universe_id).await {
@@ -341,15 +352,15 @@ async fn settle_stopped_craft(craft: &PlayerCraft, now: u64) -> Result<Option<(u
     let db_client = crate::database::db_client::get_db_client().await;
     let mut session = db_client.start_session().await?;
     session.start_transaction().await?;
+    let mut gains = scaled(&unit_ingredients, refunded);
+    if let Some(recipe) = &recipe {
+        gains.extend(scaled(&recipe.result, delivered));
+    }
     let result: Result<bool, crate::discord::poise_structs::Error> = async {
         if craft.remove_with_session(&mut session).await?.deleted_count == 0 {
             return Ok(false);
         }
-        let mut gains = scaled(&unit_ingredients, refunded);
-        if let Some(recipe) = &recipe {
-            gains.extend(scaled(&recipe.result, delivered));
-        }
-        for (qty, item_id) in gains.into_iter().filter(|(qty, _)| *qty > 0) {
+        for (qty, item_id) in gains.iter().copied().filter(|(qty, _)| *qty > 0) {
             Inventory::add_item_to_inventory_with_session(&mut session, craft.universe_id, character._id, HolderType::Character, item_id, qty).await?;
         }
         Ok(true)
@@ -358,6 +369,15 @@ async fn settle_stopped_craft(craft: &PlayerCraft, now: u64) -> Result<Option<(u
     match result {
         Ok(true) => {
             session.commit_transaction().await?;
+            // Journal : exemplaires livrés et ingrédients rendus (tout ce qui revient au joueur).
+            crate::audit::Audit::new(craft.universe_id, "craft.stop")
+                .by_named(craft.user_id, character.name.clone())
+                .at_position_of(craft.user_id)
+                .target("recipe", craft.recipe_id.to_hex(), recipe.as_ref().map(|r| r.recipe_name.clone()).unwrap_or_default())
+                .items(gains.iter().filter(|(q, _)| *q > 0).map(|(q, id)| (*id, *q)), Some(crate::audit::Dir::In))
+                .detail_n("delivered", delivered)
+                .detail_n("refunded", refunded)
+                .record();
             Ok(Some((delivered, refunded)))
         }
         Ok(false) => {
@@ -678,7 +698,7 @@ mod reconnect_integration {
                 creator_id: random_id(),
                 global_time_modifier: 100,
                 time_origin_timestamp: 0,
-                creation_timestamp: 0, fog_enabled: false
+                creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
             };
             universe.insert_universe().await.unwrap();
             Recipe {

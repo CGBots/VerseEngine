@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mapPath, type MapStyleView } from '../api';
-import { anchorPath, burgFont, burgRadius, chaikin, declutterLabels, distanceToLand, landField, upscaleFactor, decodeRuns, hexRgb, hillshade, oceanColor, parchment, reliefRaster, riverOutline, seaCss, styleRaster, SURFACE_HIDDEN, SURFACE_LAKE, SURFACE_OCEAN } from './azgaarStyle';
+import { anchorPath, burgFont, burgRadius, chaikin, declutterLabels, distanceToLand, landField, upscaleFactor, decodeRuns, hexRgb, hillshade, oceanColor, reliefRaster, riverOutline, seaCss, styleRaster, SURFACE_HIDDEN, SURFACE_LAKE, SURFACE_OCEAN } from './azgaarStyle';
 
 /** Même encodage que `encode_runs` côté serveur. */
 function runs(values: number[]): string {
@@ -44,12 +44,7 @@ describe('couleurs', () => {
     expect(lum(oceanColor(5))).toBeGreaterThan(lum(oceanColor(9)));
   });
   it('la marge autour de la carte a la couleur du large', () => {
-    expect(seaCss(false)).toBe('rgb(98,128,182)');
-    expect(seaCss(true)).not.toBe(seaCss(false));
-  });
-  it('le parchemin tire vers le sépia', () => {
-    const [r, , b] = parchment([50, 84, 138]);
-    expect(r).toBeGreaterThan(b);
+    expect(seaCss()).toBe('rgb(98,128,182)');
   });
 });
 
@@ -64,7 +59,7 @@ describe('styleRaster', () => {
     rivers: [], exact: true,
   };
   it('peint biomes, mers, lacs et cases inconnues', () => {
-    const r = styleRaster(style, null, { states: false, parchment: false });
+    const r = styleRaster(style, null, { states: false });
     expect([r.width, r.height]).toEqual([4, 2]);
     expect(px(r, 1, 0)).toEqual([255, 0, 0]);
     expect(px(r, 2, 0)).toEqual([0, 255, 0]);
@@ -74,13 +69,13 @@ describe('styleRaster', () => {
     expect(r.data.every((v, i) => i % 4 !== 3 || v === 255)).toBe(true);
   });
   it('teinte les États et marque leur frontière', () => {
-    const plain = styleRaster(style, null, { states: false, parchment: false });
-    const political = styleRaster(style, null, { states: true, parchment: false });
+    const plain = styleRaster(style, null, { states: false });
+    const political = styleRaster(style, null, { states: true });
     expect(px(political, 1, 0)).not.toEqual(px(plain, 1, 0));
     expect(px(political, 1, 0)[2]).toBeGreaterThan(0);
   });
   it('agrandi, la côte reste nette : chaque pixel est terre ou eau, sans mélange', () => {
-    const r = styleRaster(style, null, { states: false, parchment: false }, 3);
+    const r = styleRaster(style, null, { states: false }, 3);
     expect([r.width, r.height]).toEqual([12, 6]);
     // Centre de la case de terre rouge, et la case voisine verte : couleurs intactes.
     expect(px(r, 4, 1)).toEqual([255, 0, 0]);
@@ -113,7 +108,7 @@ describe('distanceToLand', () => {
 
 describe('reliefRaster (cartes sans données Azgaar)', () => {
   it('mer sous le niveau de la terre, terre au-dessus', () => {
-    const r = reliefRaster({ cols: 2, rows: 1, heights: [10, 200] }, { parchment: false });
+    const r = reliefRaster({ cols: 2, rows: 1, heights: [10, 200] }, {});
     const [sea, land] = [px(r, 0, 0), px(r, 1, 0)];
     expect(sea[2]).toBeGreaterThan(sea[0]);
     expect(land[1]).toBeGreaterThan(land[2] - 40);
@@ -184,7 +179,7 @@ describe('landAsSea', () => {
     const { styleRaster, SURFACE_OCEAN, oceanColor } = await import('./azgaarStyle');
     const runs = (v: number[]) => btoa(String.fromCharCode(...v.flatMap((x) => [x, 1])));
     const style = { cols: 2, rows: 1, surface: runs([4, SURFACE_OCEAN + 1]), biome_colors: Array(13).fill('#00ff00'), rivers: [], exact: true } as never;
-    const r = styleRaster(style, null, { states: false, parchment: false, landAsSea: true });
+    const r = styleRaster(style, null, { states: false, landAsSea: true });
     const sea = oceanColor(0).map(Math.round);
     expect([r.data[0], r.data[1], r.data[2]]).toEqual(sea);
   });

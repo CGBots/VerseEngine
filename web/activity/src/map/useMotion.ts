@@ -65,3 +65,26 @@ export function useAnimatedPosition(motion: PlayerMotion | null): AnimatedPositi
 
   return pos;
 }
+
+/** Valeur qui glisse vers `target` (transition d'environ `ms`) ; directe si les animations sont limitées. */
+export function useTween(target: number, ms = 420): number {
+  const [value, setValue] = useState(target);
+  const current = useRef(target);
+  useEffect(() => {
+    const from = current.current;
+    if (from === target) return;
+    const show = (v: number) => {
+      current.current = v;
+      setValue(v);
+    };
+    if (reducedMotion()) return show(target);
+    const start = performance.now();
+    let raf = requestAnimationFrame(function step(now) {
+      const t = Math.min(1, Math.max(0, (now - start) / ms));
+      show(from + (target - from) * (1 - (1 - t) ** 3));
+      if (t < 1) raf = requestAnimationFrame(step);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [target, ms]);
+  return value;
+}

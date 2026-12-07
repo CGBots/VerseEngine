@@ -31,5 +31,9 @@ describe('pinPath', () => {
     expect(d.startsWith('M0 0 L')).toBe(true);
     expect(d).toContain('A10 10 0 1 1');
     expect(d.endsWith('Z')).toBe(true);
+    // Pointe rentrée (à bord d'une navette) : un disque, pas un arc vide.
+    const [, x1, , x2] = /L(\S+) (\S+) A\S+ \S+ 0 1 1 (\S+) /.exec(pinPath(10, 20))!.map(Number);
+    expect(x1).toBeLessThan(0);
+    expect(x2).toBeGreaterThan(0);
   });
 });

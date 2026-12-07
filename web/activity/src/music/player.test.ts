@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FADE_MS, MusicPlayer, type AudioLike, type PlayerState } from './player';
+import { FADE_MS, KEEP_DELAY_MS, MusicPlayer, RETRY_MS, type AudioLike, type PlayerState } from './player';
 
 class FakeAudio implements AudioLike {
   src = '';
   volume = 1;
+  currentTime = 0;
   playing = false;
   allowed = true;
   private listeners: Record<string, (() => void)[]> = {};
@@ -32,7 +33,6 @@ function setup() {
   const loaded: string[] = [];
   const revoked: string[] = [];
   const states: PlayerState[] = [];
-  const videoVolumes: number[] = [];
   const player = new MusicPlayer(
     () => audio,
     async (id) => {
@@ -42,10 +42,9 @@ function setup() {
     },
     (s) => states.push(s),
     (u) => revoked.push(u),
-    { setVolume: (v) => videoVolumes.push(v) },
   );
-  player.setSettings({ volume: 1, muted: false, videoHidden: false });
-  return { audio, loaded, revoked, states, player, videoVolumes };
+  player.setSettings({ volume: 1, muted: false });
+  return { audio, loaded, revoked, states, player };
 }
 
 describe('MusicPlayer', () => {
@@ -61,7 +60,20 @@ describe('MusicPlayer', () => {
     expect(audio.volume).toBe(0);
     vi.advanceTimersByTime(FADE_MS);
     expect(audio.volume).toBe(1);
-    expect(states.at(-1)).toMatchObject({ title: 'Taverne', blocked: false, video: null });
+    expect(states.at(-1)).toMatchObject({ title: 'Taverne', blocked: false });
+  });
+
+  it('plays SoundCloud tracks through the audio element and exposes their link', async () => {
+    const { audio, player, states } = setup();
+    player.setPlaylist({ spot: 'place:1', tracks: [{ id: 's', title: 'Brume', kind: 'soundcloud' as const, link: 'https://soundcloud.com/a/brume' }] });
+    await flush();
+    expect(audio.src).toBe('blob:s');
+    expect(audio.playing).toBe(true);
+    expect(states.at(-1)).toMatchObject({ title: 'Brume', link: 'https://soundcloud.com/a/brume' });
+    // Fin du flux : le morceau suivant (ici le même, en boucle) repart.
+    audio.emit('ended');
+    await flush();
+    expect(audio.playing).toBe(true);
   });
 
   it('chains tracks and loops', async () => {
@@ -143,66 +155,141 @@ describe('MusicPlayer', () => {
     player.setPlaylist({ spot: 'place:1', tracks: [{ id: 'a', title: 'A', kind: 'file' as const }] });
     await flush();
     vi.advanceTimersByTime(FADE_MS);
-    player.setSettings({ volume: 1, muted: true, videoHidden: false });
+    player.setSettings({ volume: 1, muted: true });
     expect(audio.volume).toBe(0);
     expect(audio.playing).toBe(true);
   });
 
-  const mixed = [
-    { id: 'f', title: 'Fichier', kind: 'file' as const },
-    { id: 'v', title: 'Vidéo', kind: 'youtube' as const, video_id: 'dQw4w9WgXcQ' },
-  ];
-
-  it('shows the official player for a YouTube track and drives its volume', async () => {
-    const { audio, player, states, videoVolumes } = setup();
-    player.setPlaylist({ spot: 'place:1', tracks: [mixed[1]] });
-    await flush();
-    expect(states.at(-1)).toMatchObject({ title: 'Vidéo', video: 'dQw4w9WgXcQ', hasVideos: true });
-    expect(audio.playing).toBe(false);
-    vi.advanceTimersByTime(FADE_MS);
-    expect(videoVolumes.at(-1)).toBe(1);
-    player.videoEnded();
-    await flush();
-    expect(states.at(-1)?.video).toBe('dQw4w9WgXcQ');
-  });
-
-  it('plays only the audio files when the video is hidden, without a pause', async () => {
+  it('skips track kinds it does not know (removed YouTube videos)', async () => {
     const { audio, player, states } = setup();
-    player.setPlaylist({ spot: 'place:1', tracks: [mixed[1]] });
+    const old = { id: 'v', title: 'Vidéo', kind: 'youtube' } as unknown as { id: string; title: string; kind: 'file' };
+    player.setPlaylist({ spot: 'place:1', tracks: [old, { id: 'f', title: 'Fichier', kind: 'file' as const }] });
     await flush();
-    expect(states.at(-1)?.video).toBe('dQw4w9WgXcQ');
-    player.setPlaylist({ spot: 'place:1', tracks: mixed });
-    await flush();
-    player.setSettings({ volume: 1, muted: false, videoHidden: true });
-    await flush();
-    expect(states.at(-1)).toMatchObject({ title: 'Fichier', video: null, hasVideos: true });
     expect(audio.src).toBe('blob:f');
-    expect(audio.playing).toBe(true);
-    // Plus de vidéo dans la file : elle ne revient pas.
-    audio.emit('ended');
-    await flush();
-    expect(states.at(-1)?.video).toBeNull();
+    expect(states.at(-1)?.title).toBe('Fichier');
   });
 
-  it('is silent where there are only videos and they are hidden', async () => {
-    const { player, states } = setup();
-    player.setSettings({ volume: 1, muted: false, videoHidden: true });
-    player.setPlaylist({ spot: 'place:1', tracks: [mixed[1]] });
-    vi.advanceTimersByTime(FADE_MS + 100);
-    await flush();
-    expect(states.at(-1)?.title ?? null).toBeNull();
-    expect(states.at(-1)?.video ?? null).toBeNull();
-  });
-
-  it('falls back to audio files when the YouTube player does not load here', async () => {
-    const { audio, player, states } = setup();
-    player.setPlaylist({ spot: 'place:1', tracks: [mixed[1], mixed[0]] });
-    await flush();
-    if (states.at(-1)?.video) {
-      player.videoFailed();
-      await flush();
+  describe('when the server goes away', () => {
+    const A = { id: 'a', title: 'A', kind: 'file' as const };
+    const B = { id: 'b', title: 'B', kind: 'file' as const };
+    const S = { id: 's', title: 'S', kind: 'soundcloud' as const };
+    function outageSetup(tooBig = false) {
+      const audio = new FakeAudio();
+      const states: PlayerState[] = [];
+      const net = { down: false, n: 0, kept: [] as string[] };
+      const player = new MusicPlayer(
+        () => audio,
+        async (id) => {
+          if (net.down) throw new Error('down');
+          return `/stream/${id}/${++net.n}`;
+        },
+        (s) => states.push(s),
+        () => undefined,
+        async (url) => {
+          if (net.down) throw new Error('down');
+          if (tooBig) return null;
+          const blob = `blob:${url.split('/')[2]}`;
+          net.kept.push(blob);
+          return blob;
+        },
+        () => net.down,
+      );
+      player.setSettings({ volume: 1, muted: false });
+      return { audio, states, net, player };
     }
-    expect(states.at(-1)?.video).toBeNull();
-    expect(audio.src).toBe('blob:f');
+
+    it('resumes where it stopped with a new address', async () => {
+      const { audio, player, states } = outageSetup(true);
+      player.setPlaylist({ spot: 'place:1', tracks: [A] });
+      await flush();
+      const before = audio.src;
+      audio.currentTime = 42;
+      audio.emit('error');
+      await flush();
+      expect(audio.src).toMatch(/^\/stream\/a\//);
+      expect(audio.src).not.toBe(before);
+      expect(audio.currentTime).toBe(42);
+      expect(states.at(-1)?.title).toBe('A');
+    });
+
+    it('keeps its title (and the mute button) and retries until the server is back', async () => {
+      const { audio, player, states, net } = outageSetup(true);
+      player.setPlaylist({ spot: 'place:1', tracks: [A] });
+      await flush();
+      vi.advanceTimersByTime(FADE_MS);
+      const before = audio.src;
+      audio.currentTime = 42;
+      net.down = true;
+      audio.emit('error');
+      await flush();
+      for (let i = 0; i < 5; i++) {
+        vi.advanceTimersByTime(RETRY_MS);
+        await flush();
+      }
+      expect(audio.src).toBe(before);
+      expect(states.at(-1)?.title).toBe('A');
+      net.down = false;
+      vi.advanceTimersByTime(RETRY_MS);
+      await flush();
+      expect(audio.src).not.toBe(before);
+      expect(audio.currentTime).toBe(42);
+    });
+
+    it('keeps files ahead and plays them, in turn, without the server', async () => {
+      const { audio, player, net } = outageSetup();
+      player.setPlaylist({ spot: 'place:1', tracks: [A, B] });
+      await flush();
+      vi.advanceTimersByTime(KEEP_DELAY_MS);
+      await flush();
+      await flush();
+      expect([...net.kept].sort()).toEqual(['blob:a', 'blob:b']);
+      net.down = true;
+      const played: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        audio.emit('ended');
+        await flush();
+        played.push(audio.src);
+        vi.advanceTimersByTime(FADE_MS + KEEP_DELAY_MS);
+        await flush();
+      }
+      expect(new Set(played)).toEqual(new Set(['blob:a', 'blob:b']));
+      expect(audio.playing).toBe(true);
+      expect(audio.volume).toBe(1);
+    });
+
+    it('switches to its kept copy at the same position', async () => {
+      const { audio, player, net } = outageSetup();
+      player.setPlaylist({ spot: 'place:1', tracks: [A] });
+      await flush();
+      vi.advanceTimersByTime(KEEP_DELAY_MS);
+      await flush();
+      await flush();
+      net.down = true;
+      audio.currentTime = 12;
+      audio.emit('error');
+      await flush();
+      expect(audio.src).toBe('blob:a');
+      expect(audio.currentTime).toBe(12);
+    });
+
+    it('never keeps SoundCloud tracks', async () => {
+      const { player, net } = outageSetup();
+      player.setPlaylist({ spot: 'place:1', tracks: [S] });
+      await flush();
+      vi.advanceTimersByTime(KEEP_DELAY_MS);
+      await flush();
+      expect(net.kept).toEqual([]);
+    });
+
+    it('gives up on a broken file instead of looping', async () => {
+      const { audio, player, states } = outageSetup(true);
+      player.setPlaylist({ spot: 'place:1', tracks: [A] });
+      await flush();
+      for (let i = 0; i < 12; i++) {
+        audio.emit('error');
+        await flush();
+      }
+      expect(states.at(-1)?.title).toBeNull();
+    });
   });
 });

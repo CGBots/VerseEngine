@@ -138,10 +138,25 @@ pub struct Execution {
     /// Carte générée par l'activité : enregistrée comme `Manual`, sans relief.
     pub generated: bool,
     pub zone: Vec<[f64; 2]>,
+    /// Informations d'Azgaar gardées (choix du créateur).
+    pub keep: crate::database::universe_maps::KeptInfo,
     /// Lieux et routes à supprimer, avec les choix de l'admin (vérifiés).
     pub removal: Option<(Removal, RemovalChoices)>,
     /// Tests : échec simulé après ce nombre de lieux créés.
     pub fail_after_places: Option<usize>,
+    /// Fichier d'univers (`docs/activity/EXPORT_SPEC.md`) : monde écrit avec la carte.
+    pub world: Option<Arc<crate::activity::universe_file::UniverseFile>>,
+    /// Édition de la carte (MAP_EDIT_SPEC.md) : carte enregistrée avant l'édition.
+    pub edit: Option<Arc<crate::activity::map_edit::EditContext>>,
+}
+
+/// Renommages d'une édition de la carte, écrits dans la transaction puis faits sur Discord.
+#[derive(Default)]
+struct Renames {
+    /// Lieu (tel qu'avant) et son nouveau nom.
+    places: Vec<(Place, String)>,
+    /// Salon de route et son nouveau nom.
+    roads: Vec<(u64, String)>,
 }
 
 /// Catégorie de routes de `server` qui a encore de la place, ou une nouvelle.
@@ -288,9 +303,18 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
     };
     let mut place_of_burg: HashMap<u64, Place> = HashMap::new();
     let mut created = 0usize;
+    let mut renames = Renames::default();
     for planned in &plan.places {
         let place = match &planned.action {
-            PlaceAction::Keep { category_id } | PlaceAction::Attach { category_id } => existing.get(category_id).cloned().ok_or("activity__import_unknown_place")?,
+            PlaceAction::Keep { category_id } | PlaceAction::Attach { category_id } => {
+                let mut place = existing.get(category_id).cloned().ok_or("activity__import_unknown_place")?;
+                // Édition : lieu renommé ; les routes créées ensuite portent déjà le nouveau nom.
+                if planned.renamed_from.is_some() && place.name != planned.name {
+                    renames.places.push((place.clone(), planned.name.clone()));
+                    place.name = planned.name.clone();
+                }
+                place
+            }
             PlaceAction::Create => {
                 if exec.fail_after_places == Some(created) {
                     return Err("activity__internal_error");
@@ -309,13 +333,15 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
 
     // 5. Routes.
     let mut updates = vec![];
-    for road in &plan.roads {
+    // Routes créées, dans l'ordre du plan (fichier d'univers : remappage des routes).
+    let mut created_roads: Vec<Option<crate::database::road::Road>> = vec![None; plan.roads.len()];
+    for (i, road) in plan.roads.iter().enumerate() {
         let (a, b) = (&place_of_burg[&road.burg_a], &place_of_burg[&road.burg_b]);
         match &road.action {
             RoadAction::Create => {
                 let host = &servers[road.host].0;
                 let category = categories[road.host].take().ok_or("setup__road_category_not_created")?;
-                provision_road(p, host.server_id, category, a, b, road.distance, road.secret).await.map_err(|e| e.key)?;
+                created_roads[i] = Some(provision_road(p, host.server_id, category, a, b, road.distance, road.secret, road.uses_sea).await.map_err(|e| e.key)?);
                 p.step_done();
             }
             RoadAction::Update { channel_id } => updates.push((*channel_id, road.distance, road.secret)),
@@ -324,9 +350,38 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
     }
 
     // 6. Mises à jour, carte et suppressions, en une transaction (point de non-retour).
-    let mut map = universe_map(universe_id, &exec.map, plan, &place_of_burg, &exec.zone);
+    let mut map = universe_map(universe_id, &exec.map, plan, &place_of_burg, &exec.zone, exec.keep);
     if exec.generated {
         map.source = MapSource::Manual;
+    }
+    // Fichier d'univers : sa carte (positions remappées) et son monde, dans la même transaction.
+    let world = match &exec.world {
+        Some(file) => {
+            use crate::activity::universe_file_world as uw;
+            let places = uw::places_by_key(file, &place_of_burg)?;
+            let roads = uw::roads_by_key(file, plan, &created_roads)?;
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            map = uw::universe_map(file, universe_id, &places, exec.keep, now);
+            let existing = uw::existing_stats(universe_id).await.map_err(|_| "activity__internal_error")?;
+            Some(uw::prepare(file, universe_id, &places, &roads, &existing, exec.user_id, now)?)
+        }
+        None => None,
+    };
+    // Édition : routes à renommer (celles d'un lieu renommé) ; lieux et routes ajoutés à la main
+    // gardent leur position et leur tracé.
+    if let Some(edit) = &exec.edit {
+        use futures::TryStreamExt;
+        let roads: Vec<crate::database::road::Road> = crate::database::road::get_roads_by_universe(universe_id).await.map_err(|_| "activity__internal_error")?.try_collect().await.map_err(|_| "activity__internal_error")?;
+        let removed_places: std::collections::HashSet<u64> = plan.remove_places.iter().copied().collect();
+        let removed_roads: std::collections::HashSet<u64> = plan.remove_roads.iter().copied().collect();
+        let live: Vec<&crate::database::road::Road> = roads.iter().filter(|r| !removed_roads.contains(&r.channel_id)).collect();
+        let mut names: HashMap<u64, String> = existing.values().map(|pl| (pl.category_id, pl.name.clone())).collect();
+        names.extend(place_of_burg.values().map(|pl| (pl.category_id, pl.name.clone())));
+        let renamed: std::collections::HashSet<u64> = renames.places.iter().map(|(pl, _)| pl.category_id).collect();
+        let live_owned: Vec<crate::database::road::Road> = live.iter().map(|r| (*r).clone()).collect();
+        renames.roads = crate::provisioning::rename::renamed_roads(&live_owned, &names, &renamed);
+        let pairs = live.iter().map(|r| (r.place_one_id.min(r.place_two_id), r.place_one_id.max(r.place_two_id))).collect();
+        map = crate::activity::map_edit::keep_untouched(map, &edit.stored, &removed_places, &pairs);
     }
     let removal = match &exec.removal {
         Some((removal, choices)) => {
@@ -345,7 +400,7 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
         Some((r, ..)) => pause_moves(&r.groups).await,
         None => vec![],
     };
-    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice()))).await;
+    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice())), world.as_ref(), &renames).await;
     if saved.is_err() {
         for g in paused {
             crate::travel::logic::add_move(g).await;
@@ -363,6 +418,16 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
         if left != DiscordLeftovers::default() {
             eprintln!("[import] universe {universe_id}: left on Discord after the removal: {left:?}");
         }
+    }
+    if !renames.places.is_empty() || !renames.roads.is_empty() {
+        p.set_total(p.done_steps() + 2 * renames.places.len() as u32 + renames.roads.len() as u32);
+        p.set_phase(crate::provisioning::Phase::Renaming);
+        let failed = crate::provisioning::rename::rename_on_discord(&http, &renames.places, &renames.roads, &|| p.step_done()).await;
+        // Posts du forum wiki des lieux renommés : republiés avec leur nouveau nom.
+        for (place, _) in &renames.places {
+            crate::place::rename::republish_wiki(&http, universe_id, place.category_id).await;
+        }
+        tracing::info!(universe = %universe_id, places = renames.places.len(), roads = renames.roads.len(), failed, "édition de la carte : renommages faits");
     }
     Ok(universe_id)
 }
@@ -430,7 +495,7 @@ pub fn hide_outside_zone(mut style: crate::database::universe_maps::MapStyle, zo
     style
 }
 
-pub fn universe_map(universe_id: ObjectId, map: &AzgaarMap, plan: &ImportPlan, place_of_burg: &HashMap<u64, Place>, zone: &[[f64; 2]]) -> UniverseMap {
+pub fn universe_map(universe_id: ObjectId, map: &AzgaarMap, plan: &ImportPlan, place_of_burg: &HashMap<u64, Place>, zone: &[[f64; 2]], keep: crate::database::universe_maps::KeptInfo) -> UniverseMap {
     let burgs: HashMap<u64, &crate::activity::map::azgaar::Burg> = map.burgs.iter().map(|b| (b.id, b)).collect();
     let positions = plan
         .places
@@ -473,8 +538,10 @@ pub fn universe_map(universe_id: ObjectId, map: &AzgaarMap, plan: &ImportPlan, p
         background: None,
         // Rendu façon Azgaar, calculé une fois à la lecture de la sauvegarde ; hors de la zone
         // importée (lasso), rien n'est dessiné.
-        style: map.style.clone().map(|s| hide_outside_zone(s, zone, map.width, map.height)),
+        // Informations d'Azgaar non gardées : retirées avant tout enregistrement.
+        style: map.style.clone().map(|s| crate::database::universe_maps::strip_style(hide_outside_zone(s, zone, map.width, map.height), keep)),
         updated_at: chrono::Utc::now().timestamp().max(0) as u64,
+        kept: keep,
     }
 }
 
@@ -483,6 +550,8 @@ async fn save_in_transaction(
     updates: &[(u64, u64, bool)],
     map: &UniverseMap,
     removal: Option<(&Removal, &RemovalChoices, Option<&Place>, &[u64])>,
+    world: Option<&crate::activity::universe_file_world::WorldWrites>,
+    renames: &Renames,
 ) -> mongodb::error::Result<()> {
     let client = crate::database::db_client::get_db_client().await;
     let db = client.database(VERSEENGINE_DB_NAME);
@@ -501,6 +570,9 @@ async fn save_in_transaction(
                 .session(&mut session)
                 .await?;
         }
+        // Édition : noms des lieux renommés et de leurs routes.
+        let places: Vec<(u64, String)> = renames.places.iter().map(|(p, n)| (p.category_id, n.clone())).collect();
+        crate::provisioning::rename::write_names_in_session(&mut session, universe_id, &places, &renames.roads).await?;
         db.collection::<UniverseMap>(UNIVERSE_MAPS_COLLECTION_NAME)
             .replace_one(doc! {"universe_id": universe_id}, &stored)
             .upsert(true)
@@ -508,6 +580,9 @@ async fn save_in_transaction(
             .await?;
         if let Some((removal, choices, start, channels)) = removal {
             apply_in_session(&mut session, universe_id, removal, start, choices, channels).await?;
+        }
+        if let Some(world) = world {
+            crate::activity::universe_file_world::write_in_session(&mut session, world).await?;
         }
         Ok(())
     }
@@ -568,13 +643,24 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
     };
 
     let universe_id = ctx.universe.as_ref().map(|u| u.universe_id);
-    // Créations, puis suppressions (estimées ; ajustées au moment de supprimer).
-    let total = plan.discord_objects_to_create() + plan.discord_objects_to_delete();
-    let mut p = Provisioner::with_job(http, "map_import", universe_id, total).await?;
+    // Édition de la carte (MAP_EDIT_SPEC.md) : zone demandée (lasso permis), informations
+    // gardées de la carte enregistrée.
+    let edit = inputs.edit.clone();
+    let zone = req.plan.zone.clone();
+    let keep = match &edit {
+        Some(e) => e.stored.kept,
+        None => req.plan.keep,
+    };
+    // Créations, puis suppressions et renommages (estimés ; ajustés au moment de les faire).
+    let total = plan.discord_objects_to_create() + plan.discord_objects_to_delete() + plan.discord_objects_to_rename();
+    let kind = if edit.is_some() { "map_edit" } else { "map_import" };
+    let mut p = Provisioner::with_job(http, kind, universe_id, total).await?;
     let job_id = p.job_id().map(|i| i.to_hex()).unwrap_or_default();
     let outcome = Arc::new(Mutex::new(Outcome::Running));
     state.import_jobs.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), JobEntry { guild_id: s.guild_id, progress: p.subscribe(), outcome: outcome.clone() });
 
+    // Pour le journal d'une édition : ce qui change (lu avant que le plan parte dans la tâche).
+    let edit_summary = edit.as_ref().map(|_| crate::activity::map::import_plan::edit_summary(&plan, &inputs.existing_places, &inputs.existing_roads, &inputs.map.burgs.iter().map(|b| b.id).collect()));
     let exec = Execution {
         user_id: s.user_id,
         guild_id: s.guild_id,
@@ -584,25 +670,77 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
         plan,
         map: inputs.map,
         generated: inputs.generated,
-        zone: req.plan.zone.clone(),
+        zone,
+        keep,
         removal,
         fail_after_places: None,
+        world: inputs.world,
+        edit,
     };
     let (sessions, drafts, guild_id, user_id) = (state.sessions.clone(), state.import_drafts.clone(), s.guild_id, s.user_id);
     // Sauvegarde `.map` envoyée (Azgaar) : gardée avec l'univers et envoyée au créateur après l'import.
     let source = drafts.get(guild_id, user_id).and_then(|d| d.source).map(|b| (b, exec.map.name.clone()));
-    let (bot, locale) = (state.bot_http.clone(), s.locale);
+    let (bot, locale, hub) = (state.bot_http.clone(), s.locale, state.hub.clone());
+    // Pour le journal : ce que l'import a fait, lu avant que `exec` parte dans la tâche.
+    let (map_name, created_universe, to_create, to_delete) = (exec.map.name.clone(), exec.universe.is_none(), exec.plan.discord_objects_to_create(), exec.plan.discord_objects_to_delete());
+    // Sauvegardes annotées avant / après l'import ou l'édition (docs/activity/BACKUP_SPEC.md).
+    let universe_name = exec.universe.as_ref().map(|u| u.name.clone()).or_else(|| exec.new_universe.as_ref().map(|n| n.0.clone()));
+    let (before, after) = match edit_summary {
+        Some(_) => (crate::backup::Reason::BeforeMapEdit, crate::backup::Reason::AfterMapEdit),
+        None => (crate::backup::Reason::BeforeImport, crate::backup::Reason::AfterImport),
+    };
+    let roads_updated = exec.plan.roads.iter().any(|r| matches!(r.action, crate::activity::map::import_plan::RoadAction::Update { .. }));
     tokio::spawn(async move {
+        crate::backup::around_import(before, universe_id, universe_name.clone(), user_id).await;
         let result = execute(&mut p, exec).await;
+        if let Ok(id) = &result {
+            // Édition : la sauvegarde modifiée devient la référence de la prochaine édition, avant
+            // la sauvegarde « après » et avant d'annoncer la fin ; pas d'envoi en message privé,
+            // un rappel au créateur (M15).
+            if let (Some(_), Some((bytes, name))) = (&edit_summary, &source) {
+                crate::activity::map_source::keep_and_remind(bot.clone(), *id, bytes.to_vec(), name.clone(), user_id, locale).await;
+            }
+            crate::backup::around_import(after, Some(*id), universe_name, user_id).await;
+        }
         let rolled_back = matches!(p.subscribe().borrow().phase, Phase::RolledBack);
         *outcome.lock().unwrap_or_else(|e| e.into_inner()) = match result {
             Ok(id) => {
-                sessions.link_universe(guild_id, id);
-                drafts.remove(guild_id, user_id);
-                tracing::info!(guild = guild_id, universe = %id, "activity: import terminé");
-                if let Some((bytes, name)) = source {
-                    tokio::spawn(crate::activity::map_source::keep_and_send(bot, id, bytes.to_vec(), name, user_id, locale));
+                match &edit_summary {
+                    Some(sum) => {
+                        crate::audit::Audit::new(id, "map.edit")
+                            .by(user_id)
+                            .detail("map", map_name.unwrap_or_default().chars().take(100).collect::<String>())
+                            .detail_n("places_created", sum.created_places.len() as u64)
+                            .detail_n("places_renamed", sum.renamed_places.len() as u64)
+                            .detail_n("places_removed", sum.removed_places.len() as u64)
+                            .detail_n("roads_created", sum.created_roads.len() as u64)
+                            .detail_n("roads_updated", sum.updated_roads.len() as u64)
+                            .detail_n("roads_removed", sum.removed_roads.len() as u64)
+                            .record();
+                        // Les voyages sur une route dont la distance change sont recalculés ; les
+                        // cartes ouvertes se rechargent.
+                        if roads_updated {
+                            crate::travel::logic::refresh_moving_groups_of(id).await;
+                        }
+                        hub.publish(crate::activity::events::Event { kind: crate::activity::events::EventKind::MapUpdated, universe_id: Some(id), users: vec![] });
+                        tracing::info!(guild = guild_id, universe = %id, "activity: édition de la carte terminée");
+                    }
+                    None => {
+                        crate::audit::Audit::new(id, "map.import")
+                            .by(user_id)
+                            .detail("map", map_name.unwrap_or_default().chars().take(100).collect::<String>())
+                            .detail("new_universe", created_universe)
+                            .detail_n("discord_created", to_create as u64)
+                            .detail_n("discord_deleted", to_delete as u64)
+                            .record();
+                        sessions.link_universe(guild_id, id);
+                        tracing::info!(guild = guild_id, universe = %id, "activity: import terminé");
+                        if let Some((bytes, name)) = source {
+                            tokio::spawn(crate::activity::map_source::keep_and_send(bot, id, bytes.to_vec(), name, user_id, locale));
+                        }
+                    }
                 }
+                drafts.remove(guild_id, user_id);
                 Outcome::Done { universe_id: id.to_hex() }
             }
             Err(error) => {
@@ -638,7 +776,7 @@ mod tests {
     #[test]
     fn the_style_outside_the_lasso_zone_is_hidden() {
         use crate::database::universe_maps::{MapStyle, PackCells, StyleRiver, PACK_HIDDEN, PACK_LAND, SURFACE_HIDDEN};
-        let pack = PackCells { real: 2, points: PackCells::encode_points(&[(10.0, 10.0), (90.0, 10.0)]), biome: vec![4, 4], state: vec![1, 2], water: vec![PACK_LAND, PACK_LAND] };
+        let pack = PackCells { real: 2, points: PackCells::encode_points(&[(10.0, 10.0), (90.0, 10.0)]), biome: vec![4, 4], state: vec![1, 2], water: vec![PACK_LAND, PACK_LAND], relief: vec![] };
         let style = MapStyle {
             cols: 2, rows: 1, surface: vec![4, 4], states: vec![1, 2], biome_colors: vec![], state_colors: vec![],
             rivers: vec![StyleRiver { points: vec![[10.0, 10.0], [20.0, 10.0], [80.0, 10.0], [90.0, 10.0]], width: [0.5, 1.0] }],
@@ -708,11 +846,11 @@ mod tests {
                 place_two_id: r.burg_b,
                 distance: r.distance,
                 secret: false,
-                modifiers: vec![],
+                modifiers: vec![], impassable: false, crossing: None, wiki: Default::default(),
             })
             .collect();
         let places: Vec<Place> = place_of_burg.values().cloned().collect();
-        let map = universe_map(universe_id, &f.map, &plan, &place_of_burg, &[]);
+        let map = universe_map(universe_id, &f.map, &plan, &place_of_burg, &[], Default::default());
         let all: std::collections::HashSet<u64> = roads.iter().map(|r| r.channel_id).collect();
         let dto = crate::activity::map_view::build_map_dto(&map, &places, &roads, &all, &[], 0);
         let degree = |b: u64| roads.iter().filter(|r| r.place_one_id == b || r.place_two_id == b).count();
@@ -742,7 +880,7 @@ mod tests {
     fn missing_servers_block_the_execution() {
         use crate::activity::map::import_plan::PlannedServer;
         use crate::activity::map::partition::{budget, ServerLoad};
-        let server = |g: Option<u64>| PlannedServer { guild_id: g, budget: budget(ServerLoad::default(), 0, 0) };
+        let server = |g: Option<u64>| PlannedServer { guild_id: g, budget: budget(ServerLoad::default(), 0, 0), shape: Default::default() };
         let mut plan = ImportPlan { places: vec![], roads: vec![], remove_places: vec![], remove_roads: vec![], servers: vec![server(Some(1))], cut_roads: 0, isolated: vec![] };
         assert_eq!(blocking_reason(&plan), None);
         plan.servers.push(server(None));
@@ -877,6 +1015,65 @@ mod tests {
             });
         }
 
+        /// Fichier d'univers (EXPORT_SPEC.md) recréé sur Discord par la chaîne de l'import : lieux,
+        /// routes, puis le monde (stats, objets, recette, table de fouille, zone, shop, réglages)
+        /// sur les nouveaux identifiants. Tout est nettoyé ensuite.
+        #[test]
+        #[ignore = "integration test: needs MongoDB, DISCORD_TOKEN and VERSEENGINE_TEST_GUILD_ID; run with --ignored"]
+        fn a_universe_file_is_recreated_on_discord() {
+            use futures::TryStreamExt;
+            block_on(async {
+                let _ = crate::database::db_client::get_db_client().await;
+                let (http, guild, app, _state, token) = setup();
+                let before = counts(&http, guild).await;
+                let mut file = crate::activity::universe_file::tests::sample();
+                file.map_source = None;
+                let bytes = crate::activity::universe_file::encode(&file).unwrap();
+                let req = Request::builder().method("POST").uri("/api/admin/import/universe-file").header("authorization", format!("Bearer {token}")).body(Body::from(bytes)).unwrap();
+                assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                let body = format!(r#"{{"plan":{PLAN},"confirm_name":"Test fichier","new_universe":{{"name":"Test fichier","time_modifier":200,"fog":true}}}}"#);
+                let (st, body) = call(&app, "POST", "/api/admin/import/execute", &token, Body::from(body)).await;
+                assert_eq!(st, StatusCode::OK, "{body}");
+                let job = body["job_id"].as_str().unwrap().to_string();
+                let done = wait_job(&app, &token, &job).await;
+                assert_eq!(done["outcome"]["status"], "done", "{done}");
+                let universe_id = ObjectId::parse_str(done["outcome"]["universe_id"].as_str().unwrap()).unwrap();
+
+                let universe = crate::database::universe::get_universe_by_id(universe_id).await.unwrap().unwrap();
+                let places: Vec<Place> = crate::database::places::get_places_by_universe_id(universe_id).await.unwrap().try_collect().await.unwrap();
+                let db = crate::database::db_client::get_db_client().await.database(VERSEENGINE_DB_NAME);
+                let count = |coll: &'static str| {
+                    let db = db.clone();
+                    async move { db.collection::<mongodb::bson::Document>(coll).count_documents(doc! {"universe_id": universe_id}).await.unwrap() }
+                };
+                let (items, recipes, tables, shops, areas) = (
+                    count(crate::database::db_namespace::ITEM_COLLECTION_NAME).await,
+                    count(crate::database::recipe::RECIPE_COLLECTION_NAME).await,
+                    count(crate::database::db_namespace::LOOT_TABLES_COLLECTION_NAME).await,
+                    count(crate::database::db_namespace::ADMIN_SHOPS_COLLECTION_NAME).await,
+                    count(crate::database::db_namespace::AREAS_COLLECTION_NAME).await,
+                );
+                // Le monde réexporté depuis le nouvel univers est celui du fichier.
+                let (again, _) = crate::activity::universe_file_world::export_universe(crate::database::universe::get_universe_by_id(universe_id).await.unwrap().unwrap(), Some(http.as_ref()), false, file.exported_at).await.unwrap();
+
+                // Nettoyage avant les vérifications : rien ne doit rester sur Discord.
+                crate::test_support::delete_universe_everywhere(&http, universe_id).await;
+                for coll in crate::provisioning::universe_world_collections() {
+                    db.collection::<mongodb::bson::Document>(coll).delete_many(doc! {"universe_id": universe_id}).await.unwrap();
+                }
+                let job_id = ObjectId::parse_str(&job).unwrap();
+                db.collection::<mongodb::bson::Document>("provisioning_jobs").delete_one(doc! {"_id": job_id}).await.unwrap();
+
+                assert_eq!((universe.name.as_str(), universe.global_time_modifier, universe.fog_enabled, universe.theft_delay_secs), ("Test fichier", 200, true, 3600));
+                assert_eq!(places.len(), 3);
+                assert_eq!((items, recipes, tables, shops, areas), (2, 1, 1, 1, 1));
+                assert_eq!(crate::activity::universe_file::UniverseFile { universe_name: file.universe_name.clone(), ..again }, file, "same world");
+                assert_eq!(counts(&http, guild).await, before, "everything is cleaned up");
+            });
+        }
+
         async fn wait_job(app: &Router, token: &str, job: &str) -> serde_json::Value {
             let mut last = serde_json::Value::Null;
             for _ in 0..240 {
@@ -930,7 +1127,7 @@ mod tests {
                 let tool = |owner: Option<ObjectId>| crate::database::tool::Tool {
                     _id: Some(ObjectId::new()), universe_id, server_id: guild, owner_id: owner, category_id: harwick.category_id,
                     channel_id: harwick.central_channel_id.unwrap(), area_id: None, original_item: chest_item, name: "Coffre".into(),
-                    chained: None, inventory_id: None, inventory_size: 5,
+                    chained: None, inventory_id: None, inventory_size: 5, protected: false,
                 };
                 let (owned, unowned) = (tool(Some(character._id)), tool(None));
                 owned.clone().save().await.unwrap();
@@ -1064,8 +1261,7 @@ mod tests {
                     generated: false,
                     zone: vec![],
                     removal: None,
-                    fail_after_places: Some(1),
-                };
+                    fail_after_places: Some(1), keep: Default::default(), world: None, edit: None };
                 let err = execute(&mut p, exec).await.unwrap_err();
                 assert_eq!(err, "activity__internal_error");
                 assert_eq!(p.subscribe().borrow().phase, Phase::RolledBack);

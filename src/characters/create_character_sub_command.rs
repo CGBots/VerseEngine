@@ -170,6 +170,7 @@ pub async fn handle_character_creation_modal(ctx: SerenityContext, m: ModalInter
         )
     ];
 
+    let sheet_name = name.clone();
     let result_message = m.channel_id.send_message(&ctx, CreateMessage::new().embed(
         CreateEmbed::new()
             .footer(CreateEmbedFooter::new(m.user.id.get().to_string()))
@@ -185,11 +186,24 @@ pub async fn handle_character_creation_modal(ctx: SerenityContext, m: ModalInter
 
     match result_message {
         Ok(_) => {
+            audit_sheet(m.guild_id.map(|g| g.get()), "character.create", m.user.id.get(), None, &sheet_name).await;
             Ok("create_character__submitted")
         }
         Err(_) => { Err("create_place__character_too_long".into()) }
     }
 }
+/// Journal `character.create` / `character.request` : univers du serveur, joueur, nom demandé.
+/// `source` : `activity` quand la fiche vient de l'activité.
+pub async fn audit_sheet(guild_id: Option<u64>, kind: &str, user_id: u64, source: Option<&str>, name: &str) {
+    let Some(guild_id) = guild_id else { return };
+    let Ok(Some(server)) = get_server_by_id(guild_id).await else { return };
+    let mut a = crate::audit::Audit::new(server.universe_id, kind).by(user_id).detail("name", name.chars().take(100).collect::<String>());
+    if let Some(source) = source {
+        a = a.detail("source", source);
+    }
+    a.record();
+}
+
 /// Verifies that the interaction user is the owner of the character described in the message.
 ///
 /// This is determined by comparing the interaction user's ID with the ID stored in the
@@ -365,6 +379,9 @@ pub async fn submit_character(ctx: SerenityContext, component_interaction: Compo
     ).await else { return Err("create_character__database_error".into()) };
 
     let Ok(_) = component_interaction.create_response(ctx.clone(), CreateInteractionResponse::Acknowledge).await else { return Err("create_character__database_error".into()) };
+
+    let sheet_name = component_interaction.message.embeds.first().and_then(|e| e.title.clone()).unwrap_or_default();
+    audit_sheet(component_interaction.guild_id.map(|g| g.get()), "character.request", component_interaction.user.id.get(), None, &sheet_name).await;
 
     let message = tr_locale!(component_interaction.locale.as_str(), CREATE_CHARACTER_SUBMIT_NOTIFICATION) + " " + component_interaction.message.link().as_str();
 
@@ -544,6 +561,7 @@ pub async fn refuse_character(ctx: SerenityContext, component_interaction: Compo
         .unwrap_or_default();
 
     m.create_response(&ctx, CreateInteractionResponse::Acknowledge).await?;
+    let reason_short: String = reason.chars().take(200).collect();
 
     let Ok(message) = m.message.clone()
         .ok_or("create_character__message_not_found") else { return Err("create_character__message_not_found".into()) };
@@ -580,6 +598,19 @@ pub async fn refuse_character(ctx: SerenityContext, component_interaction: Compo
     )
         .components(buttons)
     ).await else { return Err("create_character__database_error".into()) };
+
+    // Journal : le modérateur, le joueur (pied de la fiche) et le motif (court, sans secret).
+    if let Some(player) = message.embeds.first().and_then(|e| e.footer.as_ref()).and_then(|f| f.text.parse::<u64>().ok()) {
+        let sheet_name = message.embeds.first().and_then(|e| e.title.clone()).unwrap_or_default();
+        if let Ok(Some(server)) = get_server_by_id(guild_id.get()).await {
+            crate::audit::Audit::new(server.universe_id, "character.refuse")
+                .by(component_interaction.user.id.get())
+                .target("player", player, sheet_name.clone())
+                .detail("name", sheet_name)
+                .detail("reason", reason_short)
+                .record();
+        }
+    }
 
     Ok("create_character__refused")
 }
@@ -648,7 +679,8 @@ pub async fn accept_character(ctx: SerenityContext, component_interaction: Compo
     let label = get_by_locale(locale, CHARACTER_ACCEPT__STAT_INPUT, None, None);
 
     let mut text = String::new();
-    for stat in stats.clone() {
+    // Les statistiques cachées gardent leur base : elles se règlent dans l'éditeur.
+    for stat in stats.iter().filter(|s| !s.hidden) {
         text.push_str(&format!("{}: [{:?}]\n", stat.name, stat.base_value));
     };
 
@@ -707,7 +739,7 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
 
     // Parse each line of the input to find stat values
     for line in input.lines() {
-        for stat in stats.iter() {
+        for stat in stats.iter().filter(|s| !s.hidden) {
             if line.contains(&stat.name) {
                 line_matched.insert(stat.name.clone());
 
@@ -808,6 +840,12 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
     }
 
     session.commit_transaction().await?;
+    crate::audit::Audit::new(server.universe_id, "character.accept")
+        .by(m.user.id.get())
+        .target("player", character_user_id, character.name.clone())
+        .detail("name", character.name.clone())
+        .detail_n("stats", character.stats.len() as u64)
+        .record();
 
     m.create_response(&ctx, CreateInteractionResponse::Acknowledge).await?;
 

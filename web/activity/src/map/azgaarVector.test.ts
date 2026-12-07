@@ -6,7 +6,7 @@ const style = (vector: MapStyleView['vector']): MapStyleView => ({
   cols: 2, rows: 2, surface: '', biome_colors: ['#102030', '#ff0000'], state_colors: ['', '#00ff00', ''], rivers: [], exact: true, vector,
 });
 const full = { land: 'M0,0Z', lakes: 'M1,1Z', biomes: [[1, 'M2,2Z']] as [number, string][], states: [[1, 'M3,3Z'], [2, 'M4,4Z'], [0, 'M5,5Z']] as [number, string][], borders: 'M6,6L7,7' };
-const opts = { states: false, parchment: false };
+const opts = { states: false };
 
 describe('vectorLayers', () => {
   it('returns null without vector data', () => {
@@ -41,10 +41,12 @@ describe('vectorLayers', () => {
     expect(a).not.toBe(b);
   });
 
-  it('changes colors in parchment mode', () => {
+  it('follows the chosen map style', async () => {
+    const { MAP_THEMES } = await import('./themes.generated');
     const a = vectorLayers(style(full), opts)!;
-    const b = vectorLayers(style(full), { ...opts, parchment: true })!;
-    expect(b.biomes[0].fill).not.toBe(a.biomes[0].fill);
-    expect(b.coast!.stroke).not.toBe(a.coast!.stroke);
+    const b = vectorLayers(style(full), { ...opts, theme: MAP_THEMES.ancient })!;
+    expect(b.landFill).not.toBe(a.landFill);
+    expect(b.borders!.dash).toBe(MAP_THEMES.ancient.borders.dash);
+    expect(vectorLayers(style(full), { ...opts, theme: MAP_THEMES.default })).toEqual(a);
   });
 });

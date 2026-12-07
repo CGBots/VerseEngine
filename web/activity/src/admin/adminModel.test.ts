@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AdminItem, AdminPlayer, AdminRecipe } from '../api';
 import {
-  bestUnit, filterPlayers, fold, itemBody, itemDraft, itemDraftError, recipeBody, recipeDraft, recipeDraftError, selectedIds, toggle, toggleAll, toSeconds,
+  bestUnit, describeError, filterPlayers, fold, itemBody, itemDraft, itemDraftError, recipeBody, recipeDraft, recipeDraftError, selectedIds, toggle, toggleAll, toSeconds,
 } from './adminModel';
 
 const player = (id: string, name: string, place: string | null = null): AdminPlayer => ({
@@ -42,7 +42,7 @@ describe('sélection des joueurs', () => {
 
 const item: AdminItem = {
   id: 'i1', name: 'Potion', usage: 'consumable', description: null, secret: 'amère', image: null, inventory_size: 0,
-  effects_text: 'Force: +1 player', effects: [],
+  effects_text: 'Force: +1 player', effects: [], value: 12,
 };
 
 describe('brouillon d’objet', () => {
@@ -50,7 +50,7 @@ describe('brouillon d’objet', () => {
     const d = itemDraft(item);
     expect(d.wiki).toBe('keep');
     const body = itemBody({ ...d, description: '  douce ' });
-    expect(body).toEqual({ usage: 'consumable', description: 'douce', secret: 'amère', image: '', inventory_size: 0, effects: 'Force: +1 player', wiki: 'keep' });
+    expect(body).toEqual({ usage: 'consumable', description: 'douce', secret: 'amère', image: '', inventory_size: 0, effects: 'Force: +1 player', action: '', value: 12, wiki: 'keep' });
     expect('name' in body).toBe(false);
   });
   it('un nouvel objet envoie son nom, vérifié comme par la commande slash', () => {
@@ -60,6 +60,13 @@ describe('brouillon d’objet', () => {
     expect(itemDraftError({ ...d, name: 'Épée' })).toBe('create_item__invalid_name');
     expect(itemDraftError({ ...d, image: 'http://x' })).toBe('activity__invalid_image_url');
     expect(itemDraftError({ ...d, inventorySize: -1 })).toBe('activity_ui__admin_invalid_number');
+  });
+  it('la valeur est un entier de 0 à 1 000 000 000 (vide : 0)', () => {
+    const d = itemDraft(null);
+    expect(itemBody({ ...d, value: '' }).value).toBe(0);
+    expect(itemBody({ ...d, value: ' 25 ' }).value).toBe(25);
+    expect(itemDraftError({ ...d, name: 'Pain', value: '-1' })).toBe('item_value__invalid');
+    expect(itemDraftError({ ...d, name: 'Pain', value: '1000000001' })).toBe('item_value__invalid');
   });
 });
 
@@ -95,5 +102,16 @@ describe('durées', () => {
     expect(bestUnit(7200)).toEqual({ value: 2, unit: 'h' });
     expect(bestUnit(90)).toEqual({ value: 90, unit: 's' });
     expect(bestUnit(0)).toEqual({ value: 0, unit: 's' });
+  });
+});
+
+describe('describeError', () => {
+  const t = (key: string, args?: Record<string, string | number>) => `${key}${args ? JSON.stringify(args) : ''}`;
+  it('names the faulty line of an item action', () => {
+    expect(describeError(t, 'item_action__line_error', { line: 3, reason: 'formula__unknown_stat', detail: 'cible.mana' })).toBe(
+      'item_action__line_error{"line":3,"error":"formula__unknown_stat{\\"detail\\":\\"cible.mana\\"}"}',
+    );
+    expect(describeError(t, 'item_action__line_error', { line: 0, reason: 'item_action__no_effect', detail: '' })).toBe('item_action__no_effect{"detail":""}');
+    expect(describeError(t, 'activity__internal_error')).toBe('activity__internal_error');
   });
 });

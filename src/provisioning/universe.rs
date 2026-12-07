@@ -51,11 +51,6 @@ pub async fn create_universe(p: &mut Provisioner, new: NewUniverse<'_>) -> Resul
     if !TIME_MODIFIER_RANGE.contains(&time_modifier) {
         return Err(fail("create_universe__invalid_time_modifier"));
     }
-    match Universe::check_universe_limit(new.creator_id).await {
-        Ok(true) => {}
-        Ok(false) => return Err(fail("create_universe__universe_limit_reached")),
-        Err(_) => return Err(fail("create_universe__check_universe_limit_failed")),
-    }
     match get_server_by_id(new.guild_id).await {
         Ok(None) => {}
         Ok(Some(_)) => return Err(fail("create_universe__already_exist_for_this_server")),
@@ -69,7 +64,7 @@ pub async fn create_universe(p: &mut Provisioner, new: NewUniverse<'_>) -> Resul
         creator_id: new.creator_id,
         global_time_modifier: time_modifier,
         time_origin_timestamp: time_origin_ms(now),
-        creation_timestamp: now.timestamp_millis() as u128, fog_enabled: new.fog
+        creation_timestamp: now.timestamp_millis() as u128, fog_enabled: new.fog, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
     };
     let mut server = Server::default().universe_id(universe.universe_id).server_id(new.guild_id).clone();
     server._id = ObjectId::new();
@@ -80,8 +75,10 @@ pub async fn create_universe(p: &mut Provisioner, new: NewUniverse<'_>) -> Resul
         base_value: I64(3),
         formula: None,
         min: Some(I64(0)),
-        max: Some(I64(999)),
+        // Pas de vitesse maximale : l'univers fixe la sienne s'il en veut une.
+        max: None,
         modifiers: vec![],
+        hidden: false,
     };
 
     if let Err(key) = insert_universe_documents(&universe, &server, &speed).await {
@@ -121,20 +118,15 @@ async fn insert_universe_documents(universe: &Universe, server: &Server, speed: 
 /// rattachement est annulé.
 pub async fn add_server(p: &mut Provisioner, universe_id: ObjectId, guild_id: u64, setup: SetupType, locale: &str) -> Result<Server, ProvisionError> {
     let fail = |key: &'static str| ProvisionError { key, left_over: vec![] };
-    let universe = match get_universe_by_id(universe_id).await {
-        Ok(Some(u)) => u,
+    match get_universe_by_id(universe_id).await {
+        Ok(Some(_)) => {}
         Ok(None) => return Err(fail("create_character__no_universe_found")),
         Err(_) => return Err(fail("create_character__database_error")),
-    };
+    }
     match get_server_by_id(guild_id).await {
         Ok(None) => {}
         Ok(Some(_)) => return Err(fail("create_universe__already_exist_for_this_server")),
         Err(_) => return Err(fail("create_universe__get_server_failed")),
-    }
-    match universe.check_server_limit().await {
-        Ok(true) => {}
-        Ok(false) => return Err(fail("exceed_limit_number_of_servers_per_universe")),
-        Err(key) => return Err(fail(key)),
     }
     let mut server = Server::default().universe_id(universe_id).server_id(guild_id).clone();
     server._id = ObjectId::new();

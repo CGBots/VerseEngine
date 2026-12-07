@@ -1,6 +1,9 @@
 //! # Occupations exclusives d'un joueur
 //!
 //! Voyage, craft et farm (fouille, `loot`) s'excluent : un joueur ne fait qu'une chose à la fois.
+//! Un échange ouvert (`trade`) bloque aussi les trois : les objets offerts doivent rester là
+//! jusqu'à la validation. Un vol en cours (`theft`, côté voleur) aussi : le voleur reste au lieu
+//! jusqu'à la fin.
 //! La règle est appliquée dans les services partagés (`travel::service`, `craft::service`,
 //! `loot::service`), donc à l'identique pour les commandes slash et pour l'activité : l'interface
 //! ne fait que la refléter.
@@ -31,6 +34,10 @@ pub struct Busy {
     pub travelling: bool,
     pub crafting: bool,
     pub farming: bool,
+    /// Échange `open` en cours (`crate::trade`). Une proposition en attente ne bloque rien.
+    pub trading: bool,
+    /// Vol en cours dont le joueur est le voleur (`crate::theft`). La cible n'est pas bloquée.
+    pub stealing: bool,
 }
 
 impl Busy {
@@ -44,16 +51,22 @@ impl Busy {
                 (self.travelling, "recipe__cannot_craft_while_moving"),
                 (self.crafting, "recipe__craft_already_in_progress"),
                 (self.farming, "recipe__cannot_craft_while_farming"),
+                (self.trading, "trade__busy"),
+                (self.stealing, "theft__busy"),
             ],
             Occupation::Farm => [
                 (self.travelling, "loot_table__already_moving"),
                 (self.crafting, "loot_table__already_crafting"),
                 (self.farming, "loot_table__already_looting"),
+                (self.trading, "trade__busy"),
+                (self.stealing, "theft__busy"),
             ],
             Occupation::Travel => [
                 (false, ""),
                 (self.crafting, "travel__cannot_move_while_crafting"),
                 (self.farming, "travel__cannot_move_while_farming"),
+                (self.trading, "trade__busy"),
+                (self.stealing, "theft__busy"),
             ],
         };
         match refusal.iter().find(|(busy, _)| *busy) {
@@ -62,21 +75,32 @@ impl Busy {
         }
     }
 
-    /// Occupé à autre chose que voyager (craft ou farm) : un tel joueur ne peut pas être emmené
-    /// par son groupe.
+    /// Occupé à autre chose que voyager (craft, farm, échange ouvert ou vol) : un tel joueur ne
+    /// peut pas être emmené par son groupe.
     pub fn is_working(&self) -> bool {
-        self.crafting || self.farming
+        self.crafting || self.farming || self.trading || self.stealing
     }
 }
 
 /// Lit l'état du joueur en base.
 pub async fn busy(universe_id: ObjectId, user_id: u64) -> mongodb::error::Result<Busy> {
-    let (group, craft, loot) = tokio::join!(
+    let (group, craft, loot, trading, stealing, riding) = tokio::join!(
         get_group_of_user(universe_id, user_id),
         PlayerCraft::get_by_user_id(universe_id, user_id),
         PlayerLoot::get_by_user_id(universe_id, user_id),
+        crate::trade::service::is_trading(universe_id, user_id),
+        crate::theft::service::is_stealing(universe_id, user_id),
+        crate::shuttle::service::is_riding(universe_id, user_id),
     );
-    Ok(Busy { travelling: group?.is_some_and(|g| g.is_in_move), crafting: craft?.is_some(), farming: loot?.is_some() })
+    Ok(Busy {
+        // À bord d'une navette, on voyage (même arrêté à quai) : ni craft, ni farm, ni échange,
+        // ni vol. Le service de voyage refuse lui-même un départ à pied (`shuttle__riding`).
+        travelling: group?.is_some_and(|g| g.is_in_move) || riding?,
+        crafting: craft?.is_some(),
+        farming: loot?.is_some(),
+        trading: trading?,
+        stealing: stealing?,
+    })
 }
 
 /// Refuse `wanted` si le joueur est déjà occupé.
@@ -114,11 +138,35 @@ pub async fn lock(universe_id: ObjectId, user_id: u64) -> tokio::sync::MutexGuar
     LOCKS[stripe(universe_id, user_id)].lock().await
 }
 
+/// Ordre de prise des verrous de deux joueurs : toujours la plus petite bande d'abord (deux
+/// échanges croisés ne s'attendent pas l'un l'autre), et une seule fois si les deux joueurs
+/// tombent sur la même bande (le mutex n'est pas réentrant).
+fn pair_stripes(universe_id: ObjectId, a: u64, b: u64) -> (usize, Option<usize>) {
+    let (x, y) = (stripe(universe_id, a), stripe(universe_id, b));
+    match x.cmp(&y) {
+        std::cmp::Ordering::Equal => (x, None),
+        std::cmp::Ordering::Less => (x, Some(y)),
+        std::cmp::Ordering::Greater => (y, Some(x)),
+    }
+}
+
+/// Verrouille deux joueurs à la fois (proposer ou accepter un échange les engage tous deux).
+/// Même règle que [`lock`] : ne pas reprendre le verrou d'un de ces joueurs en le tenant.
+pub async fn lock_pair(universe_id: ObjectId, a: u64, b: u64) -> (tokio::sync::MutexGuard<'static, ()>, Option<tokio::sync::MutexGuard<'static, ()>>) {
+    let (first, second) = pair_stripes(universe_id, a, b);
+    let first = LOCKS[first].lock().await;
+    let second = match second {
+        Some(i) => Some(LOCKS[i].lock().await),
+        None => None,
+    };
+    (first, second)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const FREE: Busy = Busy { travelling: false, crafting: false, farming: false };
+    const FREE: Busy = Busy { travelling: false, crafting: false, farming: false, trading: false, stealing: false };
 
     #[test]
     fn a_free_player_may_start_anything() {
@@ -153,16 +201,58 @@ mod tests {
 
     #[test]
     fn travelling_is_reported_first_like_the_slash_commands() {
-        let b = Busy { travelling: true, crafting: true, farming: true };
+        let b = Busy { travelling: true, crafting: true, farming: true, trading: true, stealing: true };
         assert_eq!(b.check(Occupation::Craft), Err("recipe__cannot_craft_while_moving"));
         assert_eq!(b.check(Occupation::Farm), Err("loot_table__already_moving"));
     }
 
     #[test]
-    fn only_craft_and_farm_count_as_work() {
+    fn only_craft_farm_and_trade_count_as_work() {
         assert!(!Busy { travelling: true, ..FREE }.is_working());
         assert!(Busy { crafting: true, ..FREE }.is_working());
         assert!(Busy { farming: true, ..FREE }.is_working());
+        assert!(Busy { trading: true, ..FREE }.is_working(), "the group cannot take a trading member away");
+        assert!(Busy { stealing: true, ..FREE }.is_working(), "nor a thief");
+    }
+
+    #[test]
+    fn an_open_trade_blocks_travel_craft_and_farm() {
+        let b = Busy { trading: true, ..FREE };
+        for wanted in [Occupation::Travel, Occupation::Craft, Occupation::Farm] {
+            assert_eq!(b.check(wanted), Err("trade__busy"), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_theft_in_progress_blocks_travel_craft_and_farm() {
+        let b = Busy { stealing: true, ..FREE };
+        for wanted in [Occupation::Travel, Occupation::Craft, Occupation::Farm] {
+            assert_eq!(b.check(wanted), Err("theft__busy"), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn two_players_are_locked_in_a_fixed_order_and_once_per_stripe() {
+        let u = ObjectId::new();
+        let (first, second) = pair_stripes(u, 1, 2);
+        assert_eq!(pair_stripes(u, 2, 1), (first, second), "same order whoever proposes");
+        if let Some(s) = second {
+            assert!(first < s);
+        }
+        assert_eq!(pair_stripes(u, 5, 5), (stripe(u, 5), None));
+    }
+
+    #[tokio::test]
+    async fn locking_a_pair_twice_in_opposite_orders_does_not_deadlock() {
+        let u = ObjectId::new();
+        for (a, b) in [(1, 2), (3, 3), (10, 77)] {
+            let guards = lock_pair(u, a, b).await;
+            drop(guards);
+            let guards = lock_pair(u, b, a).await;
+            assert!(LOCKS[stripe(u, a)].try_lock().is_err());
+            drop(guards);
+            assert!(LOCKS[stripe(u, a)].try_lock().is_ok());
+        }
     }
 
     #[test]

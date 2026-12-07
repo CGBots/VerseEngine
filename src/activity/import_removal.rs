@@ -57,6 +57,9 @@ pub struct RemovalInfo {
     /// Dont en voyage (voyage annulé).
     pub travelling: usize,
     pub items: Vec<PlacedItemInfo>,
+    /// Mode `Edit` : joueurs en route sur une route supprimée, ramenés au lieu (gardé) d'où ils
+    /// sont partis, ou à défaut à leur destination ; pas besoin de lieu de départ pour eux.
+    pub returned: usize,
 }
 
 impl RemovalInfo {
@@ -148,6 +151,16 @@ pub fn affected_groups<'a>(groups: &'a [TravelGroup], mode: ImportMode, places: 
         .collect()
 }
 
+/// Mode `Edit` : lieu gardé où ramener un groupe en route sur une route supprimée (MAP_EDIT_SPEC.md) :
+/// le lieu d'où il est parti, sinon sa destination ; `None` s'ils sont tous deux supprimés, ou si
+/// le groupe est dans un lieu (supprimé) : il ira au lieu de départ choisi par l'admin.
+pub fn return_place(group: &TravelGroup, removed_places: &HashSet<u64>) -> Option<u64> {
+    if group.actual_space_type != SpaceType::Road {
+        return None;
+    }
+    [group.source_id, group.destination_id].into_iter().flatten().find(|p| !removed_places.contains(p))
+}
+
 /// Le groupe arrive au lieu de départ ; son voyage éventuel est annulé.
 pub fn relocate(group: &TravelGroup, start: &Place) -> TravelGroup {
     TravelGroup {
@@ -186,6 +199,8 @@ pub struct Removal {
     pub groups: Vec<TravelGroup>,
     pub tools: Vec<Tool>,
     pub info: RemovalInfo,
+    /// Mode `Edit` : groupes ramenés à un lieu gardé (identifiant du groupe → lieu).
+    pub returns: HashMap<ObjectId, Place>,
 }
 
 pub async fn load_removal(universe_id: ObjectId, mode: ImportMode, plan: &ImportPlan) -> mongodb::error::Result<Removal> {
@@ -195,9 +210,18 @@ pub async fn load_removal(universe_id: ObjectId, mode: ImportMode, plan: &Import
     let all_roads: Vec<Road> = crate::database::road::get_roads_by_universe(universe_id).await?.try_collect().await?;
     let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
     let groups: Vec<TravelGroup> = db.collection::<TravelGroup>(TRAVELS_COLLECTION_NAME).find(doc! {"universe_id": universe_id}).await?.try_collect().await?;
-    let places: Vec<Place> = all_places.into_iter().filter(|p| place_ids.contains(&p.category_id)).collect();
+    let (places, kept_places): (Vec<Place>, Vec<Place>) = all_places.into_iter().partition(|p| place_ids.contains(&p.category_id));
     let roads: Vec<Road> = all_roads.into_iter().filter(|r| road_ids.contains(&r.channel_id)).collect();
     let affected: Vec<TravelGroup> = affected_groups(&groups, mode, &place_ids, &road_ids).into_iter().cloned().collect();
+    let mut returns = HashMap::new();
+    if mode == ImportMode::Edit {
+        let kept: HashMap<u64, &Place> = kept_places.iter().map(|p| (p.category_id, p)).collect();
+        for g in &affected {
+            if let Some(p) = return_place(g, &place_ids).and_then(|c| kept.get(&c)) {
+                returns.insert(g._id, (*p).clone());
+            }
+        }
+    }
 
     let cats: Vec<i64> = place_ids.iter().map(|&c| c as i64).collect();
     let tools: Vec<Tool> = if cats.is_empty() {
@@ -222,12 +246,14 @@ pub async fn load_removal(universe_id: ObjectId, mode: ImportMode, plan: &Import
         };
         items.push(PlacedItemInfo { tool_id: t._id.unwrap_or_default(), name: t.name.clone(), place_name: names.get(&t.category_id).cloned().unwrap_or_default(), owner, content });
     }
+    let to_start = || affected.iter().filter(|g| !returns.contains_key(&g._id));
     let info = RemovalInfo {
-        characters: affected.iter().map(|g| g.members.len()).sum(),
-        travelling: affected.iter().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| g.members.len()).sum(),
+        characters: to_start().map(|g| g.members.len()).sum(),
+        travelling: to_start().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| g.members.len()).sum(),
         items,
+        returned: affected.iter().filter(|g| returns.contains_key(&g._id)).map(|g| g.members.len()).sum(),
     };
-    Ok(Removal { places, roads, groups: affected, tools, info })
+    Ok(Removal { places, roads, groups: affected, tools, info, returns })
 }
 
 // ---------------------------------------------------------------------------
@@ -245,9 +271,9 @@ pub async fn apply_in_session(
     channels_of_places: &[u64],
 ) -> mongodb::error::Result<()> {
     let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
-    if let Some(start) = start {
-        for g in &removal.groups {
-            relocate(g, start).upsert_with_session(session).await?;
+    for g in &removal.groups {
+        if let Some(target) = removal.returns.get(&g._id).or(start) {
+            relocate(g, target).upsert_with_session(session).await?;
         }
     }
     for tool in &removal.tools {
@@ -270,6 +296,13 @@ pub async fn apply_in_session(
     let road_ids: Vec<u64> = removal.roads.iter().map(|r| r.channel_id).collect();
     if !place_ids.is_empty() {
         db.collection::<mongodb::bson::Document>(PLACES_COLLECTION_NAME)
+            .delete_many(doc! {"universe_id": universe_id, "category_id": {"$in": as_str(&place_ids)}})
+            .session(&mut *session)
+            .await?;
+        // Propriétés des lieux supprimés (même transaction ; leurs salons partent avec le lieu).
+        crate::database::properties::delete_places_with_session(session, universe_id, &as_str(&place_ids)).await?;
+        // Adminshops des lieux supprimés (même transaction).
+        db.collection::<mongodb::bson::Document>(crate::database::db_namespace::ADMIN_SHOPS_COLLECTION_NAME)
             .delete_many(doc! {"universe_id": universe_id, "category_id": {"$in": as_str(&place_ids)}})
             .session(&mut *session)
             .await?;
@@ -327,10 +360,10 @@ pub struct DiscordLeftovers {
 /// Rôle du lieu de départ aux joueurs déplacés, puis suppression des salons, catégories et
 /// rôles des lieux et routes supprimés. Un objet déjà absent compte comme supprimé.
 pub async fn apply_on_discord(http: &std::sync::Arc<Http>, removal: &Removal, start: Option<&Place>, place_channels: &[u64], on_step: &(dyn Fn() + Sync)) -> DiscordLeftovers {
-    if let Some(start) = start {
-        for g in &removal.groups {
+    for g in &removal.groups {
+        if let Some(target) = removal.returns.get(&g._id).or(start) {
             for &user in &g.members {
-                crate::travel::logic::manage_roles(http.clone(), start.server_id, user, Some(start.role), None).await;
+                crate::travel::logic::manage_roles(http.clone(), target.server_id, user, Some(target.role), None).await;
             }
         }
     }
@@ -382,6 +415,15 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_sends_travellers_back_to_a_kept_place() {
+        let removed: HashSet<u64> = [1].into_iter().collect();
+        assert_eq!(return_place(&group(SpaceType::Road, 50, Some(2), Some(3), &[12]), &removed), Some(2), "back where it left");
+        assert_eq!(return_place(&group(SpaceType::Road, 50, Some(1), Some(3), &[12]), &removed), Some(3), "source removed: destination");
+        assert_eq!(return_place(&group(SpaceType::Road, 50, Some(1), Some(1), &[12]), &removed), None);
+        assert_eq!(return_place(&group(SpaceType::Place, 1, None, None, &[10]), &removed), None, "in a removed place: start place");
+    }
+
+    #[test]
     fn a_relocated_group_is_at_the_start_place_and_no_longer_travels() {
         let mut g = group(SpaceType::Road, 50, Some(2), Some(3), &[12, 13]);
         g.is_in_move = true;
@@ -399,7 +441,7 @@ mod tests {
     fn plan_with(burgs: &[u64]) -> ImportPlan {
         use crate::activity::map::import_plan::{PlaceAction, PlannedPlace};
         ImportPlan {
-            places: burgs.iter().map(|&b| PlannedPlace { burg_id: b, name: format!("B{b}"), x: 0.0, y: 0.0, capital: false, action: PlaceAction::Create, server: 0 }).collect(),
+            places: burgs.iter().map(|&b| PlannedPlace { burg_id: b, name: format!("B{b}"), x: 0.0, y: 0.0, capital: false, action: PlaceAction::Create, server: 0, renamed_from: None }).collect(),
             roads: vec![], remove_places: vec![1], remove_roads: vec![], servers: vec![], cut_roads: 0, isolated: vec![],
         }
     }
@@ -410,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_start_place_from_the_new_map_is_required_when_characters_move() {
-        let info = RemovalInfo { characters: 2, travelling: 0, items: vec![] };
+        let info = RemovalInfo { characters: 2, travelling: 0, items: vec![], returned: 0 };
         let plan = plan_with(&[5, 6]);
         assert_eq!(validate_choices(&info, &RemovalChoices::default(), &plan), Err("activity__import_start_place_required"));
         let bad = RemovalChoices { start_burg: Some(99), ..Default::default() };
@@ -424,7 +466,7 @@ mod tests {
     #[test]
     fn unowned_items_must_be_confirmed_and_can_only_be_destroyed() {
         let unowned = item(None);
-        let info = RemovalInfo { characters: 0, travelling: 0, items: vec![item(Some("Aria")), unowned.clone()] };
+        let info = RemovalInfo { characters: 0, travelling: 0, items: vec![item(Some("Aria")), unowned.clone()], returned: 0 };
         let plan = plan_with(&[5]);
         assert_eq!(validate_choices(&info, &RemovalChoices::default(), &plan), Err("activity__import_confirm_unowned"));
         let confirmed = RemovalChoices { confirm_destroy_unowned: true, ..Default::default() };
@@ -437,7 +479,7 @@ mod tests {
     fn owned_items_are_returned_unless_the_admin_destroys_them() {
         let tool = |owner: Option<ObjectId>| Tool {
             _id: Some(ObjectId::new()), universe_id: ObjectId::new(), server_id: 1, owner_id: owner, category_id: 1, channel_id: 2, area_id: None,
-            original_item: ObjectId::new(), name: "Coffre".into(), chained: None, inventory_id: None, inventory_size: 3,
+            original_item: ObjectId::new(), name: "Coffre".into(), chained: None, inventory_id: None, inventory_size: 3, protected: false,
         };
         let owned = tool(Some(ObjectId::new()));
         assert_eq!(item_action(&owned, &RemovalChoices::default()), ItemAction::Return);

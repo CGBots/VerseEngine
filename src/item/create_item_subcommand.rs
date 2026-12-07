@@ -26,6 +26,7 @@ pub async fn create(
     image: Option<Attachment>,
     item_description: Option<String>,
     secret_informations: Option<String>,
+    value: Option<u64>,
 ) -> Result<(), Error> {
     if !VALID_NAME_RE.is_match(&name) {
         let mut args = FluentArgs::new();
@@ -76,10 +77,18 @@ pub async fn create(
             image: url.clone(),
             inventory_size: inventory_size.unwrap_or(0),
             effects_raw,
+            value: value.unwrap_or(0),
         };
+        if fields.value > crate::item::service::MAX_ITEM_VALUE {
+            let _ = reply(ctx, Err("item_value__invalid".into())).await;
+            return Ok(());
+        }
         match create_item(ctx.serenity_context(), universe_id, &name, fields, into_wiki, ctx.locale().unwrap_or("fr")).await {
-            Ok((_, embed)) => {
+            Ok((item, embed)) => {
                 ctx.send(CreateReply::default().embed(embed)).await?;
+                if item.value > 0 && crate::shop::service::currency_of(universe_id).await?.is_none() {
+                    let _ = reply_with_args_and_ephemeral(ctx, Ok("shop__no_currency_warning"), None, true).await;
+                }
             }
             Err(e) if matches!(e.to_string().as_str(), "create_item__db_error" | "create_item__already_exists") => {
                 let _ = reply(ctx, Err(e)).await;
@@ -215,7 +224,7 @@ pub async fn approve_item(ctx: SerenityContext, component_interaction: Component
         .map(|f| f.value.clone()).unwrap_or_default();
 
     let effects = if !effects_raw.is_empty() {
-        EffectParser::parse(&effects_raw, server.universe_id, server.universe_id).await.map_err(|e| Error::from(e))?
+        EffectParser::parse(&effects_raw, server.universe_id, server.universe_id).await.map_err(|e| Error::from(e.to_string()))?
     } else {
         vec![]
     };
@@ -232,6 +241,8 @@ pub async fn approve_item(ctx: SerenityContext, component_interaction: Component
         secret_informations,
         inventory_id: None,
         inventory_size,
+        // Objet proposé par un joueur : la valeur reste à l'admin (`/adminshop value`).
+        value: 0,
     };
 
     item.save().await?;

@@ -50,7 +50,7 @@ export const mix = (a: Rgb, b: Rgb, t: number): Rgb => [a[0] + (b[0] - a[0]) * t
  * Mer d'Azgaar : bandes de plus en plus sombres en s'éloignant de la côte. `d` : distance à la
  * terre, en cases de la grille de surface (une case ≈ une demi-cellule d'Azgaar).
  */
-const OCEAN_BANDS: [number, Rgb][] = [
+export const OCEAN_BANDS: [number, Rgb][] = [
   [2, [163, 190, 225]],
   [5, [147, 175, 216]],
   [10, [129, 158, 205]],
@@ -89,22 +89,31 @@ export function distanceToLand(isLand: (k: number) => boolean, cols: number, row
   for (let k = 0; k < d.length; k++) d[k] /= 3;
   return d;
 }
-/** Couleur du large, aussi autour de la carte (marges), avec ou sans l'aspect parchemin. */
-export function seaCss(paper: boolean): string {
-  const c = paper ? parchment(oceanColor(Infinity)) : oceanColor(Infinity);
-  return `rgb(${c.map((v) => Math.round(v)).join(',')})`;
-}
 export const LAKE: Rgb = [150, 185, 235];
 export const COAST: Rgb = [46, 62, 80];
 const HIDDEN: Rgb = [143, 152, 164];
-const PAPER: Rgb = [233, 216, 178];
 export const WHITE: Rgb = [255, 255, 255];
 
-/** Aspect parchemin : couleurs ramenées vers un sépia sur papier. */
-export function parchment(c: Rgb): Rgb {
-  const l = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-  const sepia: Rgb = [Math.min(255, l * 1.07 + 30), Math.min(255, l * 0.95 + 20), Math.min(255, l * 0.72 + 8)];
-  return mix(mix(c, sepia, 0.6), PAPER, 0.18);
+/**
+ * Couleurs du rendu selon le style de carte choisi (`map/themePalette.ts` les tire des styles
+ * d'Azgaar) : mer selon la distance à la côte, lacs, trait de côte, et teinte des terres (biomes
+ * posés sur la couleur des terres du style).
+ */
+export interface Palette {
+  ocean: (d: number) => Rgb;
+  lake: Rgb;
+  coast: Rgb;
+  land: (c: Rgb) => Rgb;
+  /** Hors de la zone importée (cases cachées) ; gris neutre par défaut. */
+  hidden?: Rgb;
+}
+/** Style « default » d'Azgaar : couleurs historiques du rendu. */
+export const DEFAULT_PALETTE: Palette = { ocean: oceanColor, lake: LAKE, coast: COAST, land: (c) => c };
+
+/** Couleur du large, aussi autour de la carte (marges). */
+export function seaCss(palette: Palette = DEFAULT_PALETTE): string {
+  const c = palette.ocean(Infinity);
+  return `rgb(${c.map((v) => Math.round(v)).join(',')})`;
 }
 
 /** Hauteur 0–1 interpolée (coordonnées en cellules, centre de cellule à `+0,5`). */
@@ -147,13 +156,17 @@ export interface Raster {
 export interface StyleOptions {
   /** Couleurs et frontières des États (si la carte en a). */
   states: boolean;
-  parchment: boolean;
+  /** Couleurs du style de carte (défaut : style « default »). */
+  palette?: Palette;
   /** Terres peintes comme la mer côtière : les contours vectoriels (`style.vector`) dessinent
    *  les terres par-dessus, sans double côte. */
   landAsSea?: boolean;
   /** Mer d'une seule couleur (la plus profonde) : les bandes sont dessinées en vecteurs
    *  (`seaLayers`) par-dessus, sans escaliers dessous. */
   flatSea?: boolean;
+  /** Cases cachées peintes comme la mer : la partie cachée est dessinée en vecteurs
+   *  (`vector.hidden`, bords lissés) par-dessus, sans cases en escalier dessous. */
+  hiddenAsSea?: boolean;
 }
 
 /** Nature d'une case : eau, terre, inconnue (sous le brouillard). */
@@ -239,6 +252,7 @@ export function stateField(kind: Uint8Array, state: Uint8Array, cols: number, ro
 
 function paint(cells: Cells, factor: number, opts: StyleOptions): Raster {
   const { cols, rows } = cells;
+  const pal = opts.palette ?? DEFAULT_PALETTE;
   const field = landField(cells.kind, cols, rows);
   const sf = cells.state ? stateField(cells.kind, cells.state, cols, rows) : null;
   const f = Math.max(1, Math.round(factor));
@@ -294,7 +308,7 @@ function paint(cells: Cells, factor: number, opts: StyleOptions): Raster {
       kind[o] = k;
       state[o] = st;
       // Mer (pas un lac) : la couleur suit la distance interpolée.
-      const band = deep > total / 2 ? oceanColor(depth / deep) : null;
+      const band = deep > total / 2 ? pal.ocean(depth / deep) : null;
       color[o * 3] = band ? band[0] : r / total;
       color[o * 3 + 1] = band ? band[1] : g / total;
       color[o * 3 + 2] = band ? band[2] : b / total;
@@ -313,7 +327,7 @@ function paint(cells: Cells, factor: number, opts: StyleOptions): Raster {
       const coast = kind[o] === WATER && (near.some((i) => i >= 0 && kind[i] === LANDK) || (line > 1 && [
         X >= line ? o - line : -1, X < W - line ? o + line : -1, Y >= line ? o - line * W : -1, Y < H - line ? o + line * W : -1,
       ].some((i) => i >= 0 && kind[i] === LANDK)));
-      if (coast) c = mix(c, COAST, 0.55);
+      if (coast) c = mix(c, pal.coast, 0.55);
       else if (borders && kind[o] === LANDK) {
         const other = near.find((i) => i >= 0 && kind[i] === LANDK && state[i] !== state[o]);
         // Frontière : un pixel, à la couleur assombrie de l'État (ou du voisin pour les neutres).
@@ -322,7 +336,7 @@ function paint(cells: Cells, factor: number, opts: StyleOptions): Raster {
           c = mix(c, scale(edge, 0.45), 0.7);
         }
       }
-      put(data, o, opts.parchment ? parchment(c) : c);
+      put(data, o, c);
     }
   }
   return { width: W, height: H, data };
@@ -337,6 +351,7 @@ export function upscaleFactor(cols: number): number {
 export function styleRaster(style: MapStyleView, terrain: Heightmap | null, opts: StyleOptions, factor = 1): Raster {
   const { cols, rows } = style;
   const n = cols * rows;
+  const pal = opts.palette ?? DEFAULT_PALETTE;
   const surface = decodeRuns(style.surface, n, SURFACE_HIDDEN);
   const states = opts.states && style.states ? decodeRuns(style.states, n) : null;
   const biomes = style.biome_colors.map(hexRgb);
@@ -348,18 +363,21 @@ export function styleRaster(style: MapStyleView, terrain: Heightmap | null, opts
       const k = r * cols + c;
       const v = surface[k];
       let color: Rgb;
-      if (v === SURFACE_HIDDEN) {
-        color = HIDDEN;
+      if (v === SURFACE_HIDDEN && opts.hiddenAsSea) {
+        color = pal.ocean(Infinity);
+        cells.kind[k] = WATER;
+      } else if (v === SURFACE_HIDDEN) {
+        color = pal.hidden ?? HIDDEN;
         cells.kind[k] = UNKNOWN;
       } else if (opts.landAsSea && v < SURFACE_OCEAN) {
-        color = oceanColor(0);
+        color = pal.ocean(0);
         cells.kind[k] = WATER;
       } else if (v >= SURFACE_OCEAN) {
-        color = v === SURFACE_LAKE ? LAKE : opts.flatSea ? oceanColor(Infinity) : oceanColor(depth[k]);
+        color = v === SURFACE_LAKE ? pal.lake : opts.flatSea ? pal.ocean(Infinity) : pal.ocean(depth[k]);
         if (v === SURFACE_LAKE) depth[k] = NaN;
         cells.kind[k] = WATER;
       } else {
-        color = biomes[v] ?? biomes[4] ?? [200, 214, 143];
+        color = pal.land(biomes[v] ?? biomes[4] ?? [200, 214, 143]);
         if (states) {
           // Carte politique d'Azgaar : couleur de l'État sur un fond de biomes pâli.
           color = mix(color, WHITE, 0.35);
@@ -381,8 +399,9 @@ export function styleRaster(style: MapStyleView, terrain: Heightmap | null, opts
  * relief généré par le client (une colline par lieu) est adouci : ombrage et altitude réduits,
  * sinon chaque lieu serait un pic enneigé.
  */
-export function reliefRaster(hm: Heightmap, opts: Pick<StyleOptions, 'parchment'> & { soft?: boolean }, factor = 1): Raster {
+export function reliefRaster(hm: Heightmap, opts: Pick<StyleOptions, 'palette'> & { soft?: boolean }, factor = 1): Raster {
   const relief = opts.soft ? 0.5 : 1;
+  const pal = opts.palette ?? DEFAULT_PALETTE;
   const { cols, rows } = hm;
   const sea = LAND * 255;
   const n = cols * rows;
@@ -396,13 +415,13 @@ export function reliefRaster(hm: Heightmap, opts: Pick<StyleOptions, 'parchment'
       // Distance à la côte rapportée à une grille de surface Azgaar (≈ 270 cases de large).
       depth[k] *= 270 / Math.max(1, cols);
       const v = LAND + (h / 255 - LAND) * relief;
-      const color = land ? scale(biomeColor(v), hillshade(hm, (c + 0.5) / cols, (r + 0.5) / rows, relief * 0.6)) : oceanColor(depth[k]);
+      const color = land ? scale(pal.land(biomeColor(v)), hillshade(hm, (c + 0.5) / cols, (r + 0.5) / rows, relief * 0.6)) : pal.ocean(depth[k]);
       cells.kind[k] = land ? LANDK : WATER;
       cells.color.set(color, k * 3);
     }
   }
   cells.depth = depth;
-  return paint(cells, factor, { states: false, parchment: opts.parchment });
+  return paint(cells, factor, { states: false, palette: pal });
 }
 
 function scale(c: Rgb, f: number): Rgb {
@@ -529,21 +548,22 @@ export function declutterLabels(candidates: LabelCandidate[]): Set<string> {
  * 2 cases de la terre, de la plus large à la plus étroite, aux couleurs d'Azgaar. Les cases
  * cachées (brouillard, hors zone) n'entrent dans aucune bande.
  */
-export function seaLayers(style: MapStyleView, width: number, height: number, paper: boolean): { d: string; fill: string }[] {
+export function seaLayers(style: MapStyleView, width: number, height: number, palette: Palette = DEFAULT_PALETTE): { d: string; fill: string }[] {
   const { cols, rows } = style;
   const n = cols * rows;
   const surface = decodeRuns(style.surface, n, SURFACE_HIDDEN);
   const depth = distanceToLand((k) => surface[k] < SURFACE_OCEAN, cols, rows);
   const field = new Float32Array(n);
   for (let k = 0; k < n; k++) field[k] = surface[k] === SURFACE_HIDDEN ? -1e9 : -depth[k];
-  const bands = OCEAN_BANDS.filter(([max]) => Number.isFinite(max)).reverse();
-  const color = (c: Rgb) => {
-    const v = paper ? parchment(c) : c;
-    return `rgb(${Math.round(v[0])} ${Math.round(v[1])} ${Math.round(v[2])})`;
-  };
+  // Une bande par seuil de profondeur dont la couleur diffère du large (mer unie : aucune).
+  const deep = palette.ocean(Infinity);
+  const same = (a: Rgb, b: Rgb) => a.every((v, i) => Math.abs(v - b[i]) < 0.5);
+  const bands = OCEAN_BANDS.filter(([max]) => Number.isFinite(max) && !same(palette.ocean(max), deep)).reverse();
+  if (!bands.length) return [];
+  const color = (v: Rgb) => `rgb(${Math.round(v[0])} ${Math.round(v[1])} ${Math.round(v[2])})`;
   return isoBands(field, cols, rows, bands.map(([max]) => -max), width, height).map((b) => ({
     d: b.d,
-    fill: color(bands.find(([max]) => -max === b.level)![1]),
+    fill: color(palette.ocean(-b.level)),
   }));
 }
 

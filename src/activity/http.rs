@@ -129,8 +129,10 @@ pub fn router(state: AppState) -> Router {
         .route("/map", get(map))
         .route("/map/background", get(map_background))
         .route("/me/travel", get(me_travel))
+        .route("/me/channel", get(me_channel))
         .route("/me/travel/start", post(travel_start))
         .route("/me/travel/stop", post(travel_stop))
+        .route("/travel/places", get(travel_places))
         .route("/me/travel/join", post(travel_join))
         .route("/me/travel/leave", post(travel_leave))
         .route("/me/travel/invite", post(travel_invite))
@@ -139,6 +141,9 @@ pub fn router(state: AppState) -> Router {
         .route("/me/inventory", get(me_inventory))
         .route("/me/recipes", get(me_recipes))
         .route("/me/inventory/use", post(inventory_use))
+        .route("/me/inventory/apply", post(inventory_apply))
+        .route("/me/item-targets", get(item_targets))
+        .route("/me/salons", get(my_salons))
         .route("/me/craft", get(me_craft))
         .route("/me/craft/start", post(craft_start))
         .route("/me/craft/stop", post(craft_stop))
@@ -157,11 +162,24 @@ pub fn router(state: AppState) -> Router {
         .merge(admin)
         .merge(crate::activity::import_exec::routes())
         .merge(crate::activity::render_refresh::routes())
+        .merge(crate::activity::universe_settings::routes())
         .merge(crate::activity::map_source::routes())
+        .merge(crate::activity::map_edit::routes())
         .merge(music)
         .merge(crate::activity::admin_panel::routes())
+        .merge(crate::activity::audit_api::routes())
+        .merge(crate::activity::dashboard_api::routes())
+        .merge(crate::activity::away::routes())
         .merge(crate::activity::place_admin::routes())
+        .merge(crate::activity::road_admin::routes())
         .merge(crate::activity::spectator::routes())
+        .merge(crate::activity::trade_api::routes())
+        .merge(crate::activity::theft_api::routes())
+        .merge(crate::activity::shop_api::routes())
+        .merge(crate::activity::shuttle_api::routes())
+        .merge(crate::activity::property_api::routes())
+        .merge(crate::activity::stats_api::routes())
+        .merge(crate::activity::client_errors::routes())
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .merge(upload.layer(RequestBodyLimitLayer::new(crate::activity::admin_import::MAX_MAP_BYTES)))
         .merge(music_upload.layer(RequestBodyLimitLayer::new(crate::activity::music_api::MAX_UPLOAD_BODY)));
@@ -233,12 +251,53 @@ pub fn normalize_locale(locale: Option<&str>) -> &'static str {
 
 fn map_discord(e: DiscordError) -> ApiError {
     match e {
-        DiscordError::Rejected => ApiError::unauthorized(),
+        DiscordError::Rejected => {
+            tracing::warn!("activity: code ou jeton refusé par Discord");
+            ApiError::unauthorized()
+        }
         DiscordError::Upstream(msg) => {
             tracing::warn!(%msg, "activity: erreur Discord");
             ApiError::upstream()
         }
     }
+}
+
+/// Droits d'un membre du serveur, lus par le bot ; refusé s'il n'en est plus membre.
+async fn member_access(state: &AppState, guild_id: u64, user_id: u64, server: Option<&crate::database::server::Server>) -> ApiResult<AccessLevel> {
+    let member = state.discord.member(guild_id, user_id).await.map_err(map_discord)?.ok_or_else(|| ApiError::forbidden("activity__not_a_member"))?;
+    Ok(compute_access(&AccessInput {
+        user_id,
+        guild_owner_id: member.guild_owner_id,
+        member_roles: &member.roles,
+        guild_roles: &member.guild_roles,
+        guild_id,
+        admin_role_id: server.and_then(|s| s.admin_role_id).map(|i| i.id),
+        moderator_role_id: server.and_then(|s| s.moderator_role_id).map(|i| i.id),
+    }))
+}
+
+/// Garde la session en base (rien en test, sans bot).
+async fn keep_session(state: &AppState, token: &str, s: &Session) -> mongodb::error::Result<()> {
+    if state.bot_http.is_none() {
+        return Ok(());
+    }
+    crate::database::activity_sessions::save(token, s).await
+}
+
+/// Session d'un joueur toujours connecté et bientôt expirée : présence dans l'activité et droits
+/// revérifiés auprès de Discord, puis prolongée. `None` : elle expirera.
+async fn extend_session(state: &AppState, token: &str, s: &Session) -> Option<Session> {
+    let instance = state.discord.activity_instance(&s.instance_id).await.ok()?;
+    if !instance.users.contains(&s.user_id) || instance.location.as_ref().and_then(|l| l.guild_id) != Some(s.guild_id) {
+        return None;
+    }
+    let server = crate::database::server::get_server_by_id(s.guild_id).await.ok()?;
+    let access = member_access(state, s.guild_id, s.user_id, server.as_ref()).await.ok()?;
+    let extended = state.sessions.extend(token, access)?;
+    if let Err(e) = keep_session(state, token, &extended).await {
+        tracing::warn!(error = %e, "activity: session non gardée en base");
+    }
+    Some(extended)
 }
 
 async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>) -> ApiResult<Response> {
@@ -280,16 +339,7 @@ async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenReques
         None => None,
     };
     // 5. Appartenance et droits, lus par le bot.
-    let member = state.discord.member(guild_id, user.id).await.map_err(map_discord)?.ok_or_else(|| ApiError::forbidden("activity__not_a_member"))?;
-    let access = compute_access(&AccessInput {
-        user_id: user.id,
-        guild_owner_id: member.guild_owner_id,
-        member_roles: &member.roles,
-        guild_roles: &member.guild_roles,
-        guild_id,
-        admin_role_id: server.as_ref().and_then(|s| s.admin_role_id).map(|i| i.id),
-        moderator_role_id: server.as_ref().and_then(|s| s.moderator_role_id).map(|i| i.id),
-    });
+    let access = member_access(&state, guild_id, user.id, server.as_ref()).await?;
     if universe.is_none() && access < AccessLevel::Admin {
         return Err(ApiError::not_found("activity__server_not_linked"));
     }
@@ -304,6 +354,12 @@ async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenReques
         access,
         expires_at: std::time::Instant::now(),
     });
+    // Gardée en base : un redémarrage du bot ne déconnecte pas le joueur.
+    if let Some(s) = state.sessions.get(&session_token) {
+        if let Err(e) = keep_session(&state, &session_token, &s).await {
+            tracing::warn!(error = %e, "activity: session non gardée en base");
+        }
+    }
     tracing::info!(user = user.id, guild = guild_id, ?access, "activity: session ouverte");
     // I1 : import et génération réservés au créateur de l'univers et aux administrateurs.
     let can_import = crate::activity::admin_import::may_import(access, universe.as_ref(), user.id);
@@ -387,7 +443,11 @@ async fn me_character(State(state): State<AppState>, Authed(s): Authed) -> ApiRe
     use crate::database::characters::get_character_by_user_id;
     let character = get_character_by_user_id(s.universe()?, s.user_id).await?.ok_or_else(|| ApiError::not_found("activity__no_character"))?;
     let universe = crate::database::universe::get_universe_by_id(s.universe()?).await?.ok_or_else(|| ApiError::not_found("activity__universe_not_found"))?;
-    let universe_stats: Vec<Stat> = universe.get_stats().await?.try_collect().await?;
+    let all_stats: Vec<Stat> = universe.get_stats().await?.try_collect().await?;
+    let hidden: Vec<(mongodb::bson::oid::ObjectId, String)> = all_stats.iter().filter(|st| st.hidden).map(|st| (st._id, st.name.clone())).collect();
+    // Cachée ou non, la vitesse sert au calcul des temps de trajet (pas affichée si cachée).
+    let speed_stat = all_stats.iter().find(|st| st.name == SPEED_STAT && st.hidden).cloned();
+    let universe_stats = crate::database::stats::visible(all_stats);
     let group = character.clone().get_player_move().await?;
 
     // Statistiques résolues avec la même fonction que le bot (`Stat::resolve`).
@@ -395,25 +455,35 @@ async fn me_character(State(state): State<AppState>, Authed(s): Authed) -> ApiRe
     let resolved = join_all(universe_stats.iter().map(|st| {
         let st = st.clone();
         async move {
-            let r = st.clone().resolve(space_id, s.user_id).await.ok().map(|(v, _)| v);
+            let r = st.clone().resolve_detailed(space_id, s.user_id).await.ok();
             (st, r)
         }
     }))
     .await;
-    let mut speed = None;
+    let mut speed = match speed_stat {
+        Some(st) => st.resolve(space_id, s.user_id).await.ok().map(|(v, _)| v.as_f64()),
+        None => None,
+    };
     let stats = resolved
         .into_iter()
-        .filter_map(|(st, v)| {
-            let v = v?;
-            if st.name == SPEED_STAT { speed = Some(v.as_f64()); }
-            Some(StatDto { id: st._id.to_hex(), name: st.name.clone(), value: stat_value_json(&v) })
+        .filter_map(|(st, r)| {
+            let r = r?;
+            if st.name == SPEED_STAT { speed = Some(r.value.as_f64()); }
+            Some(StatDto {
+                id: st._id.to_hex(),
+                name: st.name.clone(),
+                value: stat_value_json(&r.value),
+                base: stat_value_json(&r.base),
+                effects: r.modifiers.iter().map(|m| StatusDto::from_modifier(&st.name, m)).collect(),
+            })
         })
         .collect();
 
     let statuses = character
         .stats
         .iter()
-        .flat_map(|st| st.modifiers.iter().filter(|m| m.is_active()).map(move |m| StatusDto::from_modifier(&st.name, m)))
+        .filter(|st| !hidden.iter().any(|(id, name)| *id == st._id || *name == st.name))
+        .flat_map(|st| st.modifiers.iter().filter(|m| m.is_active() && !hidden.iter().any(|(id, _)| *id == m.stat_id)).map(move |m| StatusDto::from_modifier(&st.name, m)))
         .collect();
 
     let now = now_secs();
@@ -466,7 +536,9 @@ pub(crate) async fn group_state(universe_id: mongodb::bson::oid::ObjectId, group
             )
         }
     };
-    Ok((Some(location), Some(travel_view(g, road_distance, now)), g.members.iter().map(u64::to_string).collect()))
+    // À bord d'une navette, le groupe roule sans être « en voyage ».
+    let aboard = g.actual_space_type == SpaceType::Road && !g.is_in_move && crate::database::shuttles::ride_of_group(universe_id, g._id).await?.is_some();
+    Ok((Some(location), Some(travel_view(g, road_distance, aboard, now)), g.members.iter().map(u64::to_string).collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -698,10 +770,18 @@ struct TravelStateDto {
     destinations: Vec<DestinationDto>,
     /// Vitesse du groupe (km/h) : celle du membre le plus lent, effets compris.
     group_speed_kmh: Option<f64>,
+    /// Vitesse cachée aux joueurs : `group_speed_kmh` sert aux calculs, pas à l'affichage.
+    speed_hidden: bool,
     /// Groupes à la même position : on peut les rejoindre ou les inviter.
     nearby: Vec<NearbyGroupDto>,
     /// Invitations reçues, encore valides (« Créer un groupe » d'un autre joueur).
     invites: Vec<InviteDto>,
+    /// Personnages au même endroit (son groupe et les groupes voisins), sans le joueur, par nom.
+    present: Vec<PresentDto>,
+    /// Fin du délai après une tentative de voyage sans chemin (secondes UNIX), s'il court.
+    attempt_cooldown_until: Option<u64>,
+    /// Moment où le joueur a découvert toute la carte disponible (brouillard), s'il l'a fait.
+    map_completed_at: Option<u64>,
     /// Clé Fluent du résultat de l'action (réponses des POST uniquement).
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'static str>,
@@ -712,6 +792,14 @@ struct TravelStateDto {
 struct MemberDto {
     user_id: String,
     name: String,
+}
+
+#[derive(Serialize)]
+struct PresentDto {
+    user_id: String,
+    name: String,
+    /// Avatar Discord, s'il en a un.
+    avatar: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -750,7 +838,7 @@ async fn character_name(universe_id: mongodb::bson::oid::ObjectId, user_id: u64)
     Ok(crate::database::characters::get_character_by_user_id(universe_id, user_id).await?.map(|c| c.name).unwrap_or_else(|| format!("<@{user_id}>")))
 }
 
-async fn travel_state(s: &Session, result: Option<&'static str>) -> ApiResult<Json<TravelStateDto>> {
+async fn travel_state(state: &AppState, s: &Session, result: Option<&'static str>) -> ApiResult<Json<TravelStateDto>> {
     let now = now_secs();
     let universe_id = s.universe()?;
     let group = get_group_of_user(universe_id, s.user_id).await?;
@@ -770,12 +858,32 @@ async fn travel_state(s: &Session, result: Option<&'static str>) -> ApiResult<Js
             nearby.push(NearbyGroupDto { leader_id: g.members[0].to_string(), members, moving: g.is_in_move });
         }
     }
+    let mut people: Vec<(u64, String)> = Vec::new();
+    for (m, name) in group.iter().flat_map(|g| g.members.iter()).zip(group_names.iter()) {
+        people.push((*m, name.clone()));
+    }
+    for g in &nearby {
+        for m in &g.members {
+            if let Ok(id) = m.user_id.parse() {
+                people.push((id, m.name.clone()));
+            }
+        }
+    }
+    let present = present_people(people, s.user_id);
+    let http = state.bot_http.clone();
+    let avatars = join_all(present.iter().map(|(id, _)| {
+        let http = http.clone();
+        async move { match http { Some(h) => crate::activity::avatars::avatar_of(&h, *id).await, None => None } }
+    }))
+    .await;
+    let present = present.into_iter().zip(avatars).map(|((id, name), avatar)| PresentDto { user_id: id.to_string(), name, avatar }).collect();
     // En route, la vitesse de l'étape en cours ; sinon, celle qu'aurait le groupe en partant.
     let group_speed_kmh = match &group {
         Some(g) if g.is_in_move && g.modified_speed > 0.0 => Some(g.modified_speed),
         Some(g) => group_speed(universe_id, g).await?,
         None => None,
     };
+    let speed_hidden = crate::database::stats::get_stat_by_name(universe_id, SPEED_STAT).await?.is_some_and(|st| st.hidden);
     let mut invites = Vec::new();
     for i in crate::activity::group_invites::pending(universe_id, s.user_id, now) {
         invites.push(InviteDto {
@@ -793,11 +901,51 @@ async fn travel_state(s: &Session, result: Option<&'static str>) -> ApiResult<Js
             .collect(),
         None => vec![],
     };
-    Ok(Json(TravelStateDto { location, travel, group_members, group_names, destinations, group_speed_kmh, nearby, invites, result, server_time: now }))
+    let attempt_cooldown_until = crate::travel::service::attempt_cooldown(universe_id, s.user_id, now).await.map_err(|e| service_error(&e))?;
+    let map_completed_at = crate::database::known_roads::map_completed_at(universe_id, s.user_id).await?;
+    Ok(Json(TravelStateDto { location, travel, group_members, group_names, destinations, group_speed_kmh, speed_hidden, nearby, invites, present, attempt_cooldown_until, map_completed_at, result, server_time: now }))
 }
 
-async fn me_travel(Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
-    travel_state(&s, None).await
+/// Présents : tous sauf `me`, sans doublon, triés par nom.
+fn present_people(mut people: Vec<(u64, String)>, me: u64) -> Vec<(u64, String)> {
+    people.retain(|(id, _)| *id != me);
+    people.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+    people.dedup_by_key(|p| p.0);
+    people
+}
+
+/// Tous les lieux de l'univers (tentative de voyage : on peut viser n'importe lequel), par nom.
+async fn travel_places(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    let mut places = crate::teleport::service::all_places(s.universe()?).await?;
+    places.sort_by_key(|p| p.name.to_lowercase());
+    let list: Vec<serde_json::Value> = places.iter().map(|p| serde_json::json!({ "id": p.category_id.to_string(), "name": p.name })).collect();
+    Ok(Json(serde_json::json!({ "places": list })))
+}
+
+async fn me_travel(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
+    travel_state(&state, &s, None).await
+}
+
+/// Lien Discord du salon où se trouve le joueur : salon d'annonce du lieu (comme les messages
+/// d'arrivée), ou salon de la route. Lu au clic : la recherche du salon d'un lieu sans salon
+/// générique connu interroge Discord.
+async fn me_channel(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    let universe_id = s.universe()?;
+    let unknown = || ApiError::not_found("activity__channel_unknown");
+    let group = get_group_of_user(universe_id, s.user_id).await?.ok_or_else(unknown)?;
+    let (server_id, channel_id) = match group.actual_space_type {
+        SpaceType::Place => {
+            let place = crate::database::places::get_place_by_category_id(universe_id, group.actual_space_id).await?.ok_or_else(unknown)?;
+            let http = bot_http(&state)?;
+            let channel = crate::travel::service::place_channel(&http, &place).await.ok_or_else(unknown)?;
+            (place.server_id, channel.get())
+        }
+        SpaceType::Road => {
+            let road = crate::database::road::get_road_by_channel_id(universe_id, group.actual_space_id).await?.ok_or_else(unknown)?;
+            (road.server_id, road.channel_id)
+        }
+    };
+    Ok(Json(json!({ "url": format!("https://discord.com/channels/{server_id}/{channel_id}") })))
 }
 
 fn actor(s: &Session) -> crate::travel::service::Actor<'_> {
@@ -822,13 +970,13 @@ async fn travel_start(
     let key = crate::travel::service::start(&http, s.guild_id, actor(&s), destination_id, Announce::AtPosition)
         .await
         .map_err(|e| service_error(&e))?;
-    travel_state(&s, Some(key)).await
+    travel_state(&state, &s, Some(key)).await
 }
 
 async fn travel_stop(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let key = crate::travel::service::stop(s.guild_id, s.user_id).await.map_err(|e| service_error(&e))?;
-    travel_state(&s, Some(key)).await
+    travel_state(&state, &s, Some(key)).await
 }
 
 #[derive(Deserialize)]
@@ -850,7 +998,7 @@ async fn travel_join(
     let key = crate::travel::service::join(&http, s.guild_id, actor(&s), target_id, &fallback, Announce::AtPosition)
         .await
         .map_err(|e| service_error(&e))?;
-    travel_state(&s, Some(key)).await
+    travel_state(&state, &s, Some(key)).await
 }
 
 #[derive(Deserialize)]
@@ -872,6 +1020,13 @@ async fn travel_invite(
     if target == s.user_id {
         return Err(ApiError::new(StatusCode::CONFLICT, "travel__cannot_join_self"));
     }
+    // Pendant un échange, pas de gestion de groupe (TRADE_SPEC.md).
+    if crate::trade::service::is_trading(universe_id, s.user_id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "trade__busy"));
+    }
+    if crate::theft::service::is_stealing(universe_id, s.user_id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "theft__busy"));
+    }
     let mine = get_group_of_user(universe_id, s.user_id).await?.ok_or_else(|| ApiError::not_found("travel__character_not_found"))?;
     let theirs = get_group_of_user(universe_id, target).await?.ok_or_else(|| ApiError::not_found("travel__target_not_found"))?;
     if mine._id == theirs._id {
@@ -883,7 +1038,7 @@ async fn travel_invite(
     crate::activity::group_invites::invite(universe_id, s.user_id, target, now_secs());
     // L'invité relit son état de voyage : l'invitation apparaît dans sa fenêtre.
     state.hub.publish(crate::activity::events::Event { kind: crate::activity::events::EventKind::TravelUpdated, universe_id: Some(universe_id), users: vec![target] });
-    travel_state(&s, Some("activity__group_invite_sent")).await
+    travel_state(&state, &s, Some("activity__group_invite_sent")).await
 }
 
 #[derive(Deserialize)]
@@ -910,24 +1065,25 @@ async fn travel_invite_accept(
     let key = crate::travel::service::join(&http, s.guild_id, actor(&s), from, &fallback, Announce::AtPosition)
         .await
         .map_err(|e| service_error(&e))?;
-    travel_state(&s, Some(key)).await
+    travel_state(&state, &s, Some(key)).await
 }
 
 async fn travel_invite_decline(
+    State(state): State<AppState>,
     Authed(s): Authed,
     body: Result<Json<InviteAnswer>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
     let from = parse_snowflake(&req.from_user_id)?;
     crate::activity::group_invites::take(s.universe()?, from, s.user_id, now_secs());
-    travel_state(&s, Some("activity__group_invite_declined")).await
+    travel_state(&state, &s, Some("activity__group_invite_declined")).await
 }
 
 async fn travel_leave(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     let key = crate::travel::service::leave(&http, s.guild_id, actor(&s), Announce::AtPosition).await.map_err(|e| service_error(&e))?;
-    travel_state(&s, Some(key)).await
+    travel_state(&state, &s, Some(key)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -962,14 +1118,104 @@ async fn me_inventory(Authed(s): Authed) -> ApiResult<Json<InventoryDto>> {
     let (_, inventory) = my_inventory(&s).await?;
     let items = crate::database::items::get_items_by_universe(s.universe()?).await?;
     let universe = crate::database::universe::get_universe_by_id(s.universe()?).await?.ok_or_else(|| ApiError::not_found("activity__universe_not_found"))?;
-    let stats: Vec<Stat> = universe.get_stats().await?.try_collect().await?;
-    Ok(Json(InventoryDto { items: craft_view::inventory_cards(&inventory, &items, &stats), server_time: now_secs() }))
+    let currency = universe.currency_item_id;
+    let stats = crate::database::stats::visible(universe.get_stats().await?.try_collect().await?);
+    let purse = craft_view::purse(currency, &inventory, &items);
+    let now = now_secs();
+    let cooldowns = crate::database::item_actions::cooldowns_of(s.universe()?, s.user_id).await?;
+    let held: HashSet<mongodb::bson::oid::ObjectId> = inventory.iter().filter(|i| i.quantity > 0).map(|i| i.item_id).collect();
+    let actions = crate::database::item_actions::of_universe(s.universe()?)
+        .await?
+        .into_iter()
+        .filter(|a| held.contains(&a.item_id))
+        .map(|a| craft_view::ItemActionDto {
+            item_id: a.item_id.to_hex(),
+            cooldown_until: cooldowns.iter().find(|c| c.item_id == a.item_id).map(|c| c.until).filter(|u| *u > now),
+            consumed: a.consumed,
+            needs_salon: a.effects.iter().chain(&a.fail_effects).any(|e| e.target == crate::item::action::ActionTarget::Salon && e.level.is_none()),
+        })
+        .collect();
+    Ok(Json(InventoryDto { items: craft_view::inventory_cards(&inventory, &items, &stats), actions, purse, server_time: now }))
+}
+
+/// Salons du lieu où se trouve le joueur (choix d'un salon pour un effet `salon` sans nom) ;
+/// aucun en voyage.
+async fn my_salons(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    let position = crate::item::spot::Position::locate(s.universe()?, s.user_id, Default::default()).await.map_err(|e| service_error(&e))?;
+    let salons = match position.place() {
+        Some(p) => crate::item::spot::salons_of(p).await.map_err(|e| service_error(&e))?,
+        None => vec![],
+    };
+    Ok(Json(serde_json::json!({ "salons": salons })))
+}
+
+#[derive(Serialize)]
+struct ItemTargetDto {
+    user_id: String,
+    name: String,
+}
+
+/// Personnes au même endroit que le joueur : cibles possibles d'un objet.
+async fn item_targets(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    let targets: Vec<ItemTargetDto> = crate::item::action_service::targets_near(s.universe()?, s.user_id)
+        .await
+        .map_err(|e| service_error(&e))?
+        .into_iter()
+        .map(|(u, name)| ItemTargetDto { user_id: u.to_string(), name })
+        .collect();
+    Ok(Json(serde_json::json!({ "targets": targets })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyItemRequest {
+    item_id: String,
+    /// Personne visée ; absente : sur soi.
+    #[serde(default)]
+    target_user_id: Option<String>,
+    /// Salon choisi pour les effets `salon` sans nom.
+    #[serde(default)]
+    salon_id: Option<String>,
+}
+
+/// Utiliser un objet sur quelqu'un, sur soi ou sur le lieu (service partagé avec
+/// `/item appliquer`). Le résultat est annoncé dans le salon du lieu ou de la route.
+async fn inventory_apply(
+    State(state): State<AppState>,
+    Authed(s): Authed,
+    body: Result<Json<ApplyItemRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req = json_body(body)?;
+    let item_id = mongodb::bson::oid::ObjectId::parse_str(&req.item_id).map_err(|_| ApiError::bad_request("activity__invalid_request"))?;
+    let target = match req.target_user_id.as_deref() {
+        Some(t) => Some(t.parse::<u64>().map_err(|_| ApiError::bad_request("activity__invalid_request"))?),
+        None => None,
+    };
+    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let outcome = crate::item::action_service::use_item(s.universe()?, s.user_id, item_id, target, crate::item::spot::UseSpot { command_channel: None, salon: parse_salon(req.salon_id.as_deref())? }).await.map_err(|e| service_error(&e))?;
+    let summary = crate::item::action_service::announcement(&outcome, s.locale);
+    if let (Some(http), Some(channel)) = (state.bot_http.clone(), outcome.channel_id) {
+        let text = crate::item::action_service::announcement(&outcome, "fr");
+        tokio::spawn(async move {
+            let _ = serenity::all::ChannelId::new(channel).say(&*http, text).await;
+        });
+    }
+    let Json(inventory) = me_inventory(Authed(s)).await?;
+    Ok(Json(serde_json::json!({ "inventory": inventory, "success": outcome.success, "summary": summary })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UseItemRequest {
     item_id: String,
+    /// Salon choisi pour les effets `salon` sans nom.
+    #[serde(default)]
+    salon_id: Option<String>,
+}
+
+/// Identifiant de salon envoyé par le front (texte) ; mal formé : requête refusée.
+pub fn parse_salon(v: Option<&str>) -> ApiResult<Option<u64>> {
+    v.map(|v| v.parse::<u64>().map_err(|_| ApiError::bad_request("activity__invalid_request"))).transpose()
 }
 
 /// Consommer un objet de son inventaire (service partagé avec `/consume`) : effets appliqués
@@ -982,7 +1228,7 @@ async fn inventory_use(
     let req = json_body(body)?;
     let item_id = mongodb::bson::oid::ObjectId::parse_str(&req.item_id).map_err(|_| ApiError::bad_request("activity__invalid_request"))?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
-    let name = crate::item::service::consume_item(s.universe()?, s.user_id, item_id).await.map_err(|e| service_error(&e))?;
+    let name = crate::item::service::consume_item(s.universe()?, s.user_id, item_id, crate::item::spot::UseSpot { command_channel: None, salon: parse_salon(req.salon_id.as_deref())? }).await.map_err(|e| service_error(&e))?;
     let Json(inventory) = me_inventory(Authed(s)).await?;
     Ok(Json(serde_json::json!({ "inventory": inventory, "result": "activity__item_used", "item_name": name })))
 }
@@ -1102,20 +1348,60 @@ async fn farm_stop(State(state): State<AppState>, Authed(s): Authed) -> ApiResul
 
 pub const LOCALES: [&str; 2] = ["fr", "en-US"];
 
-static FTL_CACHE: once_cell::sync::Lazy<std::collections::HashMap<&'static str, Option<String>>> = once_cell::sync::Lazy::new(|| {
-    LOCALES.iter().map(|l| (*l, std::fs::read_to_string(format!("translations/{l}.ftl")).ok())).collect()
+/// Traductions préparées une fois au démarrage : texte, version gzip et empreinte (ETag). Le
+/// client revalide à chaque lancement (`no-cache`) et reçoit un 304 vide tant que le fichier
+/// n'a pas changé.
+pub struct Ftl {
+    pub text: String,
+    pub gzip: Vec<u8>,
+    pub etag: String,
+}
+
+impl Ftl {
+    pub fn new(text: String) -> Self {
+        use sha2::Digest;
+        use std::io::Write;
+        let digest = sha2::Sha256::digest(text.as_bytes());
+        let etag = format!("\"{}\"", digest.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>());
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let gzip = enc.write_all(text.as_bytes()).and_then(|_| enc.finish()).unwrap_or_default();
+        Ftl { text, gzip, etag }
+    }
+}
+
+static FTL_CACHE: once_cell::sync::Lazy<std::collections::HashMap<&'static str, Option<Ftl>>> = once_cell::sync::Lazy::new(|| {
+    LOCALES.iter().map(|l| (*l, std::fs::read_to_string(format!("translations/{l}.ftl")).ok().map(Ftl::new))).collect()
 });
 
-async fn i18n(axum::extract::Path(locale): axum::extract::Path<String>) -> ApiResult<Response> {
-    let content = LOCALES
+/// Réponse pour un fichier de traductions : 304 si le client a déjà cette version, sinon le
+/// texte, compressé d'avance si le client accepte gzip.
+pub fn ftl_response(ftl: &Ftl, headers: &axum::http::HeaderMap) -> Response {
+    let etag = HeaderValue::from_str(&ftl.etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+    let cache = HeaderValue::from_static("no-cache");
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == ftl.etag)) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache)]).into_response();
+    }
+    let gzip_ok = !ftl.gzip.is_empty()
+        && headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|e| e.trim().starts_with("gzip")));
+    let mut res = if gzip_ok { ftl.gzip.clone().into_response() } else { ftl.text.clone().into_response() };
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, cache);
+    h.insert(header::ETAG, etag);
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if gzip_ok {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    res
+}
+
+async fn i18n(axum::extract::Path(locale): axum::extract::Path<String>, headers: axum::http::HeaderMap) -> ApiResult<Response> {
+    let ftl = LOCALES
         .iter()
         .find(|l| **l == locale)
-        .and_then(|l| FTL_CACHE.get(l).cloned().flatten())
+        .and_then(|l| FTL_CACHE.get(l).and_then(|f| f.as_ref()))
         .ok_or_else(|| ApiError::not_found("activity__route_not_found"))?;
-    let mut res = content.into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
-    Ok(res)
+    Ok(ftl_response(ftl, &headers))
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,16 +1422,46 @@ enum ClientMessage {
     Ping,
 }
 
+/// Droits du joueur relus (cache des rôles déjà vidé) et posés sur sa session. `None` : il n'est
+/// plus membre du serveur, la session est close ; une erreur de Discord garde la session telle
+/// quelle (les routes admin revérifient chacune).
+async fn recheck_access(state: &AppState, token: &str, s: &Session) -> Option<Session> {
+    let server = crate::database::server::get_server_by_id(s.guild_id).await.ok()?;
+    match state.discord.member(s.guild_id, s.user_id).await {
+        Ok(Some(m)) => {
+            let access = crate::activity::admin_import::member_level(s.guild_id, s.user_id, &m, server.as_ref());
+            if access == s.access {
+                return Some(s.clone());
+            }
+            let updated = state.sessions.set_access(token, access)?;
+            if let Err(e) = keep_session(state, token, &updated).await {
+                tracing::warn!(error = %e, "activity: session non gardée en base");
+            }
+            Some(updated)
+        }
+        Ok(None) => {
+            state.sessions.revoke(token);
+            if state.bot_http.is_some() {
+                if let Err(e) = crate::database::activity_sessions::delete(token).await {
+                    tracing::warn!(error = %e, "activity: session close non effacée en base");
+                }
+            }
+            None
+        }
+        Err(_) => Some(s.clone()),
+    }
+}
+
 async fn ws_session(state: AppState, mut socket: WebSocket) {
     let auth = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let session = match auth {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMessage>(&t) {
-            Ok(ClientMessage::Auth { token }) => state.sessions.get(&token),
+            Ok(ClientMessage::Auth { token }) => state.sessions.get(&token).map(|s| (token, s)),
             _ => None,
         },
         _ => None,
     };
-    let Some(session) = session else {
+    let Some((token, mut session)) = session else {
         let _ = socket.send(Message::Text(json!({"type": "error", "error": "activity__unauthorized"}).to_string().into())).await;
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -1156,14 +1472,34 @@ async fn ws_session(state: AppState, mut socket: WebSocket) {
     let mut events = state.hub.subscribe();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.tick().await;
+    // Présence (« Pendant votre absence ») : notée au fil des battements et à la fermeture.
+    let mut presence = crate::activity::away::Presence::new(&session);
+    // En ligne : le bot ne lui envoie plus en privé ce que l'activité affiche, jusqu'à la fermeture.
+    let _online = session.universe_id.map(|u| crate::activity::online::Online::enter(u, session.user_id));
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
+                presence.beat();
+                // Dernier quart de la session : prolongée tant que le joueur est là et y a droit.
+                if session.expires_at.saturating_duration_since(std::time::Instant::now()) < state.sessions.ttl() / 4 {
+                    if let Some(s) = extend_session(&state, &token, &session).await {
+                        session = s;
+                    }
+                }
                 if session.expires_at <= std::time::Instant::now() { break; }
                 if socket.send(Message::Text(json!({"type": "heartbeat", "server_time": now_secs()}).to_string().into())).await.is_err() { break; }
             }
             event = events.recv() => {
                 let kind = match event {
+                    // Rôles changés : droits relus chez Discord avant de prévenir l'activité, pour
+                    // que la session (mode admin, évènements des modérateurs) suive aussitôt.
+                    Ok(e) if e.kind == EventKind::AccessUpdated && e.is_visible_to(&session) => {
+                        match recheck_access(&state, &token, &session).await {
+                            Some(s) => session = s,
+                            None => break,
+                        }
+                        e.kind
+                    }
                     Ok(e) if e.is_visible_to(&session) => e.kind,
                     Ok(_) => continue,
                     // Ce client n'a pas suivi : il relit tout plutôt que de rater un changement.
@@ -1308,6 +1644,25 @@ mod tests {
         assert!(res.headers().get("content-encoding").is_none());
     }
 
+    #[test]
+    fn translations_revalidate_with_an_etag() {
+        let ftl = Ftl::new("hello = Bonjour\n".repeat(200));
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
+        let res = ftl_response(&ftl, &h);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        let etag = res.headers().get(header::ETAG).unwrap().clone();
+        h.insert(header::IF_NONE_MATCH, etag);
+        assert_eq!(ftl_response(&ftl, &h).status(), StatusCode::NOT_MODIFIED);
+        let mut plain = axum::http::HeaderMap::new();
+        plain.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"autre\""));
+        let res = ftl_response(&ftl, &plain);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
     #[tokio::test]
     async fn i18n_serves_whitelisted_locales_only() {
         let (app, _) = app_with(Arc::default());
@@ -1436,17 +1791,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn present_people_skip_me_and_sort_by_name() {
+        let got = present_people(vec![(1, "Moi".into()), (3, "bruna".into()), (2, "Aldo".into()), (3, "bruna".into())], 1);
+        assert_eq!(got, vec![(2, "Aldo".to_string()), (3, "bruna".to_string())]);
+    }
+
     #[tokio::test]
     async fn travel_and_map_routes_require_a_session() {
         let (app, _) = app_with(Arc::default());
         for (method, uri) in [
             ("GET", "/api/map"),
             ("GET", "/api/me/travel"),
+            ("GET", "/api/me/channel"),
             ("POST", "/api/me/travel/start"),
             ("POST", "/api/me/travel/stop"),
             ("POST", "/api/me/travel/join"),
             ("POST", "/api/me/travel/leave"),
             ("GET", "/api/me/inventory"),
+            ("POST", "/api/me/inventory/apply"),
+            ("GET", "/api/me/item-targets"),
+            ("GET", "/api/me/salons"),
             ("GET", "/api/me/recipes"),
             ("GET", "/api/me/craft"),
             ("POST", "/api/me/craft/start"),
@@ -1522,7 +1887,7 @@ mod tests {
     fn the_universe_clock_matches_the_bot() {
         let mut u = crate::database::universe::Universe {
             universe_id: Default::default(), name: "u".into(), creator_id: 1,
-            global_time_modifier: 200, time_origin_timestamp: 1_700_000_000_000, creation_timestamp: 0, fog_enabled: false
+            global_time_modifier: 200, time_origin_timestamp: 1_700_000_000_000, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
         };
         assert_eq!(universe_clock(&u), json!({"origin": 1_700_000_000u64, "phase_duration_secs": 10_800u64}));
         u.global_time_modifier = 0;
@@ -1657,7 +2022,7 @@ mod tests {
             let creator = 9;
             let universe = crate::database::universe::Universe {
                 universe_id, name: "Brume".into(), creator_id: creator, global_time_modifier: 100,
-                time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: true,
+                time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: true, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS,
             };
             universe.insert_universe().await.unwrap();
             let (a, b, c, d) = (random_id(), random_id(), random_id(), random_id());

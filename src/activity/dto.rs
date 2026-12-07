@@ -34,7 +34,12 @@ pub struct UniverseDto {
 pub struct StatDto {
     pub id: String,
     pub name: String,
+    /// Valeur finale, tous les effets appliqués.
     pub value: Value,
+    /// Valeur de départ, avant les effets.
+    pub base: Value,
+    /// Effets actifs sur cette statistique, à tous les niveaux, dans l'ordre d'application.
+    pub effects: Vec<StatusDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,12 +61,15 @@ impl StatusDto {
                 ModifierType::Base => "base",
                 ModifierType::Multiplier => "multiplier",
                 ModifierType::Flats => "flat",
+                ModifierType::Set => "set",
             },
             level: match m.level {
                 ModifierLevel::Player => "player",
                 ModifierLevel::Place => "place",
                 ModifierLevel::Area => "area",
                 ModifierLevel::Universe => "universe",
+                ModifierLevel::NamedPlace { .. } => "place",
+                ModifierLevel::Salon { .. } => "salon",
             },
             end_timestamp: m.end_timestamp,
             source: m.source.to_hex(),

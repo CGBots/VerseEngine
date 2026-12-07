@@ -13,7 +13,10 @@
 //!
 //! Zones découvertes : la position actuelle, les extrémités des routes déjà empruntées
 //! (`known_roads`) et le départ ou l'arrivée du trajet en cours ; plus un couloir le long des
-//! routes empruntées.
+//! routes empruntées, et un couloir étroit le long des routes aperçues (celles qui partent d'ici
+//! et celles qui relient deux lieux découverts).
+//!
+//! Tous les lieux reliés par une route découverts : plus de brouillard, la carte entière est envoyée.
 
 use std::collections::HashSet;
 
@@ -56,7 +59,55 @@ pub struct FogDto {
     pub glimpsed: Vec<String>,
     /// Routes découvertes : couloir dégagé.
     pub roads: Vec<String>,
+    /// Routes aperçues (qui partent d'ici, ou entre deux lieux découverts) : couloir étroit.
+    pub seen_roads: Vec<String>,
+    /// Poches dégagées : triangles entre trois lieux découverts proches, pour lever la brume
+    /// prise entre eux (un « U » de lieux ne laisse plus d'îlot de brume au milieu).
+    pub pockets: Vec<[[f64; 2]; 3]>,
 }
+
+/// Côté maximal d'une poche, relatif au rayon : au-delà, les lieux sont trop loin les uns des
+/// autres pour que la brume entre eux paraisse « prise au piège ».
+pub const POCKET_EDGE: f64 = 2.5;
+
+type Pt = (f64, f64);
+
+fn inside_triangle(p: Pt, t: &[Pt; 3]) -> bool {
+    let cross = |a: Pt, b: Pt| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+    let (d1, d2, d3) = (cross(t[0], t[1]), cross(t[1], t[2]), cross(t[2], t[0]));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// Triangles entre trois lieux découverts dont les côtés font au plus `POCKET_EDGE` rayons, sans
+/// lieu non découvert à l'intérieur (la brume reste sur ce qu'on n'a pas vu).
+pub fn pockets(discovered: &[Pt], hidden: &[Pt], radius: f64) -> Vec<[Pt; 3]> {
+    let max = POCKET_EDGE * radius;
+    let close = |a: Pt, b: Pt| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt() <= max;
+    let n = discovered.len();
+    let mut out = vec![];
+    for i in 0..n {
+        for j in i + 1..n {
+            if !close(discovered[i], discovered[j]) {
+                continue;
+            }
+            for k in j + 1..n {
+                let t = [discovered[i], discovered[j], discovered[k]];
+                if close(t[0], t[2]) && close(t[1], t[2]) && !hidden.iter().any(|&h| inside_triangle(h, &t)) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Demi-largeur dégagée le long d'une route empruntée, relative au rayon (le client trace un
+/// couloir de 0,9 rayon de large, adouci : la marge couvre le flou).
+const ROAD_REACH: f64 = 0.6;
+/// Demi-largeur dégagée le long d'une route aperçue (couloir client : 0,45 rayon).
+const SEEN_ROAD_REACH: f64 = 0.35;
 
 /// Rayon d'une zone découverte : 60 % de la longueur médiane des routes (à vol d'oiseau), ou
 /// 5 % du côté de la carte sans route.
@@ -103,6 +154,20 @@ pub fn apply_fog(mut dto: MapDto, discovery: &Discovery) -> MapDto {
         discovered.insert(r.from.clone());
         discovered.insert(r.to.clone());
     }
+    // Tous les lieux découverts : la carte entière, sans brouillard. Comptés : les lieux reliés
+    // par une route que le joueur peut connaître (un lieu sans route ne s'atteint pas en voyage ;
+    // ceux des seules routes secrètes inconnues ne sont pas dans la carte).
+    let reachable: HashSet<&str> = dto.roads.iter().flat_map(|r| [r.from.as_str(), r.to.as_str()]).collect();
+    if !reachable.is_empty() && reachable.iter().all(|p| discovered.contains(*p)) {
+        return dto;
+    }
+    // Routes aperçues : celles qui partent d'ici et celles qui relient deux lieux découverts.
+    let seen: HashSet<String> = dto
+        .roads
+        .iter()
+        .filter(|r| !roads.contains(&r.id) && (leaving.contains(&r.id) || (discovered.contains(&r.from) && discovered.contains(&r.to))))
+        .map(|r| r.id.clone())
+        .collect();
     // Entrevues : destinations depuis la position.
     let glimpsed: HashSet<String> = dto
         .roads
@@ -112,28 +177,38 @@ pub fn apply_fog(mut dto: MapDto, discovery: &Discovery) -> MapDto {
         .filter(|p| !discovered.contains(p))
         .collect();
 
+    let centers: Vec<Pt> = dto.places.iter().filter(|p| discovered.contains(&p.id)).map(|p| (p.x, p.y)).collect();
+    let hidden: Vec<Pt> = dto.places.iter().filter(|p| !discovered.contains(&p.id)).map(|p| (p.x, p.y)).collect();
+    let pockets = pockets(&centers, &hidden, radius);
     dto.places.retain(|p| discovered.contains(&p.id) || glimpsed.contains(&p.id));
-    dto.roads.retain(|r| roads.contains(&r.id) || leaving.contains(&r.id));
+    dto.roads.retain(|r| roads.contains(&r.id) || seen.contains(&r.id));
 
     // Relief et rendu façon Azgaar : effacés hors des zones découvertes (lieux découverts et
     // couloirs des routes découvertes).
-    let centers: Vec<(f64, f64)> = dto.places.iter().filter(|p| discovered.contains(&p.id)).map(|p| (p.x, p.y)).collect();
-    let segments: Vec<((f64, f64), (f64, f64))> = dto
+    // Tracé d'une route : son chemin s'il est connu, sinon la ligne droite entre ses extrémités
+    // (comme le client, `roadPath`) ; avant, une route sans tracé ne dégageait rien.
+    let place_at = |id: &str| dto.places.iter().find(|p| p.id == id).map(|p| (p.x, p.y));
+    let segments: Vec<((f64, f64), (f64, f64), f64)> = dto
         .roads
         .iter()
-        .filter(|r| roads.contains(&r.id))
-        .flat_map(|r| {
-            let pts: Vec<(f64, f64)> = match &r.path {
-                Some(p) if p.len() >= 2 => p.iter().map(|q| (q[0], q[1])).collect(),
-                _ => vec![],
-            };
-            pts.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+        .filter_map(|r| {
+            let reach = if roads.contains(&r.id) { ROAD_REACH } else if seen.contains(&r.id) { SEEN_ROAD_REACH } else { return None };
+            let mut pts: Vec<(f64, f64)> = r.path.iter().flatten().map(|q| (q[0], q[1])).collect();
+            if let Some(a) = place_at(&r.from) {
+                pts.insert(0, a);
+            }
+            if let Some(b) = place_at(&r.to) {
+                pts.push(b);
+            }
+            Some(pts.windows(2).map(|w| (w[0], w[1], radius * reach)).collect::<Vec<_>>())
         })
+        .flatten()
         .collect();
     let reach = radius * 1.3;
     let near = |p: (f64, f64)| {
         centers.iter().any(|&q| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt() <= reach)
-            || segments.iter().any(|&(a, b)| dist_to_segment(p, a, b) <= radius * 0.6)
+            || segments.iter().any(|&(a, b, w)| dist_to_segment(p, a, b) <= w)
+            || pockets.iter().any(|t| inside_triangle(p, t))
     };
     let (width, height) = (dto.width, dto.height);
     let hide_cells = |cols: u32, rows: u32, values: &mut [u8], hidden: u8| {
@@ -192,7 +267,8 @@ pub fn apply_fog(mut dto: MapDto, discovery: &Discovery) -> MapDto {
         v
     };
     let roads_kept: HashSet<String> = dto.roads.iter().filter(|r| roads.contains(&r.id)).map(|r| r.id.clone()).collect();
-    dto.fog = Some(FogDto { radius, discovered: sorted(discovered), glimpsed: sorted(glimpsed), roads: sorted(roads_kept) });
+    dto.fog = Some(FogDto { radius, discovered: sorted(discovered), glimpsed: sorted(glimpsed), roads: sorted(roads_kept), seen_roads: sorted(seen),
+        pockets: pockets.iter().map(|t| t.map(|q| [q.0, q.1])).collect() });
     dto
 }
 
@@ -235,6 +311,7 @@ mod tests {
         assert_eq!(out.places.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["1", "2", "3"], "D and E are never sent");
         assert_eq!(out.roads.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["12", "23"]);
         assert!(fog.roads.is_empty(), "no road travelled yet");
+        assert_eq!(ids(&fog.seen_roads), vec!["12", "23"], "the roads leaving here");
         assert!(out.background.is_none(), "the Azgaar image is never sent under fog");
     }
 
@@ -246,6 +323,43 @@ mod tests {
         assert_eq!(ids(&fog.discovered), vec!["2", "3", "4"]);
         assert_eq!(ids(&fog.roads), vec!["23", "34"]);
         assert!(!out.places.iter().any(|p| p.id == "5"));
+    }
+
+    #[test]
+    fn roads_between_discovered_places_are_seen_and_cleared_a_little() {
+        // A et C découverts (trajet), B nulle part : la route 12 n'est pas aperçue, 23 non plus.
+        // Ici en D, venu par 34 : C et D découverts, la route 34 est empruntée.
+        let mut m = map();
+        m.roads.push(MapRoadDto { id: "13".into(), name: String::new(), from: "1".into(), to: "3".into(), distance_km: 10.0, secret: false, path: None });
+        let d = Discovery { here: Some(4), trip: vec![1], known_roads: [34].into_iter().collect(), ..Default::default() };
+        let out = apply_fog(m, &d);
+        let fog = out.fog.clone().unwrap();
+        assert_eq!(ids(&fog.discovered), vec!["1", "3", "4"]);
+        assert_eq!(ids(&fog.seen_roads), vec!["13"], "both ends discovered");
+        // Couloir de la route 13 (sans tracé : ligne droite de x = 10 à x = 50, y = 50) : le
+        // relief entre A et C reste visible (rayon 12, portée des lieux 15,6, couloir 4,2).
+        let h = out.terrain.unwrap().heights;
+        assert_eq!(h[3], 200, "x = 35, between A and C, only covered by the road corridor");
+    }
+
+    #[test]
+    fn discovering_every_place_lifts_the_fog() {
+        let with_45 = || {
+            let mut m = map();
+            m.roads.push(MapRoadDto { id: "45".into(), name: String::new(), from: "4".into(), to: "5".into(), distance_km: 10.0, secret: false, path: None });
+            m
+        };
+        let d = Discovery { here: Some(5), known_roads: [12, 23, 34, 45].into_iter().collect(), ..Default::default() };
+        let out = apply_fog(with_45(), &d);
+        assert!(out.fog.is_none(), "no fog left");
+        assert_eq!((out.places.len(), out.roads.len()), (5, 4), "the whole map");
+        assert_eq!(out.terrain.unwrap().heights, vec![200; 10]);
+        assert!(out.background.is_some(), "even the Azgaar image");
+        // Un lieu de moins : le brouillard reste.
+        let d = Discovery { here: Some(4), known_roads: [12, 23, 34].into_iter().collect(), ..Default::default() };
+        assert!(apply_fog(with_45(), &d).fog.is_some());
+        // Sans la route 45, E est isolé (aucune route) : il n'empêche pas la levée du brouillard.
+        assert!(apply_fog(map(), &d).fog.is_none());
     }
 
     #[test]
@@ -274,7 +388,7 @@ mod tests {
             let a = i as f64 / 40.0 * std::f64::consts::TAU;
             pts.push((50.0 + 90.0 * a.cos(), 50.0 + 90.0 * a.sin()));
         }
-        let pack = PackCells { real: 100, points: PackCells::encode_points(&pts), biome, state: vec![0; 100], water: vec![PACK_LAND; 100] };
+        let pack = PackCells { real: 100, points: PackCells::encode_points(&pts), biome, state: vec![0; 100], water: vec![PACK_LAND; 100], relief: vec![] };
         let src = crate::activity::map::vector::source(mongodb::bson::oid::ObjectId::new(), 1, &pack).unwrap();
         let mut m = map();
         m.style = Some(MapStyleDto {
@@ -331,6 +445,31 @@ mod tests {
         assert!(fog_applies(true, Player, true), "a player cannot lift the fog by asking");
         assert!(!fog_applies(true, Moderator, true));
         assert!(!fog_applies(true, Admin, true));
+    }
+
+    #[test]
+    fn fog_caught_between_close_discovered_places_is_lifted() {
+        // Un « U » : 1 (0,0), 2 (0,10), 3 (10,10), 4 (10,0), rayon 6 → côtés ≤ 15 (diagonale 14,1).
+        let u = [(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)];
+        let t = pockets(&u, &[], 6.0);
+        assert!(!t.is_empty());
+        assert!(t.iter().any(|t| inside_triangle((5.0, 5.0), t)), "the middle of the U is cleared");
+        // Trop écartés (côtés > 2,5 rayons) : rien.
+        assert!(pockets(&u, &[], 3.0).is_empty());
+        // Un lieu non découvert au milieu garde sa brume.
+        assert!(pockets(&u, &[(5.0, 5.0)], 6.0).iter().all(|t| !inside_triangle((5.0, 5.0), t)));
+    }
+
+    #[test]
+    fn pockets_are_sent_to_the_client() {
+        // Triangle 1 (10,50), 2 (30,50), 6 (20,40) découvert ; rayon 12 (médiane des routes 20 × 0,6).
+        let mut m = map();
+        m.places.push(MapPlaceDto { id: "6".into(), name: "P6".into(), x: 20.0, y: 40.0, z: 0.0, burg: None });
+        m.roads.push(MapRoadDto { id: "16".into(), name: String::new(), from: "1".into(), to: "6".into(), distance_km: 10.0, secret: false, path: None });
+        m.roads.push(MapRoadDto { id: "26".into(), name: String::new(), from: "2".into(), to: "6".into(), distance_km: 10.0, secret: false, path: None });
+        let d = Discovery { here: Some(2), known_roads: [12, 16].into_iter().collect(), ..Default::default() };
+        let fog = apply_fog(m, &d).fog.unwrap();
+        assert_eq!(fog.pockets.len(), 1);
     }
 
     #[test]

@@ -14,7 +14,6 @@ use serenity::all::{ChannelId, ChannelType, Colour, CreateEmbed, CreateForumPost
 
 use crate::database::places::WikiPost;
 use crate::database::universe_maps::{BurgDetails, BurgStyle};
-use crate::discord::channels::PLACE_TAG;
 
 /// Texte de la fiche : 4000 caractères au plus (la description d'un embed en accepte 4096 ; la
 /// marge laisse la place aux informations du bourg dans la limite de 6000 de l'embed).
@@ -168,8 +167,9 @@ pub trait WikiForum: Send + Sync {
     fn update_post<'a>(&'a self, thread_id: u64, post: &'a PostContent) -> BoxFuture<'a, Result<bool, ForumError>>;
 }
 
-/// Le forum via le client HTTP du bot.
-pub struct LiveForum(pub std::sync::Arc<Http>);
+/// Le forum via le client HTTP du bot ; le second champ est l'étiquette du post (`PLACE_TAG`,
+/// `SPACE_TAG` pour une route).
+pub struct LiveForum(pub std::sync::Arc<Http>, pub &'static str);
 
 fn not_found(e: &serenity::Error) -> bool {
     matches!(e, serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)) if r.status_code.as_u16() == 404)
@@ -188,7 +188,7 @@ impl WikiForum for LiveForum {
     fn forum<'a>(&'a self, forum_id: u64) -> BoxFuture<'a, Result<Option<Option<u64>>, ForumError>> {
         Box::pin(async move {
             match self.0.get_channel(ChannelId::new(forum_id)).await {
-                Ok(c) => Ok(c.guild().filter(|g| g.kind == ChannelType::Forum).map(|g| g.available_tags.iter().find(|t| t.name == PLACE_TAG).map(|t| t.id.get()))),
+                Ok(c) => Ok(c.guild().filter(|g| g.kind == ChannelType::Forum).map(|g| g.available_tags.iter().find(|t| t.name == self.1).map(|t| t.id.get()))),
                 Err(e) if not_found(&e) => Ok(None),
                 Err(e) => Err(ForumError(e.to_string())),
             }
