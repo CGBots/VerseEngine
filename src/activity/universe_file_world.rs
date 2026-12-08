@@ -341,6 +341,7 @@ pub fn build_file(s: &Snapshot, now: u64) -> UniverseFile {
             travel_attempt_cooldown_secs: u.travel_attempt_cooldown_secs,
             currency_item: u.currency_item_id.and_then(|c| item_key.get(&c).copied()),
             weather_climate: u.weather_climate.clone(),
+            year_days: u.year_days,
         },
         stats,
         items,
@@ -386,6 +387,7 @@ pub struct WorldWrites {
     pub travel_attempt_cooldown_secs: u64,
     pub currency_item_id: Option<ObjectId>,
     pub weather_climate: Option<String>,
+    pub year_days: Option<u32>,
     /// Stats qui existent déjà dans le nouvel univers (`speed`) : remplacées, même identifiant.
     pub replaced_stats: Vec<Stat>,
     pub new_stats: Vec<Stat>,
@@ -569,6 +571,7 @@ pub fn prepare(
         travel_attempt_cooldown_secs: s.travel_attempt_cooldown_secs,
         currency_item_id: s.currency_item.map(|c| item_id[&c]),
         weather_climate: s.weather_climate.clone(),
+        year_days: s.year_days,
         replaced_stats,
         new_stats,
         items,
@@ -645,6 +648,7 @@ pub async fn write_in_session(session: &mut mongodb::ClientSession, w: &WorldWri
         u.travel_attempt_cooldown_secs = w.travel_attempt_cooldown_secs;
         u.currency_item_id = w.currency_item_id;
         u.weather_climate = w.weather_climate.clone();
+        u.year_days = w.year_days;
         universes.replace_one(doc! {"_id": w.universe_id}, &u).session(&mut *session).await?;
     }
     let stats = db.collection::<Stat>(STATS_COLLECTION_NAME);
@@ -821,7 +825,7 @@ mod tests {
     }
 
     fn universe(id: ObjectId, f: &UniverseFile, w: &WorldWrites) -> Universe {
-        Universe { weather_climate: w.weather_climate.clone(),
+        Universe { weather_climate: w.weather_climate.clone(), year_days: w.year_days,
             universe_id: id,
             name: f.universe_name.clone(),
             creator_id: 1,
@@ -945,7 +949,7 @@ mod tests {
             // 3. Import : univers neuf avec sa vitesse (comme `create_universe`), lieux et routes
             //    « créés », puis l'écriture du monde dans une transaction avec la carte.
             let dst_id = ObjectId::new();
-            let blank = WorldWrites { universe_id: dst_id, theft_delay_secs: 1, theft_ping_victim: false, travel_attempt_cooldown_secs: 0, currency_item_id: None, weather_climate: None, replaced_stats: vec![], new_stats: vec![], items: vec![], item_actions: vec![], places: vec![], roads: vec![], areas: vec![], recipes: vec![], loot_tables: vec![], shops: vec![] };
+            let blank = WorldWrites { universe_id: dst_id, theft_delay_secs: 1, theft_ping_victim: false, travel_attempt_cooldown_secs: 0, currency_item_id: None, weather_climate: None, year_days: None, replaced_stats: vec![], new_stats: vec![], items: vec![], item_actions: vec![], places: vec![], roads: vec![], areas: vec![], recipes: vec![], loot_tables: vec![], shops: vec![] };
             db.collection::<Universe>(UNIVERSES_COLLECTION_NAME).insert_one(&universe(dst_id, &file, &blank)).await.unwrap();
             let speed = Stat { _id: ObjectId::new(), universe_id: dst_id, name: "speed".into(), base_value: StatValue::I64(3), formula: None, min: Some(StatValue::I64(0)), max: None, modifiers: vec![], hidden: false };
             db.collection::<Stat>(STATS_COLLECTION_NAME).insert_one(&speed).await.unwrap();

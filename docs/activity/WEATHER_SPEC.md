@@ -16,8 +16,9 @@ Météo simple de l'univers : un temps par jour de l'univers, le même partout. 
 ## Calcul
 
 - Cinq temps : canicule, beau, nuageux, pluie, tempête.
-- Année de 364 jours, quatre saisons de 91 jours ; le jour 0 (point zéro du temps) ouvre le
-  printemps.
+- Année de 364 jours par défaut, réglable par univers (de 4 à 10 000 jours, « Jours par
+  année » dans les réglages, repris par les fichiers d'univers) ; quatre saisons de même
+  longueur ; le jour 0 (point zéro du temps) ouvre le printemps.
 - Chaque jour, le temps de la veille se maintient avec une probabilité propre (canicule 60 %,
   beau 65 %, nuageux 50 %, pluie 40 %, tempête 0 %) ; sinon un temps est tiré selon les
   proportions du climat pour la saison. Une tempête ne dure jamais plus d'un jour.

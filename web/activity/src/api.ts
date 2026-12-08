@@ -648,6 +648,9 @@ export interface UniverseSettings {
   weather_climate?: string;
   /** Climats proposés. */
   climates?: string[];
+  /** Jours d'une année (saisons de la météo) et bornes acceptées. */
+  year_days?: number;
+  year_days_range?: [number, number];
   weather?: import('./weather').WeatherInfo | null;
 }
 

@@ -1887,7 +1887,7 @@ mod tests {
 
     #[test]
     fn the_universe_clock_matches_the_bot() {
-        let mut u = crate::database::universe::Universe { weather_climate: None,
+        let mut u = crate::database::universe::Universe { weather_climate: None, year_days: None,
             universe_id: Default::default(), name: "u".into(), creator_id: 1,
             global_time_modifier: 200, time_origin_timestamp: 1_700_000_000_000, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
         };
@@ -2022,7 +2022,7 @@ mod tests {
         block_on(async {
             let universe_id = ObjectId::new();
             let creator = 9;
-            let universe = crate::database::universe::Universe { weather_climate: None,
+            let universe = crate::database::universe::Universe { weather_climate: None, year_days: None,
                 universe_id, name: "Brume".into(), creator_id: creator, global_time_modifier: 100,
                 time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: true, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS,
             };

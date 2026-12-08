@@ -5,8 +5,8 @@
 //! dépend que de l'univers, du climat et du numéro du jour. Rien n'est enregistré, le temps
 //! d'hier, d'aujourd'hui et de demain se recalcule à tout moment (même après un redémarrage).
 //!
-//! - **Saisons :** une année de 364 jours, quatre saisons de 91 jours ; le jour 0 ouvre le
-//!   printemps.
+//! - **Saisons :** une année de [`DEFAULT_YEAR_DAYS`] jours (réglable par univers), quatre
+//!   saisons de même longueur ; le jour 0 ouvre le printemps.
 //! - **Persistance :** chaque jour, le temps de la veille se maintient avec une probabilité propre
 //!   à chaque temps (la pluie dure peu, la tempête jamais plus d'un jour) ; sinon un nouveau temps
 //!   est tiré selon les proportions du climat pour la saison.
@@ -16,10 +16,22 @@
 use mongodb::bson::oid::ObjectId;
 use serde::Serialize;
 
-/// Jours d'une année de l'univers.
-pub const YEAR_DAYS: u64 = 364;
-/// Jours d'une saison.
-pub const SEASON_DAYS: u64 = YEAR_DAYS / 4;
+/// Jours d'une année de l'univers, par défaut.
+pub const DEFAULT_YEAR_DAYS: u64 = 364;
+/// Longueurs d'année acceptées (au moins un jour par saison).
+pub const YEAR_DAYS_RANGE: std::ops::RangeInclusive<u32> = 4..=10_000;
+
+/// Jours d'une année de l'univers (réglage, sinon [`DEFAULT_YEAR_DAYS`]).
+pub fn year_days(universe: &crate::database::universe::Universe) -> u64 {
+    universe.year_days.filter(|d| YEAR_DAYS_RANGE.contains(d)).map_or(DEFAULT_YEAR_DAYS, u64::from)
+}
+
+/// Rang de la saison du jour `day` (0 à `seasons - 1`) dans une année de `year` jours, saisons de
+/// même longueur.
+pub fn season_index(day: u64, year: u64, seasons: u64) -> usize {
+    let year = year.max(1);
+    (((day % year) * seasons / year) as usize).min(seasons.saturating_sub(1) as usize)
+}
 /// Longueur d'un segment de calcul (voir le module).
 const SEGMENT_DAYS: u64 = 64;
 
@@ -82,8 +94,8 @@ pub enum Season {
 }
 
 impl Season {
-    pub fn of_day(day: u64) -> Season {
-        match (day % YEAR_DAYS) / SEASON_DAYS {
+    pub fn of_day(day: u64, year: u64) -> Season {
+        match season_index(day, year, 4) {
             0 => Season::Printemps,
             1 => Season::Ete,
             2 => Season::Automne,
@@ -174,14 +186,14 @@ fn draw(climate: Climate, season: Season, r: f64) -> Weather {
     Weather::Beau
 }
 
-/// Temps du jour `day` de l'univers.
-pub fn weather_on(universe_id: ObjectId, climate: Climate, day: u64) -> Weather {
+/// Temps du jour `day` de l'univers (année de `year` jours).
+pub fn weather_on(universe_id: ObjectId, climate: Climate, day: u64, year: u64) -> Weather {
     let seed = seed_of(universe_id);
     let start = day - day % SEGMENT_DAYS;
-    let mut today = draw(climate, Season::of_day(start), unit(seed, start, 1));
+    let mut today = draw(climate, Season::of_day(start, year), unit(seed, start, 1));
     for d in start + 1..=day {
         if unit(seed, d, 2) >= today.stay() {
-            let next = draw(climate, Season::of_day(d), unit(seed, d, 1));
+            let next = draw(climate, Season::of_day(d, year), unit(seed, d, 1));
             // Une tempête ne dure jamais plus d'un jour : elle laisse place à la pluie.
             today = if today == Weather::Tempete && next == Weather::Tempete { Weather::Pluie } else { next };
         }
@@ -198,7 +210,7 @@ pub fn climate_of(universe: &crate::database::universe::Universe) -> Option<Clim
 pub fn current(universe: &crate::database::universe::Universe, now: u64) -> Option<Weather> {
     let climate = climate_of(universe)?;
     let day = crate::universe::time::world_time(universe, now)?.day;
-    Some(weather_on(universe.universe_id, climate, day))
+    Some(weather_on(universe.universe_id, climate, day, year_days(universe)))
 }
 
 /// Météo envoyée à l'activité : aujourd'hui et les deux jours suivants (l'activité choisit le jour
@@ -207,8 +219,9 @@ pub fn activity_json(universe: &crate::database::universe::Universe, now: u64) -
     let (Some(climate), Some(time)) = (climate_of(universe), crate::universe::time::world_time(universe, now)) else {
         return serde_json::Value::Null;
     };
+    let year = year_days(universe);
     let days: Vec<_> = (time.day..time.day + 3)
-        .map(|d| serde_json::json!({ "day": d, "weather": weather_on(universe.universe_id, climate, d), "season": Season::of_day(d) }))
+        .map(|d| serde_json::json!({ "day": d, "weather": weather_on(universe.universe_id, climate, d, year), "season": Season::of_day(d, year) }))
         .collect();
     serde_json::json!({ "climate": climate.id(), "days": days })
 }
@@ -217,7 +230,7 @@ pub fn activity_json(universe: &crate::database::universe::Universe, now: u64) -
 pub fn announcement(universe: &crate::database::universe::Universe, now: u64, locale: &str) -> Option<String> {
     let weather = current(universe, now)?;
     let day = crate::universe::time::world_time(universe, now)?.day;
-    let season = crate::tr_locale!(locale, Season::of_day(day).label_key());
+    let season = crate::tr_locale!(locale, Season::of_day(day, year_days(universe)).label_key());
     let weather = crate::tr_locale!(locale, weather.label_key());
     Some(crate::tr_locale!(locale, "weather__announcement", season: season.as_str(), weather: weather.as_str()))
 }
@@ -231,10 +244,10 @@ mod tests {
         let mut n = [0u32; 5];
         let mut total = 0;
         for d in 0..days {
-            if season.is_some_and(|s| Season::of_day(d) != s) {
+            if season.is_some_and(|s| Season::of_day(d, DEFAULT_YEAR_DAYS) != s) {
                 continue;
             }
-            let w = weather_on(u, climate, d);
+            let w = weather_on(u, climate, d, DEFAULT_YEAR_DAYS);
             n[ALL_WEATHERS.iter().position(|x| *x == w).unwrap()] += 1;
             total += 1;
         }
@@ -242,20 +255,30 @@ mod tests {
     }
 
     #[test]
+    fn the_year_length_sets_the_seasons() {
+        assert_eq!(Season::of_day(0, 40), Season::Printemps);
+        assert_eq!(Season::of_day(10, 40), Season::Ete);
+        assert_eq!(Season::of_day(39, 40), Season::Hiver);
+        assert_eq!(Season::of_day(40, 40), Season::Printemps);
+        assert_eq!(Season::of_day(5, 6), Season::Hiver, "année courte : saisons d'un ou deux jours");
+        assert_eq!(season_index(9, 10, 5), 4, "cinq saisons");
+    }
+
+    #[test]
     fn the_same_day_always_gives_the_same_weather() {
         let u = ObjectId::new();
         for d in [0, 1, 63, 64, 1000, 123_456] {
-            assert_eq!(weather_on(u, Climate::Tempere, d), weather_on(u, Climate::Tempere, d));
+            assert_eq!(weather_on(u, Climate::Tempere, d, DEFAULT_YEAR_DAYS), weather_on(u, Climate::Tempere, d, DEFAULT_YEAR_DAYS));
         }
     }
 
     #[test]
     fn seasons_follow_the_year() {
-        assert_eq!(Season::of_day(0), Season::Printemps);
-        assert_eq!(Season::of_day(91), Season::Ete);
-        assert_eq!(Season::of_day(182), Season::Automne);
-        assert_eq!(Season::of_day(363), Season::Hiver);
-        assert_eq!(Season::of_day(364), Season::Printemps);
+        assert_eq!(Season::of_day(0, DEFAULT_YEAR_DAYS), Season::Printemps);
+        assert_eq!(Season::of_day(91, DEFAULT_YEAR_DAYS), Season::Ete);
+        assert_eq!(Season::of_day(182, DEFAULT_YEAR_DAYS), Season::Automne);
+        assert_eq!(Season::of_day(363, DEFAULT_YEAR_DAYS), Season::Hiver);
+        assert_eq!(Season::of_day(364, DEFAULT_YEAR_DAYS), Season::Printemps);
     }
 
     #[test]
@@ -268,7 +291,7 @@ mod tests {
 
     #[test]
     fn storms_are_rare_and_the_desert_still_sees_rain() {
-        let years = 30 * YEAR_DAYS;
+        let years = 30 * DEFAULT_YEAR_DAYS;
         for c in ALL_CLIMATES {
             let s = share(c, None, years);
             assert!(s[4] < 0.06, "{c:?} : trop de tempêtes ({:.3})", s[4]);
@@ -281,7 +304,7 @@ mod tests {
 
     #[test]
     fn heatwaves_come_in_summer() {
-        let years = 30 * YEAR_DAYS;
+        let years = 30 * DEFAULT_YEAR_DAYS;
         assert!(share(Climate::Tempere, Some(Season::Ete), years)[0] > 0.05);
         assert_eq!(share(Climate::Tempere, Some(Season::Hiver), years)[0], 0.0);
     }
@@ -289,11 +312,11 @@ mod tests {
     #[test]
     fn the_weather_often_stays_the_same_and_rain_is_short() {
         let u = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
-        let days = 20 * YEAR_DAYS;
+        let days = 20 * DEFAULT_YEAR_DAYS;
         let (mut same, mut rain_days, mut rain_spells) = (0, 0, 0);
-        let mut prev = weather_on(u, Climate::Tempere, 0);
+        let mut prev = weather_on(u, Climate::Tempere, 0, DEFAULT_YEAR_DAYS);
         for d in 1..days {
-            let w = weather_on(u, Climate::Tempere, d);
+            let w = weather_on(u, Climate::Tempere, d, DEFAULT_YEAR_DAYS);
             if w == prev {
                 same += 1;
             }

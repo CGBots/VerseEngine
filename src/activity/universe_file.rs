@@ -107,6 +107,9 @@ pub struct Settings {
     /// Météo : identifiant du climat (`tempere`, `aride`, `tropical`, `froid`). Absent : pas de météo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_climate: Option<String>,
+    /// Jours d'une année (saisons). Absent : 364.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_days: Option<u32>,
 }
 
 /// Modificateur permanent ; sa stat est une clé de `stats`.
@@ -743,6 +746,9 @@ pub fn validate(f: &UniverseFile) -> Result<(), FileError> {
     if let Some(c) = s.weather_climate.as_deref().filter(|c| crate::weather::Climate::from_id(c).is_none()) {
         return Err(err("activity__universe_file_bad_reference", format!("weather climate {c}")));
     }
+    if let Some(d) = s.year_days.filter(|d| !crate::weather::YEAR_DAYS_RANGE.contains(d)) {
+        return Err(err("activity__universe_file_bad_reference", format!("year days {d}")));
+    }
 
     // Lieux.
     let place_ids = unique_ids("places", f.places.iter().map(|p| p.id))?;
@@ -1004,7 +1010,7 @@ pub(crate) mod tests {
             format_version: FORMAT_VERSION,
             exported_at: 1_764_547_200,
             universe_name: "Moria".into(),
-            settings: Settings { time_modifier: 200, fog_enabled: true, theft_delay_secs: 3600, theft_ping_victim: true, travel_attempt_cooldown_secs: 60, currency_item: Some(0), weather_climate: Some("aride".into()) },
+            settings: Settings { time_modifier: 200, fog_enabled: true, theft_delay_secs: 3600, theft_ping_victim: true, travel_attempt_cooldown_secs: 60, currency_item: Some(0), weather_climate: Some("aride".into()), year_days: Some(300) },
             stats: vec![FileStat { id: 0, name: "speed".into(), base_value: StatValue::I64(5), formula: None, min: Some(StatValue::I64(0)), max: None, modifiers: vec![], hidden: false }, FileStat { id: 1, name: "force".into(), base_value: StatValue::I64(1), formula: None, min: None, max: None, modifiers: vec![], hidden: true }],
             items: vec![item(0, "Or"), FileItem { action: Some("consommé: oui\ncible force: 1".into()), ..item(1, "Épée") }],
             places: vec![FilePlace { modifiers: vec![m(1)], ..place(0, "Bree", 0.0) }, place(1, "Archet", 50.0), place(2, "Combe", 90.0)],

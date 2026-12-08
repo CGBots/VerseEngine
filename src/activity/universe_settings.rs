@@ -47,6 +47,18 @@ pub struct SettingsRequest {
     /// Absent : inchangé.
     #[serde(default)]
     pub weather_climate: Option<String>,
+    /// Jours d'une année (saisons de la météo), dans [`crate::weather::YEAR_DAYS_RANGE`].
+    /// Absent : inchangé.
+    #[serde(default)]
+    pub year_days: Option<u32>,
+}
+
+/// Longueur d'année demandée, validée : `Ok(None)` si inchangée.
+pub fn new_year_days(req: &SettingsRequest) -> Result<Option<u32>, &'static str> {
+    match req.year_days {
+        Some(d) if !crate::weather::YEAR_DAYS_RANGE.contains(&d) => Err("activity__universe_settings_bad_year"),
+        other => Ok(other),
+    }
 }
 
 /// Climat demandé : `Ok(None)` si inchangé, `Ok(Some(None))` pour retirer la météo.
@@ -88,7 +100,8 @@ pub fn settings_audit(before: &crate::database::universe::Universe, after: &crat
         .change("theft_delay_secs", n(before.theft_delay_secs), n(after.theft_delay_secs))
         .change("theft_ping_victim", before.theft_ping_victim, after.theft_ping_victim)
         .change("travel_attempt_cooldown_secs", before.travel_attempt_cooldown_secs as i64, after.travel_attempt_cooldown_secs as i64)
-        .change("weather_climate", before.weather_climate.clone().unwrap_or_default(), after.weather_climate.clone().unwrap_or_default());
+        .change("weather_climate", before.weather_climate.clone().unwrap_or_default(), after.weather_climate.clone().unwrap_or_default())
+        .change("year_days", crate::weather::year_days(before) as i64, crate::weather::year_days(after) as i64);
     a.has_details().then_some(a)
 }
 
@@ -106,6 +119,8 @@ fn settings_json(u: &crate::database::universe::Universe, can_set_fog: bool) -> 
         "travel_attempt_cooldown_secs": u.travel_attempt_cooldown_secs,
         "weather_climate": u.weather_climate.clone().unwrap_or_default(),
         "climates": crate::weather::ALL_CLIMATES.map(|c| c.id()),
+        "year_days": crate::weather::year_days(u),
+        "year_days_range": [crate::weather::YEAR_DAYS_RANGE.start(), crate::weather::YEAR_DAYS_RANGE.end()],
         "weather": crate::weather::activity_json(u, now_secs()),
     })
 }
@@ -125,6 +140,7 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
     let (modifier, origin_ms) = new_settings(&req, now_secs()).map_err(ApiError::bad_request)?;
     let theft_delay = new_theft_delay(&req, u.theft_delay_secs);
     let climate = new_climate(&req).map_err(ApiError::bad_request)?;
+    let year = new_year_days(&req).map_err(ApiError::bad_request)?;
     crate::database::universe::set_time_settings(u.universe_id, modifier, origin_ms).await?;
     if theft_delay != u.theft_delay_secs {
         crate::database::universe::set_theft_delay(u.universe_id, theft_delay).await?;
@@ -143,6 +159,13 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
         crate::database::universe::set_weather_climate(u.universe_id, c.as_deref()).await?;
         tracing::info!(universe = %u.universe_id, user = s.user_id, climate = ?c, "univers : climat modifié");
         u.weather_climate = c;
+    }
+    if let Some(d) = year.filter(|d| *d as u64 != crate::weather::year_days(&u)) {
+        // La durée par défaut n'est pas enregistrée (univers inchangés tant qu'on n'y touche pas).
+        let stored = (d as u64 != crate::weather::DEFAULT_YEAR_DAYS).then_some(d);
+        crate::database::universe::set_year_days(u.universe_id, stored).await?;
+        tracing::info!(universe = %u.universe_id, user = s.user_id, year_days = d, "univers : durée de l'année modifiée");
+        u.year_days = stored;
     }
     u.global_time_modifier = modifier;
     u.time_origin_timestamp = origin_ms;
@@ -170,7 +193,16 @@ mod tests {
     use super::*;
 
     fn req(m: u32, origin: u64) -> SettingsRequest {
-        SettingsRequest { time_modifier: m, time_origin_secs: origin, theft_delay_secs: None, theft_ping_victim: None, travel_attempt_cooldown_secs: None, weather_climate: None }
+        SettingsRequest { time_modifier: m, time_origin_secs: origin, theft_delay_secs: None, theft_ping_victim: None, travel_attempt_cooldown_secs: None, weather_climate: None, year_days: None }
+    }
+
+    #[test]
+    fn the_year_length_is_checked() {
+        let with = |d| SettingsRequest { year_days: Some(d), ..req(100, 1) };
+        assert_eq!(new_year_days(&req(100, 1)), Ok(None));
+        assert_eq!(new_year_days(&with(400)), Ok(Some(400)));
+        assert_eq!(new_year_days(&with(3)), Err("activity__universe_settings_bad_year"));
+        assert_eq!(new_year_days(&with(10_001)), Err("activity__universe_settings_bad_year"));
     }
 
     #[test]

@@ -692,7 +692,7 @@ mod reconnect_integration {
             let recipe_id = ObjectId::new();
             let character_id = ObjectId::new();
 
-            let universe = Universe { weather_climate: None,
+            let universe = Universe { weather_climate: None, year_days: None,
                 universe_id,
                 name: "reconnect test".into(),
                 creator_id: random_id(),

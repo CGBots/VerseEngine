@@ -48,6 +48,7 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }
   const [attemptH, setAttemptH] = useState('');
   const [attemptM, setAttemptM] = useState('');
   const [climate, setClimate] = useState('');
+  const [yearDays, setYearDays] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -71,6 +72,7 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }
     setAttemptH(at.h);
     setAttemptM(at.m);
     setClimate(data.weather_climate ?? '');
+    setYearDays(data.year_days !== undefined ? String(data.year_days) : '');
   }, [data]);
 
   const modifier = data ? parseSpeed(speed, data.speed_range) : null;
@@ -87,9 +89,13 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }
   const attemptSecs = joinDelay(attemptD, attemptH, attemptM);
   const attemptChanged = hasAttempt && attemptSecs !== null && attemptSecs !== data.travel_attempt_cooldown_secs;
   const hasWeather = data?.weather_climate !== undefined;
-  const weatherChanged = hasWeather && climate !== data.weather_climate;
+  const hasYear = data?.year_days !== undefined;
+  const yearRange = data?.year_days_range ?? [4, 10000];
+  const year = /^\d+$/.test(yearDays.trim()) ? Number(yearDays.trim()) : null;
+  const yearValid = !hasYear || (year !== null && year >= yearRange[0] && year <= yearRange[1]);
+  const weatherChanged = (hasWeather && climate !== data.weather_climate) || (hasYear && yearValid && year !== data.year_days);
   // Une saisie invalide empêche d'enregistrer le reste : le serveur refuserait tout.
-  const changed = (timeChanged || theftChanged || attemptChanged || weatherChanged) && theftValid && (!hasAttempt || attemptSecs !== null);
+  const changed = (timeChanged || theftChanged || attemptChanged || weatherChanged) && theftValid && yearValid && (!hasAttempt || attemptSecs !== null);
 
   const save = async () => {
     if (modifier === null) return;
@@ -103,6 +109,7 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }
         ...(hasTheft && delaySecs !== null ? { theft_delay_secs: delaySecs, theft_ping_victim: pingVictim } : {}),
         ...(hasAttempt && attemptSecs !== null ? { travel_attempt_cooldown_secs: attemptSecs } : {}),
         ...(hasWeather ? { weather_climate: climate } : {}),
+        ...(hasYear && year !== null ? { year_days: year } : {}),
       });
       onClock(r.universe_clock);
       if (r.weather !== undefined) onWeather?.(r.weather);
@@ -218,6 +225,17 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }
                     ))}
                   </select>
                 </label>
+                {hasYear && (
+                  <label className="field">
+                    <span>{t('activity_ui__year_days')}</span>
+                    <input type="number" inputMode="numeric" min={yearRange[0]} max={yearRange[1]} value={yearDays} aria-invalid={!yearValid} onChange={(e) => setYearDays(e.target.value)} />
+                    <span className="muted small-text">
+                      {yearValid && year !== null
+                        ? t('activity_ui__year_days_help', { season: Math.floor(year / 4) })
+                        : t('activity_ui__year_days_bad', { min: yearRange[0], max: yearRange[1] })}
+                    </span>
+                  </label>
+                )}
                 <p className="muted">{t('activity_ui__weather_help')}</p>
               </>
             )}

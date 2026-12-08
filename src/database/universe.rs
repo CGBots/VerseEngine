@@ -100,6 +100,10 @@ pub struct Universe {
     /// Absent : pas de météo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_climate: Option<String>,
+
+    /// Jours d'une année de l'univers (saisons de la météo). Absent : 364.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_days: Option<u32>,
 }
 
 /// Délai par défaut entre deux tentatives de voyage infructueuses.
@@ -294,7 +298,7 @@ impl Universe {
     /// ```
     #[allow(unused)]
     pub fn clone(&self) -> Self {
-        Self { weather_climate: self.weather_climate.clone(),
+        Self { weather_climate: self.weather_climate.clone(), year_days: self.year_days,
             universe_id: self.universe_id.clone(),
             name: self.name.clone(),
             creator_id: self.creator_id.clone(),
@@ -727,7 +731,7 @@ mod test {
 
     /// Insère un univers de test appartenant à `creator_id` et retourne son identifiant.
     async fn insert_universe(creator_id: u64) -> ObjectId {
-        let universe = Universe { weather_climate: None,
+        let universe = Universe { weather_climate: None, year_days: None,
             universe_id: ObjectId::new(),
             name: "test".to_string(),
             creator_id,
@@ -821,6 +825,20 @@ mod test {
 }
 
 /// Délai entre deux tentatives de voyage infructueuses.
+/// Jours d'une année de l'univers (`None` : durée par défaut).
+pub async fn set_year_days(universe_id: ObjectId, days: Option<u32>) -> mongodb::error::Result<()> {
+    let update = match days {
+        Some(d) => doc! {"$set": {"year_days": d as i64}},
+        None => doc! {"$unset": {"year_days": ""}},
+    };
+    get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, update)
+        .await
+        .map(|_| ())
+}
+
 /// Météo : climat de l'univers (`None` : pas de météo).
 pub async fn set_weather_climate(universe_id: ObjectId, climate: Option<&str>) -> mongodb::error::Result<()> {
     let update = match climate {

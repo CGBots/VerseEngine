@@ -627,7 +627,7 @@ mod tests {
     use super::*;
 
     fn universe(creator: u64) -> Universe {
-        Universe { weather_climate: None, universe_id: ObjectId::new(), name: "U".into(), creator_id: creator, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS}
+        Universe { weather_climate: None, year_days: None, universe_id: ObjectId::new(), name: "U".into(), creator_id: creator, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS}
     }
 
     #[test]
