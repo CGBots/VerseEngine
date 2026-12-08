@@ -8,6 +8,10 @@
 //! Le fichier est une **entrée non fiable** : la lecture borne la taille (compressée et
 //! décompressée), refuse les champs inconnus, et [`validate`] vérifie versions, comptes, noms,
 //! textes, nombres et références avant toute création.
+//!
+//! **Extensions** : un bot dérivé range ses propres sections dans `extensions` (`nom` → contenu
+//! libre). Une section que ce bot ne connaît pas ([`known_extension`]) est ignorée et signalée,
+//! jamais refusée : le même fichier passe d'un bot à l'autre.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -27,6 +31,20 @@ use crate::item::ItemUsage;
 pub const FORMAT: &str = "verseengine.universe";
 /// Version écrite par ce bot ; les versions plus récentes sont refusées.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Sections d'extensions au plus, et longueur maximale de leur nom.
+pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_EXTENSION_NAME: usize = 64;
+
+/// Sections d'extensions que ce bot lit (les autres sont ignorées à l'import). Aucune ici.
+pub fn known_extension(_name: &str) -> bool {
+    false
+}
+
+/// Nom de section : `a-z`, `0-9`, `.`, `_`, `-` (ex. `exemple.meteo`), [`MAX_EXTENSION_NAME`] au plus.
+fn valid_extension_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_EXTENSION_NAME && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 /// Taille max d'un fichier envoyé (comme une carte Azgaar).
 pub const MAX_FILE_BYTES: usize = crate::activity::admin_import::MAX_MAP_BYTES;
@@ -90,6 +108,9 @@ pub struct UniverseFile {
     /// Ce que l'export n'a pas pu reprendre (information seulement).
     #[serde(default)]
     pub skipped: Skipped,
+    /// Sections propres à d'autres bots (voir l'en-tête du module) : ignorées si inconnues.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -698,6 +719,10 @@ pub fn validate(f: &UniverseFile) -> Result<(), FileError> {
     check_count("loot tables", f.loot_tables.len(), MAX_LOOT_TABLES)?;
     check_count("areas", f.areas.len(), MAX_AREAS)?;
     check_count("shops", f.shops.len(), MAX_SHOPS)?;
+    check_count("extensions", f.extensions.len(), MAX_EXTENSIONS)?;
+    if let Some(name) = f.extensions.keys().find(|n| !valid_extension_name(n)) {
+        return Err(err("activity__universe_file_bad_name", format!("extension: {name:?}")));
+    }
 
     // Réglages.
     let s = &f.settings;
@@ -980,7 +1005,14 @@ pub fn summary(f: &UniverseFile) -> serde_json::Value {
         "secret": secret_pairs(f).into_iter().map(|(a, b)| [a, b]).collect::<Vec<_>>(),
         "moved_to_central": wa.moved_to_central + wl.moved_to_central,
         "dropped": wa.dropped + wl.dropped,
+        // Sections d'un autre bot que celui-ci ne sait pas lire : ignorées.
+        "ignored_extensions": ignored_extensions(f),
     })
+}
+
+/// Sections d'extensions que ce bot ignorera à l'import (triées).
+pub fn ignored_extensions(f: &UniverseFile) -> Vec<String> {
+    f.extensions.keys().filter(|n| !known_extension(n)).cloned().collect()
 }
 
 /// Nom de fichier sûr pour l'export.
@@ -1034,6 +1066,7 @@ pub(crate) mod tests {
             map: FileMap { source: MapSource::Manual, width: 100.0, height: 50.0, terrain: Some(FileTerrain::from_terrain(&MapTerrain { cols: 2, rows: 2, heights: vec![0, 64, 128, 255] })), zone: None, style: None, kept: KeptInfo::default() },
             map_source: Some(FileMapSource::new(Some("Moria".into()), b"map")),
             skipped: Skipped::default(),
+            extensions: Default::default(),
         }
     }
 
@@ -1074,6 +1107,20 @@ pub(crate) mod tests {
         let mut v = serde_json::to_value(sample()).unwrap();
         v["places"][0]["role_id"] = serde_json::json!("123");
         assert_eq!(decode(&serde_json::to_vec(&v).unwrap()).unwrap_err().key, "activity__universe_file_invalid", "no Discord id sneaks in");
+    }
+
+    #[test]
+    fn extension_sections_are_kept_and_unknown_ones_ignored() {
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["extensions"] = serde_json::json!({ "other.weather": { "anything": [1, 2] }, "x": 3 });
+        let f = read(&serde_json::to_vec(&v).unwrap()).expect("unknown extensions do not refuse the file");
+        assert_eq!(ignored_extensions(&f), vec!["other.weather".to_string(), "x".to_string()]);
+        assert_eq!(summary(&f)["ignored_extensions"], serde_json::json!(["other.weather", "x"]));
+        let back: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(back["extensions"]["x"], 3, "kept as is");
+        assert!(serde_json::to_value(sample()).unwrap().get("extensions").is_none(), "absent when empty");
+        v["extensions"] = serde_json::json!({ "Bad Name": 1 });
+        assert_eq!(read(&serde_json::to_vec(&v).unwrap()).unwrap_err().key, "activity__universe_file_bad_name");
     }
 
     #[test]

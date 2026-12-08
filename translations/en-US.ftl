@@ -3280,6 +3280,7 @@ activity_ui__universe_file_shops = Shops: { $count }
 activity_ui__universe_file_map_source = Azgaar .map save attached
 activity_ui__universe_file_moved_to_central = { $count } area(s) or loot table(s) of a hand-made channel will be attached to the place's central channel.
 activity_ui__universe_file_dropped = { $count } area(s) or loot table(s) of a hand-made channel will be skipped (the place's central channel already has one).
+activity_ui__universe_file_ignored_extensions = Sections specific to another bot, skipped here: { $names }.
 activity_ui__universe_file_players_excluded = Players are not included: characters, inventories, travels and log start from scratch.
 activity_ui__audit_k_universe_export = { $actor } exports the universe
 activity_ui__audit_d_map_source = .map save attached

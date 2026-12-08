@@ -89,6 +89,11 @@ Un fichier **JSON compressé en gzip** (`<univers>.verseengine.json.gz`). L'impo
 
 Taille : **32 Mio** envoyés au plus (comme une carte), **128 Mio** une fois décompressé (bombe gzip). Lecture hors du fil asynchrone. Champs inconnus refusés (`deny_unknown_fields`).
 
+**Extensions** : `extensions` (facultatif) range les sections propres à un bot dérivé, `nom` →
+contenu libre (32 sections au plus, nom en `a-z0-9._-`, 64 caractères). Une section que ce bot ne
+lit pas (`known_extension`) est ignorée, jamais refusée ; l'assistant d'import la signale
+(`ignored_extensions` du résumé). Le même fichier passe ainsi d'un bot à l'autre.
+
 | Contrôle | Règle |
 |---|---|
 | Version | `format` exact, `1 ≤ format_version ≤ 1` |

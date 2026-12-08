@@ -575,6 +575,9 @@ function UniverseFileSection({ summary, t }: { summary: UniverseFileSummary; t: 
       </ul>
       {summary.moved_to_central > 0 && <p className="muted small-text">{t('activity_ui__universe_file_moved_to_central', { count: summary.moved_to_central })}</p>}
       {summary.dropped > 0 && <p className="import-warning small-text">{t('activity_ui__universe_file_dropped', { count: summary.dropped })}</p>}
+      {(summary.ignored_extensions?.length ?? 0) > 0 && (
+        <p className="import-warning small-text">{t('activity_ui__universe_file_ignored_extensions', { names: summary.ignored_extensions!.join(', ') })}</p>
+      )}
       <p className="muted small-text">{t('activity_ui__universe_file_players_excluded')}</p>
     </fieldset>
   );

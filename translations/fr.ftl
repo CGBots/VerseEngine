@@ -3292,6 +3292,7 @@ activity_ui__universe_file_shops = Boutiques : { $count }
 activity_ui__universe_file_map_source = Sauvegarde .map d'Azgaar jointe
 activity_ui__universe_file_moved_to_central = { $count } zone(s) ou table(s) de fouille d'un salon ajouté à la main seront rattachées au salon générique du lieu.
 activity_ui__universe_file_dropped = { $count } zone(s) ou table(s) de fouille d'un salon ajouté à la main seront ignorées (le salon générique du lieu en a déjà une).
+activity_ui__universe_file_ignored_extensions = Sections propres à un autre bot, ignorées ici : { $names }.
 activity_ui__universe_file_players_excluded = Les joueurs ne sont pas repris : personnages, inventaires, voyages et journal repartent de zéro.
 activity_ui__audit_k_universe_export = { $actor } exporte l'univers
 activity_ui__audit_d_map_source = Sauvegarde .map jointe

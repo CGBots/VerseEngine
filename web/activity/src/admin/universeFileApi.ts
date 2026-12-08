@@ -28,6 +28,8 @@ export interface UniverseFileSummary {
   moved_to_central: number;
   /** … ignorées (salon générique déjà pris). */
   dropped: number;
+  /** Sections d'un autre bot que celui-ci ne sait pas lire (ignorées à l'import). */
+  ignored_extensions?: string[];
 }
 
 export type UploadedUniverseFile = UploadedMap & { universe_file: UniverseFileSummary };

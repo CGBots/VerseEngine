@@ -362,6 +362,7 @@ pub fn build_file(s: &Snapshot, now: u64) -> UniverseFile {
         },
         map_source: s.map_source.as_ref().map(|(name, bytes)| FileMapSource::new(name.clone(), bytes)),
         skipped,
+        extensions: Default::default(),
     }
 }
 
