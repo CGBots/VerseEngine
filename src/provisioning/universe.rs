@@ -58,7 +58,7 @@ pub async fn create_universe(p: &mut Provisioner, new: NewUniverse<'_>) -> Resul
     }
 
     let now = Utc::now();
-    let universe = Universe {
+    let universe = Universe { weather_climate: None,
         universe_id: ObjectId::new(),
         name,
         creator_id: new.creator_id,

@@ -489,7 +489,7 @@ mod tests {
                 let (c1, c2, road) = (random_id(), random_id(), random_id());
                 let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
                 // Univers importé : Harwick (bourg 1) et Westham (bourg 2), route secrète.
-                let universe = crate::database::universe::Universe {
+                let universe = crate::database::universe::Universe { weather_climate: None,
                     universe_id: uid, name: "Édition de carte (test)".into(), creator_id: 42, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0,
                     fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS,                     theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS,
                 };

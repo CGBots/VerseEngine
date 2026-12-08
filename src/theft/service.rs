@@ -663,7 +663,7 @@ mod integration {
         thefts::ensure_indexes().await;
             let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
         let universe_id = ObjectId::new();
-        let u = crate::database::universe::Universe {
+        let u = crate::database::universe::Universe { weather_climate: None,
             universe_id,
             name: "Vol".into(),
             creator_id: 1,

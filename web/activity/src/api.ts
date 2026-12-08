@@ -69,6 +69,8 @@ export interface SessionInfo {
   admin_mode_available: boolean;
   /** `null` si le temps de l'univers est à l'arrêt. */
   universe_clock: { origin: number; phase_duration_secs: number } | null;
+  /** Météo de l'univers ; `null` : pas de météo (ou temps à l'arrêt). */
+  weather: import('./weather').WeatherInfo | null;
   server_time: number;
 }
 
@@ -642,6 +644,11 @@ export interface UniverseSettings {
   can_set_fog: boolean;
   universe_clock: { origin: number; phase_duration_secs: number } | null;
   speed_range: [number, number];
+  /** Climat de la météo ; `''` : pas de météo. */
+  weather_climate?: string;
+  /** Climats proposés. */
+  climates?: string[];
+  weather?: import('./weather').WeatherInfo | null;
 }
 
 /** Sauvegarde .map gardée avec l'univers. */

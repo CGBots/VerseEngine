@@ -458,7 +458,7 @@ mod integration {
         admin_shops::ensure_indexes().await;
         let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
         let universe_id = ObjectId::new();
-        Universe {
+        Universe { weather_climate: None,
             universe_id, name: "Shop test".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: false,
             theft_delay_secs: 0, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS,
         }

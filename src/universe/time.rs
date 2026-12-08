@@ -287,6 +287,10 @@ async fn process_universe_phase_change(universe_id: mongodb::bson::oid::ObjectId
             }
         };
 
+    // Météo du jour, ajoutée sous l'annonce (univers avec un climat seulement).
+    let universe = crate::database::universe::get_universe_by_id(universe_id).await.ok().flatten();
+    let now = Utc::now().timestamp().max(0) as u64;
+
     let bot_user_id = match http.get_current_user().await {
         Ok(u) => u.id,
         Err(e) => {
@@ -307,7 +311,10 @@ async fn process_universe_phase_change(universe_id: mongodb::bson::oid::ObjectId
                         Ok(g) => g.preferred_locale,
                         Err(_) => "fr".to_string()
                     };
-                    let msg = tr_locale!(locale.as_str(), phase.get_message_key());
+                    let mut msg = tr_locale!(locale.as_str(), phase.get_message_key());
+                    if let Some(line) = universe.as_ref().and_then(|u| crate::weather::announcement(u, now, locale.as_str())) {
+                        msg = format!("{msg}\n{line}");
+                    }
                     let http_clone = http.clone();
                     let channel = ChannelId::new(channel_id.id);
                     let server_id = server.server_id;

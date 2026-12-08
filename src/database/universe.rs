@@ -95,6 +95,11 @@ pub struct Universe {
     /// après un essai infructueux (recherche de routes secrètes). Absent : 5 minutes.
     #[serde(default = "default_travel_attempt_cooldown_secs")]
     pub travel_attempt_cooldown_secs: u64,
+
+    /// Météo (`docs/activity/WEATHER_SPEC.md`) : identifiant du climat (`tempere`, `aride`…).
+    /// Absent : pas de météo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_climate: Option<String>,
 }
 
 /// Délai par défaut entre deux tentatives de voyage infructueuses.
@@ -289,7 +294,7 @@ impl Universe {
     /// ```
     #[allow(unused)]
     pub fn clone(&self) -> Self {
-        Self {
+        Self { weather_climate: self.weather_climate.clone(),
             universe_id: self.universe_id.clone(),
             name: self.name.clone(),
             creator_id: self.creator_id.clone(),
@@ -722,7 +727,7 @@ mod test {
 
     /// Insère un univers de test appartenant à `creator_id` et retourne son identifiant.
     async fn insert_universe(creator_id: u64) -> ObjectId {
-        let universe = Universe {
+        let universe = Universe { weather_climate: None,
             universe_id: ObjectId::new(),
             name: "test".to_string(),
             creator_id,
@@ -816,6 +821,20 @@ mod test {
 }
 
 /// Délai entre deux tentatives de voyage infructueuses.
+/// Météo : climat de l'univers (`None` : pas de météo).
+pub async fn set_weather_climate(universe_id: ObjectId, climate: Option<&str>) -> mongodb::error::Result<()> {
+    let update = match climate {
+        Some(c) => doc! {"$set": {"weather_climate": c}},
+        None => doc! {"$unset": {"weather_climate": ""}},
+    };
+    get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<Universe>(UNIVERSES_COLLECTION_NAME)
+        .update_one(doc! {"_id": universe_id}, update)
+        .await
+        .map(|_| ())
+}
+
 pub async fn set_travel_attempt_cooldown(universe_id: ObjectId, secs: u64) -> mongodb::error::Result<()> {
     get_db_client().await
         .database(VERSEENGINE_DB_NAME)

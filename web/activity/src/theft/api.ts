@@ -67,6 +67,8 @@ export const theftApi = {
 export interface UniverseSettingsBody {
   time_modifier: number;
   time_origin_secs: number;
+  /** Climat de la météo, `''` pour aucune. Absent : inchangé. */
+  weather_climate?: string;
 }
 export const universeTheftApi = {
   settings: <T>() => api<T & Partial<UniverseTheftSettings>>('/admin/universe/settings'),

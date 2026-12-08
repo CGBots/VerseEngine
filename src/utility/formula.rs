@@ -6,7 +6,8 @@
 //! `minute` (0 à 59) et `jour` (numéro du jour depuis l'origine du temps de l'univers), selon
 //! l'horloge de l'univers ; `groupe` (taille du groupe du joueur, lui compris), `presents`
 //! (personnages au même endroit, lui compris), `lieu` (nom du lieu, vide sur une route),
-//! `en_route` (vrai en voyage) et `objet("Nom")` (exemplaires de l'objet dans son inventaire).
+//! `en_route` (vrai en voyage), `meteo` (temps qu'il fait : `canicule`, `beau`, `nuageux`,
+//! `pluie`, `tempete`, vide sans météo) et `objet("Nom")` (exemplaires de l'objet dans son inventaire).
 //!
 //! Le texte est lu une fois ([`Formula::parse`]) puis évalué avec les valeurs des personnages
 //! et un tirage de dés fournis par l'appelant : la lecture ne touche pas à la base.
@@ -97,6 +98,8 @@ pub struct Context {
     /// Nom du lieu ; vide sur une route.
     pub place: Option<String>,
     pub on_road: Option<bool>,
+    /// Temps qu'il fait (`canicule`, `beau`, `nuageux`, `pluie`, `tempete`) ; vide sans météo.
+    pub weather: Option<String>,
     /// Exemplaires possédés, par nom d'objet en minuscules ([`item_key`]). Absent : 0.
     pub items: Option<std::collections::HashMap<String, u64>>,
 }
@@ -116,6 +119,7 @@ enum Native {
     Present,
     Place,
     OnRoad,
+    Weather,
 }
 
 impl Native {
@@ -128,6 +132,7 @@ impl Native {
             "presents" | "présents" | "present" | "présent" => Some(Native::Present),
             "lieu" | "place" => Some(Native::Place),
             "en_route" | "on_road" | "en_voyage" | "travelling" | "traveling" => Some(Native::OnRoad),
+            "meteo" | "météo" | "weather" => Some(Native::Weather),
             _ => None,
         }
     }
@@ -141,6 +146,7 @@ impl Native {
             Native::Present => "presents",
             Native::Place => "lieu",
             Native::OnRoad => "en_route",
+            Native::Weather => "meteo",
         }
     }
 
@@ -155,6 +161,7 @@ impl Native {
             Native::Present => Value::Num(c.present.ok_or_else(missing)? as f64),
             Native::Place => Value::Text(c.place.clone().ok_or_else(missing)?),
             Native::OnRoad => Value::Bool(c.on_road.ok_or_else(missing)?),
+            Native::Weather => Value::Text(c.weather.clone().ok_or_else(missing)?),
         })
     }
 }
@@ -862,11 +869,13 @@ mod tests {
             present: Some(5),
             place: Some("Temple".into()),
             on_road: Some(false),
+            weather: Some("pluie".into()),
             items: Some([("barque".to_string(), 1), ("clé d'or".to_string(), 2)].into_iter().collect()),
         };
         let at = |text: &str| Formula::parse(text).unwrap().eval_at(&|_, _| None, &ctx, &mut |n| n, &mut Vec::new());
         assert_eq!(at("groupe >= 3 et presents > groupe"), Ok(Value::Bool(true)));
         assert_eq!(at("lieu = \"temple\" et non en_route"), Ok(Value::Bool(true)));
+        assert_eq!(at("meteo = \"Pluie\" et météo != \"beau\""), Ok(Value::Bool(true)));
         assert_eq!(at("objet(\"Barque\") >= 1"), Ok(Value::Bool(true)));
         assert_eq!(at("objet(\" Clé d'or \") * 10"), Ok(Value::Num(20.0)));
         assert_eq!(at("item(\"Rame\")"), Ok(Value::Num(0.0)), "an item not owned counts 0");

@@ -373,6 +373,7 @@ async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenReques
         "user": UserDto { id: user.id.to_string(), username: user.username, global_name: user.global_name, avatar: user.avatar },
         "guild_id": guild_id.to_string(),
         "universe_clock": universe.as_ref().map(universe_clock).unwrap_or(serde_json::Value::Null),
+        "weather": universe.as_ref().map(|u| crate::weather::activity_json(u, now_secs())).unwrap_or(serde_json::Value::Null),
         "universe": universe.map(|u| UniverseDto { id: u.universe_id.to_hex(), name: u.name }),
         "can_import": can_import,
         "is_creator": universe_creator,
@@ -425,6 +426,7 @@ async fn me_session(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(json!({
         "guild_id": s.guild_id.to_string(),
         "universe_clock": universe.as_ref().map(universe_clock).unwrap_or(serde_json::Value::Null),
+        "weather": universe.as_ref().map(|u| crate::weather::activity_json(u, now_secs())).unwrap_or(serde_json::Value::Null),
         "universe": universe.map(|u| UniverseDto { id: u.universe_id.to_hex(), name: u.name }),
         "can_import": can_import,
         "is_creator": is_creator,
@@ -1885,7 +1887,7 @@ mod tests {
 
     #[test]
     fn the_universe_clock_matches_the_bot() {
-        let mut u = crate::database::universe::Universe {
+        let mut u = crate::database::universe::Universe { weather_climate: None,
             universe_id: Default::default(), name: "u".into(), creator_id: 1,
             global_time_modifier: 200, time_origin_timestamp: 1_700_000_000_000, creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
         };
@@ -2020,7 +2022,7 @@ mod tests {
         block_on(async {
             let universe_id = ObjectId::new();
             let creator = 9;
-            let universe = crate::database::universe::Universe {
+            let universe = crate::database::universe::Universe { weather_climate: None,
                 universe_id, name: "Brume".into(), creator_id: creator, global_time_modifier: 100,
                 time_origin_timestamp: 0, creation_timestamp: 0, fog_enabled: true, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS,
             };

@@ -8,19 +8,30 @@ import { joinDelay, splitDelay } from '../theft/model';
 import { AdminWindowFrame, errorKey, useServerData } from './AdminWindow';
 import { CurrencySettings } from './ShopAdmin';
 import { UniverseExportBox } from './UniverseExportBox';
+import type { WeatherInfo } from '../weather';
 import { clockFor, fromDateTimeInputs, parseSpeed, realDaySecs, toDateTimeInputs } from './universeSettingsModel';
+
+/** Noms des climats (`weather/mod.rs`). */
+const CLIMATE_LABEL: Record<string, string> = {
+  tempere: 'activity_ui__weather_climate_tempere',
+  aride: 'activity_ui__weather_climate_aride',
+  tropical: 'activity_ui__weather_climate_tropical',
+  froid: 'activity_ui__weather_climate_froid',
+};
 
 /**
  * Réglages de l'univers (mode admin) : vitesse du temps (en %), point zéro du temps (date et
  * heure : minuit du premier jour ; les jours se comptent ensuite à partir de lui), et brouillard
  * (créateur seulement). L'aperçu montre l'heure qu'aurait l'univers avec la saisie.
  */
-export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
+export function UniverseSettingsWindow({ t, onClose, onClock, onFog, onWeather }: {
   t: Translator;
   onClose: () => void;
   /** Horloge enregistrée : la barre du haut se met à jour sans attendre. */
   onClock: (clock: UniverseClockParams | null) => void;
   onFog: (enabled: boolean) => void;
+  /** Climat enregistré : la météo de la barre du haut se met à jour. */
+  onWeather?: (weather: WeatherInfo | null) => void;
 }) {
   const { data, error, reload } = useServerData(universeTheftApi.settings<UniverseSettings>);
   const [speed, setSpeed] = useState('');
@@ -36,6 +47,7 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
   const [attemptD, setAttemptD] = useState('');
   const [attemptH, setAttemptH] = useState('');
   const [attemptM, setAttemptM] = useState('');
+  const [climate, setClimate] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -58,6 +70,7 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
     setAttemptD(at.d);
     setAttemptH(at.h);
     setAttemptM(at.m);
+    setClimate(data.weather_climate ?? '');
   }, [data]);
 
   const modifier = data ? parseSpeed(speed, data.speed_range) : null;
@@ -73,8 +86,10 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
   const hasAttempt = data?.travel_attempt_cooldown_secs !== undefined;
   const attemptSecs = joinDelay(attemptD, attemptH, attemptM);
   const attemptChanged = hasAttempt && attemptSecs !== null && attemptSecs !== data.travel_attempt_cooldown_secs;
+  const hasWeather = data?.weather_climate !== undefined;
+  const weatherChanged = hasWeather && climate !== data.weather_climate;
   // Une saisie invalide empêche d'enregistrer le reste : le serveur refuserait tout.
-  const changed = (timeChanged || theftChanged || attemptChanged) && theftValid && (!hasAttempt || attemptSecs !== null);
+  const changed = (timeChanged || theftChanged || attemptChanged || weatherChanged) && theftValid && (!hasAttempt || attemptSecs !== null);
 
   const save = async () => {
     if (modifier === null) return;
@@ -87,8 +102,10 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
         time_origin_secs: originSecs,
         ...(hasTheft && delaySecs !== null ? { theft_delay_secs: delaySecs, theft_ping_victim: pingVictim } : {}),
         ...(hasAttempt && attemptSecs !== null ? { travel_attempt_cooldown_secs: attemptSecs } : {}),
+        ...(hasWeather ? { weather_climate: climate } : {}),
       });
       onClock(r.universe_clock);
+      if (r.weather !== undefined) onWeather?.(r.weather);
       setMessage(t('activity_ui__universe_settings_saved'));
       void reload();
     } catch (e) {
@@ -185,6 +202,23 @@ export function UniverseSettingsWindow({ t, onClose, onClock, onFog }: {
                   </span>
                 </fieldset>
                 <p className="muted">{t('activity_ui__travel_attempt_cooldown_help')}</p>
+              </>
+            )}
+            {hasWeather && (
+              <>
+                <h3>{t('activity_ui__weather_section')}</h3>
+                <label className="field">
+                  <span>{t('activity_ui__weather_climate')}</span>
+                  <select value={climate} onChange={(e) => setClimate(e.target.value)}>
+                    <option value="">{t('activity_ui__weather_none')}</option>
+                    {(data.climates ?? []).map((c) => (
+                      <option key={c} value={c}>
+                        {CLIMATE_LABEL[c] ? t(CLIMATE_LABEL[c]) : c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="muted">{t('activity_ui__weather_help')}</p>
               </>
             )}
             <div className="admin-toolbar">

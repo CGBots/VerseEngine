@@ -311,6 +311,16 @@ export function App({ connectFn = connect }: { connectFn?: typeof connect } = {}
       if (!isOutage(e)) setTravel(null);
     }
   }, []);
+  // Météo : à un nouveau jour, les prévisions reçues ne couvrent plus aujourd'hui ; la session
+  // est relue (au plus toutes les 30 s).
+  const lastWeatherLoad = useRef(0);
+  const refreshWeather = useCallback(() => {
+    if (Date.now() - lastWeatherLoad.current < 30_000) return;
+    lastWeatherLoad.current = Date.now();
+    void refreshSession()
+      .then((fresh) => setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, weather: fresh.weather } } : st)))
+      .catch(() => undefined);
+  }, []);
   // Les conditions de passage peuvent dépendre de l'heure de l'univers (`heure`, `minute`,
   // `jour`) : les destinations sont relues à chaque nouvelle heure, au plus toutes les 30 s
   // (univers très rapides).
@@ -507,7 +517,7 @@ export function App({ connectFn = connect }: { connectFn?: typeof connect } = {}
       if (has('universe_updated'))
         jobs.push(
           refreshSession()
-            .then((fresh) => setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, universe_clock: fresh.universe_clock, fog_enabled: fresh.fog_enabled } } : st)))
+            .then((fresh) => setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, universe_clock: fresh.universe_clock, weather: fresh.weather, fog_enabled: fresh.fog_enabled } } : st)))
             .catch(() => undefined),
         );
       // Rôles changés chez Discord : le serveur a déjà revérifié les droits ; sans eux, le mode
@@ -1088,6 +1098,8 @@ export function App({ connectFn = connect }: { connectFn?: typeof connect } = {}
           characterButton={{ picture: mapProps.playerPicture ?? character?.image_url ?? null, open, onToggle: togglePanel }}
           universeName={universe.name}
           clockParams={session.universe_clock}
+          weather={session.weather ?? null}
+          onWeatherStale={refreshWeather}
           adminAvailable={session.admin_mode_available}
           adminMode={adminMode}
           onToggleAdmin={() => {
@@ -1271,6 +1283,7 @@ export function App({ connectFn = connect }: { connectFn?: typeof connect } = {}
                   t={t}
                   onClose={() => setAdminWindow(null)}
                   onClock={(clock) => setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, universe_clock: clock } } : st))}
+                  onWeather={(weather) => setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, weather } } : st))}
                   onFog={(enabled) => {
                     setState((st) => (st.kind === 'ready' ? { kind: 'ready', session: { ...st.session, fog_enabled: enabled } } : st));
                     void loadMap();

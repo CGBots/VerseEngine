@@ -26,6 +26,7 @@ pub async fn context_for(universe: &Universe, group: Option<&TravelGroup>, chara
         present: Some(present),
         place: Some(place),
         on_road: Some(on_road),
+        weather: Some(crate::weather::current(universe, now).map(|w| w.id().to_string()).unwrap_or_default()),
         items: Some(item_counts(universe_id, character_id, items).await?),
     })
 }

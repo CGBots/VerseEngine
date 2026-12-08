@@ -31,6 +31,7 @@ mod backup;
 mod stats_admin;
 mod shuttle;
 mod property;
+mod weather;
 #[cfg(test)]
 mod test_support;
 

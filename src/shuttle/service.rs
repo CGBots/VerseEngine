@@ -976,7 +976,7 @@ mod integration {
             let coin = ObjectId::new();
             // Temps réel ; il est 07:58 dans l'univers : la course de 08:00 est à quai (arrêt 5 min).
             let origin_ms = ((now - (7 * 3600 + 58 * 60)) * 1000) as u128;
-            Universe {
+            Universe { weather_climate: None,
                 universe_id, name: "Shuttle test".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: origin_ms, creation_timestamp: 0, fog_enabled: false,
                 theft_delay_secs: 0, theft_ping_victim: false, currency_item_id: Some(coin), travel_attempt_cooldown_secs: 0,
             }

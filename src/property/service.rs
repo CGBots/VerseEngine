@@ -864,7 +864,7 @@ mod integration {
         let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
         let universe_id = ObjectId::new();
         let coin = ObjectId::new();
-        crate::database::universe::Universe {
+        crate::database::universe::Universe { weather_climate: None,
             universe_id,
             name: "Propriété test".into(),
             creator_id: 1,

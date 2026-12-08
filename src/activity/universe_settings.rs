@@ -43,6 +43,19 @@ pub struct SettingsRequest {
     /// Voyage : délai (secondes) après une tentative sans chemin. Absent : inchangé.
     #[serde(default)]
     pub travel_attempt_cooldown_secs: Option<u64>,
+    /// Météo : climat (`tempere`, `aride`, `tropical`, `froid`), ou `""` pour aucune météo.
+    /// Absent : inchangé.
+    #[serde(default)]
+    pub weather_climate: Option<String>,
+}
+
+/// Climat demandé : `Ok(None)` si inchangé, `Ok(Some(None))` pour retirer la météo.
+pub fn new_climate(req: &SettingsRequest) -> Result<Option<Option<crate::weather::Climate>>, &'static str> {
+    match req.weather_climate.as_deref() {
+        None => Ok(None),
+        Some("") => Ok(Some(None)),
+        Some(id) => crate::weather::Climate::from_id(id).map(|c| Some(Some(c))).ok_or("activity__universe_settings_bad_climate"),
+    }
 }
 
 /// Délai d'opposition du vol après la requête. Un délai trop grand pour la base est ramené au
@@ -74,7 +87,8 @@ pub fn settings_audit(before: &crate::database::universe::Universe, after: &crat
         .change("fog_enabled", before.fog_enabled, after.fog_enabled)
         .change("theft_delay_secs", n(before.theft_delay_secs), n(after.theft_delay_secs))
         .change("theft_ping_victim", before.theft_ping_victim, after.theft_ping_victim)
-        .change("travel_attempt_cooldown_secs", before.travel_attempt_cooldown_secs as i64, after.travel_attempt_cooldown_secs as i64);
+        .change("travel_attempt_cooldown_secs", before.travel_attempt_cooldown_secs as i64, after.travel_attempt_cooldown_secs as i64)
+        .change("weather_climate", before.weather_climate.clone().unwrap_or_default(), after.weather_climate.clone().unwrap_or_default());
     a.has_details().then_some(a)
 }
 
@@ -90,6 +104,9 @@ fn settings_json(u: &crate::database::universe::Universe, can_set_fog: bool) -> 
         "theft_delay_secs": u.theft_delay_secs,
         "theft_ping_victim": u.theft_ping_victim,
         "travel_attempt_cooldown_secs": u.travel_attempt_cooldown_secs,
+        "weather_climate": u.weather_climate.clone().unwrap_or_default(),
+        "climates": crate::weather::ALL_CLIMATES.map(|c| c.id()),
+        "weather": crate::weather::activity_json(u, now_secs()),
     })
 }
 
@@ -107,6 +124,7 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
     let old_modifier = u.global_time_modifier;
     let (modifier, origin_ms) = new_settings(&req, now_secs()).map_err(ApiError::bad_request)?;
     let theft_delay = new_theft_delay(&req, u.theft_delay_secs);
+    let climate = new_climate(&req).map_err(ApiError::bad_request)?;
     crate::database::universe::set_time_settings(u.universe_id, modifier, origin_ms).await?;
     if theft_delay != u.theft_delay_secs {
         crate::database::universe::set_theft_delay(u.universe_id, theft_delay).await?;
@@ -120,6 +138,11 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
     if let Some(ping) = req.theft_ping_victim.filter(|p| *p != u.theft_ping_victim) {
         crate::database::universe::set_theft_ping(u.universe_id, ping).await?;
         u.theft_ping_victim = ping;
+    }
+    if let Some(c) = climate.map(|c| c.map(|c| c.id().to_string())).filter(|c| *c != u.weather_climate) {
+        crate::database::universe::set_weather_climate(u.universe_id, c.as_deref()).await?;
+        tracing::info!(universe = %u.universe_id, user = s.user_id, climate = ?c, "univers : climat modifié");
+        u.weather_climate = c;
     }
     u.global_time_modifier = modifier;
     u.time_origin_timestamp = origin_ms;
@@ -147,7 +170,7 @@ mod tests {
     use super::*;
 
     fn req(m: u32, origin: u64) -> SettingsRequest {
-        SettingsRequest { time_modifier: m, time_origin_secs: origin, theft_delay_secs: None, theft_ping_victim: None, travel_attempt_cooldown_secs: None }
+        SettingsRequest { time_modifier: m, time_origin_secs: origin, theft_delay_secs: None, theft_ping_victim: None, travel_attempt_cooldown_secs: None, weather_climate: None }
     }
 
     #[test]

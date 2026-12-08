@@ -1158,3 +1158,4 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { flex-wra
 .help-table code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 600px) { .help-table td:first-child { width: 45%; } }
 .error-detail { max-width: min(560px, 90vw); font-size: 12px; overflow-wrap: anywhere; user-select: text; }
+.universe-clock .weather { font-size: 15px; line-height: 1; }
