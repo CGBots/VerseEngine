@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import type { Translator } from '../i18n';
 import type { LootItem, TheftState, TheftTarget, TheftTargets } from '../theft/api';
 import { canTake, clampLoot, END_KEY, lootLines, MAX_LOOT_LINES, resultToShow, sameTarget, setLootAmount, visibleTargets, type LootDraft } from '../theft/model';
@@ -62,6 +63,7 @@ export function TheftWindow({ t, state, targets, loot, busy, message, onStart, o
     <div ref={movable('theft')} className="theft-window floating-window" role="dialog" aria-label={t('activity_ui__theft_title')}>
       <header className="window-header">
         <h2>{t('activity_ui__theft_title')}{mine && <span className="muted"> · {mine.target_name}</span>}</h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

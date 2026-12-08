@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import type { InventoryView, ItemTarget, Salon } from '../api';
 import { Countdown } from './Countdown';
 import type { Translator } from '../i18n';
@@ -81,6 +82,7 @@ export function InventoryWindow({ t, inventory, onUse, onApply, loadTargets, loa
           {t('activity_ui__inventory')}
           {inventory && <span className="muted"> · {inventory.items.length}</span>}
         </h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

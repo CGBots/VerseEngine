@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import type { RecipeBook, RecipeView } from '../api';
 import type { Translator } from '../i18n';
 import { clampQuantity } from '../occupation';
@@ -76,6 +77,7 @@ export function CraftWindow({ t, book, canStart, busy, message, onStart, onClose
     <div ref={movable('craft')} className="craft-window floating-window" role="dialog" aria-label={t('activity_ui__craft')}>
       <header className="window-header">
         <h2>{t('activity_ui__craft')}</h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

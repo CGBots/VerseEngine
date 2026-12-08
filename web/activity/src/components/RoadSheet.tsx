@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import { createPortal } from 'react-dom';
 import { ApiError, roadApi, type PublishReport, type RoadSheetView } from '../api';
 import { openExternal } from '../discord';
@@ -93,6 +94,7 @@ export function RoadSheet({ roadId, t, locale, version, onOpenPlace, onClose }: 
   const header = (
     <header className="window-header">
       <h2>{sheet?.name ?? t('activity_ui__road_sheet')}</h2>
+      <CollapseButton t={t} />
       <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
         <CloseIcon size={18} />
       </button>

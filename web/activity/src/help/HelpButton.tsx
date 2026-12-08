@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { CollapseButton } from '../components/WindowCollapse';
 import { createPortal } from 'react-dom';
 import type { Translator } from '../i18n';
 import { CloseIcon } from '../components/icons/Icons';
@@ -97,6 +98,7 @@ export function HelpPage({ t, topic, onClose }: { t: Translator; topic: HelpTopi
     >
       <header className="window-header">
         <h2>📖 {page.title}</h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

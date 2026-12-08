@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import { placeApi, type BurgInfo, type PlaceLore as Lore } from '../api';
 import type { Translator } from '../i18n';
 import { formatPopulation } from '../placeSheet';
@@ -44,6 +45,7 @@ export function PlaceLore({ placeId, t, locale, onClose, propertyVersion = 0 }: 
     <aside ref={movable('place-lore')} className="place-lore" aria-label={t('activity_ui__place_lore')}>
       <header className="window-header">
         <h2>{lore.name}</h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

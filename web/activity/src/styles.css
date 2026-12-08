@@ -1159,3 +1159,19 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { flex-wra
 @media (max-width: 600px) { .help-table td:first-child { width: 45%; } }
 .error-detail { max-width: min(560px, 90vw); font-size: 12px; overflow-wrap: anywhere; user-select: text; }
 .universe-clock .weather { font-size: 15px; line-height: 1; }
+
+/* Fenêtre réduite (bouton − de l'en-tête, `WindowCollapse.tsx`) : seul l'en-tête reste. Sur
+   ordinateur elle garde sa place en haut ; sur téléphone elle descend en bas de l'écran. */
+.window-collapse { margin-left: auto; }
+.window-collapse span { font-size: 20px; line-height: 1; font-weight: 700; }
+.window-collapse + .icon-button { margin-left: -4px; }
+.window-summary { display: none; }
+[data-collapsed] .window-summary { display: block; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+[data-collapsed] {
+  padding: 8px 12px !important; gap: 0 !important; bottom: auto !important; height: auto !important;
+  min-height: 0 !important; max-height: none !important; overflow: hidden !important; resize: none !important;
+}
+[data-collapsed] > :not(.window-header) { display: none !important; }
+@media (max-width: 640px) {
+  [data-collapsed] { top: auto !important; bottom: 8px !important; }
+}

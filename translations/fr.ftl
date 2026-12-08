@@ -4131,3 +4131,5 @@ activity_ui__help_lang = fr
 activity_ui__help_title = Aide et signalement
 activity_ui__help_text = Un bug, un abus ou un joueur à signaler ? Passez sur le serveur d'aide ou écrivez à { support_link }.
 activity_ui__help_server = Serveur d'aide
+activity_ui__window_collapse = Réduire la fenêtre
+activity_ui__window_expand = Agrandir la fenêtre

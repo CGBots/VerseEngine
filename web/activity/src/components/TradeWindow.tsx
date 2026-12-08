@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import type { InventoryView, TravelState } from '../api';
 import type { Translator } from '../i18n';
 import type { TradeSide, TradeState } from '../trade/api';
@@ -102,6 +103,7 @@ export function TradeWindow({ t, state, travel, myId, inventory, busy, message, 
     <div ref={movable('trade')} className="trade-window floating-window" role="dialog" aria-label={t('activity_ui__trade_title')}>
       <header className="window-header">
         <h2>{t('activity_ui__trade_title')}{trade && <span className="muted"> · {trade.partner.name}</span>}</h2>
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

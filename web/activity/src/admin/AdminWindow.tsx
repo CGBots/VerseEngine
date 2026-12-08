@@ -2,16 +2,27 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ApiError } from '../api';
 import type { Translator } from '../i18n';
 import { CloseIcon } from '../components/icons/Icons';
+import { CollapseButton } from '../components/WindowCollapse';
 import { movable } from '../windowMove';
 
 export const errorKey = (e: unknown) => (e instanceof ApiError ? e.key : 'activity__internal_error');
 
 /** Fenêtre du mode admin, ouverte depuis la barre d'actions (même cadre que Voyage et Craft). */
-export function AdminWindowFrame({ t, title, className, onClose, children }: { t: Translator; title: string; className?: string; onClose: () => void; children: ReactNode }) {
+export function AdminWindowFrame({ t, title, className, onClose, children, summary }: {
+  t: Translator;
+  title: string;
+  className?: string;
+  onClose: () => void;
+  children: ReactNode;
+  /** Ligne affichée à côté du titre quand la fenêtre est réduite. */
+  summary?: ReactNode;
+}) {
   return (
     <div ref={movable(className ?? title)} className={`admin-window floating-window${className ? ` ${className}` : ''}`} role="dialog" aria-label={title}>
       <header className="window-header">
         <h2>{title}</h2>
+        {summary && <span className="muted window-summary">{summary}</span>}
+        <CollapseButton t={t} />
         <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
           <CloseIcon size={18} />
         </button>

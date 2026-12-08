@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { CollapseButton } from './WindowCollapse';
 import { createPortal } from 'react-dom';
 import { ApiError, placeApi, type PlaceSheetView, type PublishReport, type PublishStatus } from '../api';
 import { theftApi } from '../theft/api';
@@ -124,6 +125,7 @@ export function PlaceSheet({ placeId, t, locale, version, onOpenRoad, onClose }:
   const header = (
     <header className="window-header">
       <h2>{sheet?.name ?? t('activity_ui__place_sheet')}</h2>
+      <CollapseButton t={t} />
       <button type="button" className="icon-button" aria-label={t('activity_ui__close')} title={t('activity_ui__close')} onClick={onClose}>
         <CloseIcon size={18} />
       </button>

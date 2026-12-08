@@ -4120,3 +4120,5 @@ activity_ui__help_lang = en
 activity_ui__help_title = Help and reports
 activity_ui__help_text = A bug, abuse or a player to report? Join the help server or write to { support_link }.
 activity_ui__help_server = Help server
+activity_ui__window_collapse = Minimise the window
+activity_ui__window_expand = Expand the window
