@@ -1,4 +1,4 @@
-//! `/property` (« propriete ») et `/adminproperty` (« adminpropriete ») : propriétés privées
+//! `/property` (« propriete ») et `/adminproperty` (« admin_propriete ») : propriétés privées
 //! (`docs/activity/PROPERTY_SPEC.md`).
 //!
 //! Joueur : `list`, `buy`, `enter` (sans clé : avertissement « violation de propriété » et bouton

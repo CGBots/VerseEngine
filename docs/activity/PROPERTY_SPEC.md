@@ -3,7 +3,7 @@
 Une **propriété** est un **salon Discord privé** dans la catégorie d'un lieu (une maison dans un
 bourg). Elle appartient à l'univers (à vendre ou non) ou à un joueur. Seuls le propriétaire et les
 joueurs qu'il autorise la voient et y écrivent. Mêmes règles par les commandes `/property`
-(« propriete »), `/adminproperty` (« adminpropriete ») et par l'activité : service partagé
+(« propriete »), `/adminproperty` (« admin_propriete ») et par l'activité : service partagé
 `src/property/service.rs` (règles pures dans `src/property/logic.rs`, Discord dans
 `src/property/notify.rs`, base dans `src/database/properties.rs`, API dans
 `src/activity/property_api.rs`, front dans `web/activity/src/property/`).
