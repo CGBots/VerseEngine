@@ -226,7 +226,9 @@ pub fn activity_json(universe: &crate::database::universe::Universe, now: u64) -
     serde_json::json!({ "climate": climate.id(), "days": days })
 }
 
-/// Ligne de météo ajoutée aux annonces jour/nuit. `None` sans météo.
+pub mod command;
+
+/// Météo du jour (saison et temps) : réponse de `/météo`. `None` sans météo.
 pub fn announcement(universe: &crate::database::universe::Universe, now: u64, locale: &str) -> Option<String> {
     let weather = current(universe, now)?;
     let day = crate::universe::time::world_time(universe, now)?.day;

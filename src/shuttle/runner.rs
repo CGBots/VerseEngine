@@ -1,6 +1,6 @@
 //! Marche des navettes : un seul minuteur (`utility::timer`) réveillé au prochain évènement de
 //! toutes les lignes (arrivée, départ, changement de route), qui déplace les groupes à bord et
-//! annonce les arrêts dans les salons des lieux.
+//! annonce les arrêts dans les salons des lieux où un joueur est présent (sinon rien : moins de bruit).
 //!
 //! Rien n'est stocké d'un réveil à l'autre : la position de chaque navette se recalcule à partir
 //! de l'horaire (`logic`). Au démarrage du bot ([`setup`]), chaque groupe à bord est replacé là où
@@ -99,11 +99,21 @@ impl Effects {
                 crate::travel::logic::manage_roles(http.clone(), guild, user, add, remove).await;
             }
             for (place, message) in self.announces {
+                // Personne dans le lieu : l'annonce ne servirait à personne (moins de bruit pour
+                // les spectateurs).
+                if !someone_at(&place).await {
+                    continue;
+                }
                 let channel = crate::travel::service::place_channel(&http, &place).await;
                 crate::travel::service::announce(&http, channel, message).await;
             }
         });
     }
+}
+
+/// Au moins un joueur arrêté dans le lieu (erreur de lecture : on annonce quand même).
+async fn someone_at(place: &Place) -> bool {
+    crate::theft::service::present_players(place.universe_id, place.category_id).await.map(|p| !p.is_empty()).unwrap_or(true)
 }
 
 // ---------------------------------------------------------------------------

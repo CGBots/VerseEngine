@@ -340,6 +340,8 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
             args.set("user", name);
             args.set("destination", destination.name.clone());
             let content = get_by_locale(actor.locale, "travel__moving_to_place", None, Some(&args));
+            // Depuis l'activité : annoncé au lieu quitté seulement s'il y reste quelqu'un.
+            let nobody_left = matches!(announce_in, Announce::AtPosition) && !crate::theft::service::present_players(server.universe_id, source_place_id).await.map(|p| !p.is_empty()).unwrap_or(true);
             let channel = match announce_in {
                 Announce::In(c) => Some(c),
                 Announce::AtPosition => match get_place_by_category_id(server.universe_id, source_place_id).await? {
@@ -347,7 +349,9 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
                     None => None,
                 },
             };
-            announce(http, channel, content).await;
+            if !nobody_left {
+                announce(http, channel, content).await;
+            }
             Ok(key)
         }
     }

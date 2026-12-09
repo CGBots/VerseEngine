@@ -91,6 +91,8 @@ Dans le premier salon textuel du lieu (comme les voyages), en français :
 - terminus ; montée et descente d'un groupe.
 Pas d'annonce des départs (l'arrivée annonce déjà le départ) ni des lieux traversés sans arrêt.
 Un arrêt manqué de plus de 2 minutes (bot arrêté, réveil en retard) n'est pas annoncé.
+Une annonce n'est envoyée que si au moins un joueur est arrêté dans le lieu (passagers qui
+descendent compris) : un salon vide ne reçoit rien, les spectateurs ne sont pas noyés.
 
 ## Minuteur et redémarrage
 
