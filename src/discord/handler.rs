@@ -99,7 +99,12 @@ impl EventHandler for Handler {
     }
 
     /// Le bot quitte un serveur (ou en est retiré).
-    async fn guild_delete(&self, _ctx: Context, _incomplete: serenity::all::UnavailableGuild, _full: Option<serenity::all::Guild>) {
+    /// Hors panne (`unavailable`), le serveur est détaché de son univers s'il ne porte plus ni lieu
+    /// ni route et n'est pas le dernier (`universe::removal`).
+    async fn guild_delete(&self, _ctx: Context, incomplete: serenity::all::UnavailableGuild, _full: Option<serenity::all::Guild>) {
+        if !incomplete.unavailable {
+            tokio::spawn(crate::universe::removal::on_bot_removed(incomplete.id.get()));
+        }
         crate::activity::events::notify_servers_changed();
     }
 

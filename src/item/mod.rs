@@ -7,7 +7,6 @@ pub mod place_subcommand;
 pub mod use_subcommand;
 pub mod consume_subcommand;
 pub mod delete_subcommand;
-pub mod populate_test_subcommand;
 pub mod protect_subcommand;
 pub mod service;
 pub mod spot;
@@ -18,7 +17,6 @@ use crate::item::place_subcommand::item_place;
 use crate::item::use_subcommand::item_use;
 use crate::item::consume_subcommand::consume;
 use crate::item::delete_subcommand::delete;
-use crate::item::populate_test_subcommand::populate_test;
 use crate::item::protect_subcommand::item_protect;
 use crate::item::apply_subcommand::{item_action, item_apply};
 use crate::discord::poise_structs::{Context, Error, Data};
@@ -110,5 +108,5 @@ pub enum ItemUsage{
     None //Pas d'usage => Pour des items purement décoratif ou de lore
 }
 
-#[poise::command(slash_command, subcommands("create", "lookup_subcommand", "item_place", "item_use", "item_apply", "item_action", "consume", "delete", "populate_test", "item_protect"))]
+#[poise::command(slash_command, subcommands("create", "lookup_subcommand", "item_place", "item_use", "item_apply", "item_action", "consume", "delete", "item_protect"))]
 pub async fn item( _ctx: Context<'_>, ) -> Result<(), Error> { Ok(()) }

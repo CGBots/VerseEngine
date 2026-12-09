@@ -10,11 +10,9 @@ use serenity::all::{CreateInteractionResponse, CreateInteractionResponseMessage,
 use crate::item::ItemUsage;
 use std::str::FromStr;
 
-#[poise::command(slash_command, guild_only, rename = "consume")]
+#[poise::command(slash_command, guild_only, rename = "item_consume")]
 pub async fn consume(
     ctx: Context<'_>,
-    #[description_localized("fr", "Salon visé par un effet « salon » sans nom (un salon du lieu)")]
-    #[description = "Channel for a « salon » effect without a name (a channel of the place)"]
     #[channel_types("Text", "News", "Forum")]
     salon: Option<serenity::all::GuildChannel>,
 ) -> Result<(), Error> {

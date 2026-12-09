@@ -140,6 +140,7 @@ impl Inventory {
         Ok(result.modified_count > 0)
     }
 
+    #[cfg(test)]
     pub async fn add_item_to_inventory(universe_id: ObjectId, holder_id: ObjectId, holder_type: HolderType, item_id: ObjectId, amount: u64) -> mongodb::error::Result<ObjectId> {
         let db_client = get_db_client().await;
         let collection = db_client
