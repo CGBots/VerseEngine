@@ -1,6 +1,7 @@
 //! # Export des données personnelles d'un joueur (droit d'accès et portabilité)
 //!
-//! `/mes_données` (serveur ou message privé) envoie au joueur, en message privé, un fichier JSON
+//! `/mes_données` (serveur ou message privé) et le bouton des paramètres de l'activité
+//! (`POST /api/me/data`) envoient au joueur, en message privé, un fichier JSON
 //! de tous les documents de la base qui le concernent, tous univers confondus : personnages et
 //! leurs inventaires, voyages, routes connues, propriétés, échanges, vols, journal des
 //! opérations, univers créés, etc. ([`sources`]).
@@ -101,28 +102,29 @@ pub async fn collect(user_id: u64, now: u64) -> mongodb::error::Result<Value> {
 #[poise::command(slash_command, rename = "my_data")]
 pub async fn my_data(ctx: Context<'_>) -> Result<(), Error> {
     let Ok(_) = ctx.defer_ephemeral().await else { return Err("reply__reply_failed".into()) };
-    let user_id = ctx.author().id.get();
-    let locale = crate::activity::http::normalize_locale(ctx.locale()).to_string();
-    let result: Result<&'static str, Error> = async {
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
-        let data = collect(user_id, now).await?;
-        let bytes = serde_json::to_vec_pretty(&data)?;
-        if bytes.len() > MAX_ATTACHMENT {
-            tracing::warn!(user = user_id, size = bytes.len(), "export des données : fichier trop gros pour Discord");
-            return Err("my_data__too_big".into());
-        }
-        let msg = CreateMessage::new().content(crate::translation::get_by_locale(&locale, "my_data__dm", None, None)).add_file(CreateAttachment::bytes(bytes, "verseengine-mes-donnees.json"));
-        match UserId::new(user_id).direct_message(ctx.serenity_context().http.as_ref(), msg).await {
-            Ok(_) => Ok("my_data__sent"),
-            Err(e) => {
-                tracing::warn!(user = user_id, error = %e, "export des données : message privé non envoyé");
-                Err("my_data__dm_failed".into())
-            }
-        }
-    }
-    .await;
+    let locale = crate::activity::http::normalize_locale(ctx.locale());
+    let result = send(ctx.serenity_context().http.as_ref(), ctx.author().id.get(), locale).await;
     let Ok(_) = reply(ctx, result).await else { return Err("reply__reply_failed".into()) };
     Ok(())
+}
+
+/// Rassemble les données du joueur et les lui envoie en message privé (commande et activité).
+pub async fn send(http: &serenity::all::Http, user_id: u64, locale: &str) -> Result<&'static str, Error> {
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let data = collect(user_id, now).await?;
+    let bytes = serde_json::to_vec_pretty(&data)?;
+    if bytes.len() > MAX_ATTACHMENT {
+        tracing::warn!(user = user_id, size = bytes.len(), "export des données : fichier trop gros pour Discord");
+        return Err("my_data__too_big".into());
+    }
+    let msg = CreateMessage::new().content(crate::translation::get_by_locale(locale, "my_data__dm", None, None)).add_file(CreateAttachment::bytes(bytes, "verseengine-mes-donnees.json"));
+    match UserId::new(user_id).direct_message(http, msg).await {
+        Ok(_) => Ok("my_data__sent"),
+        Err(e) => {
+            tracing::warn!(user = user_id, error = %e, "export des données : message privé non envoyé");
+            Err("my_data__dm_failed".into())
+        }
+    }
 }
 
 #[cfg(test)]

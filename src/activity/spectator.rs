@@ -120,6 +120,14 @@ async fn character_delete(
     Ok(Json(serde_json::json!({ "result": "character_delete__done" })))
 }
 
+/// Paramètres, « Recevoir mes données » : export des données personnelles en message privé.
+async fn my_data(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = crate::activity::http::ActionGuard::acquire(&state, s.user_id)?;
+    let http = bot_http(&state)?;
+    let result = crate::personal_data::send(http.as_ref(), s.user_id, s.locale).await.map_err(|e| crate::activity::http::service_error(&e))?;
+    Ok(Json(serde_json::json!({ "result": result })))
+}
+
 async fn become_spectator(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
     if !is_spectator(&s).await? {
         return Err(ApiError::new(axum::http::StatusCode::CONFLICT, "create_character__character_already_existing"));
@@ -179,6 +187,7 @@ pub fn routes() -> Router<AppState> {
         .route("/me/character_request", post(character_request))
         .route("/me/character/delete", post(character_delete))
         .route("/me/spectator", post(become_spectator))
+        .route("/me/data", post(my_data))
         .route("/spectator/players", get(players))
 }
 

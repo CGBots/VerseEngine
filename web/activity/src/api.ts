@@ -214,6 +214,8 @@ export const newcomerApi = {
   /** Suppression définitive ; `name` : nom retapé, vérifié par le serveur. */
   deleteCharacter: (name: string) => api<{ result: string }>('/me/character/delete', { method: 'POST', body: JSON.stringify({ name }) }),
   spectate: () => api<{ role_given: boolean }>('/me/spectator', { method: 'POST' }),
+  /** Export des données personnelles, envoyé en message privé par le bot. */
+  myData: () => api<{ result: string }>('/me/data', { method: 'POST' }),
   players: () => api<{ groups: SpectatorGroup[]; server_time: number }>('/spectator/players'),
 };
 
