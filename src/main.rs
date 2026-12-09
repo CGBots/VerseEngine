@@ -29,6 +29,7 @@ mod shop;
 mod dashboard;
 mod backup;
 mod erasure;
+mod personal_data;
 mod stats_admin;
 mod shuttle;
 mod property;
