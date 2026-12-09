@@ -28,6 +28,7 @@ mod audit;
 mod shop;
 mod dashboard;
 mod backup;
+mod erasure;
 mod stats_admin;
 mod shuttle;
 mod property;
@@ -52,6 +53,22 @@ async fn main() -> ExitCode {
     if let Err(e) = init_db_client().await {
         eprintln!("Fatal: cannot initialize the database connection: {e:#}");
         return ExitCode::FAILURE;
+    }
+
+    // Après la restauration d'une sauvegarde : refait les effacements notés depuis, puis s'arrête
+    // sans lancer le bot (docs/activity/BACKUP_SPEC.md, « Restauration et effacements »).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("reapply-erasures") {
+        return match erasure::run_cli(args.get(2).map(String::as_str)).await {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("reapply-erasures: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if let Err(e) = constraint().await {

@@ -1,9 +1,14 @@
 //! # Suppression définitive d'un personnage par son joueur
 //!
-//! Personnage, inventaire (monnaie comprise), place dans son groupe, routes connues, objets
-//! protégés et délais de voyage partent **ensemble**, dans une transaction. Ses propriétés
-//! reviennent à l'univers et ses clés lui sont retirées (le balayage des propriétés rattrape un
-//! échec), puis le bot retire ses rôles. Les objets posés dans le monde et les journaux restent.
+//! Personnage, inventaire (monnaie comprise), place dans son groupe et données du joueur dans
+//! l'univers ([`player_collections`] : routes connues, délais de voyage, dernière visite de
+//! l'activité, salon local, recharges d'objets ; ses échanges terminés) partent **ensemble**, dans
+//! une transaction. Ses propriétés reviennent à l'univers et ses clés lui sont retirées (le
+//! balayage des propriétés rattrape un échec), puis le bot retire ses rôles. Les objets posés
+//! dans le monde et le journal des opérations (purgé après `AUDIT_RETENTION_DAYS`) restent.
+//!
+//! L'effacement est noté dans le journal des effacements (`crate::erasure`) : après la
+//! restauration d'une sauvegarde, [`erase_again`] le refait.
 //!
 //! Refusé pendant un voyage, une navette, un craft, une fouille, un échange ouvert ou un vol.
 //! Les erreurs sont des clés Fluent (`character_delete__…`).
@@ -51,6 +56,7 @@ pub async fn delete(http: Option<Arc<Http>>, universe_id: ObjectId, user_id: u64
     let _ = crate::property::service::abort(universe_id, user_id).await;
 
     erase(&character).await?;
+    crate::erasure::record(crate::erasure::Kind::Character, universe_id, Some(user_id));
 
     let audit = Audit::new(universe_id, "character.delete").by_named(user_id, character.name.clone()).target("player", user_id, character.name.clone());
     match &group {
@@ -72,6 +78,42 @@ pub async fn delete(http: Option<Arc<Http>>, universe_id: ObjectId, user_id: u64
     if let Some(http) = http {
         tokio::spawn(async move { remove_access(&http, &character, access).await });
     }
+    Ok(())
+}
+
+/// Collections des données d'un joueur dans un univers, effacées avec son personnage
+/// (`{ universe_id, user_id }`, identifiant en texte).
+pub fn player_collections() -> Vec<&'static str> {
+    vec![
+        KNOWN_ROADS_COLLECTION_NAME,
+        TRAVEL_ATTEMPTS_COLLECTION_NAME,
+        ITEM_COOLDOWNS_COLLECTION_NAME,
+        crate::activity::away::VISITS_COLLECTION_NAME,
+        crate::database::player_channels::COLLECTION,
+    ]
+}
+
+/// Après une restauration : efface de nouveau le personnage du joueur et ses données (sans
+/// vérification de nom ni d'occupation, ni rôles Discord : ils ont été retirés la première fois).
+pub async fn erase_again(universe_id: ObjectId, user_id: u64) -> Result<(), Error> {
+    if let Some(character) = get_character_by_user_id(universe_id, user_id).await? {
+        crate::trade::service::cancel_all_of(universe_id, user_id).await?;
+        crate::theft::service::cancel_targeting(universe_id, user_id).await?;
+        let _ = crate::property::service::abort(universe_id, user_id).await;
+        // En route au moment de la sauvegarde : le groupe est retiré avec lui.
+        let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+        db.collection::<Document>(TRAVELS_COLLECTION_NAME).update_many(doc! {"universe_id": universe_id, "members": user_id.to_string()}, doc! {"$set": {"is_in_move": false}}).await?;
+        erase(&character).await?;
+        let _ = crate::property::service::leave(universe_id, user_id).await;
+        release_properties(universe_id, user_id).await?;
+    }
+    // Données restées sans personnage (rien si tout est déjà effacé).
+    let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+    let mine = doc! {"universe_id": universe_id, "user_id": user_id.to_string()};
+    for name in player_collections() {
+        db.collection::<Document>(name).delete_many(mine.clone()).await?;
+    }
+    db.collection::<Document>(TRADES_COLLECTION_NAME).delete_many(doc! {"universe_id": universe_id, "participants": user_id.to_string(), "active": false}).await?;
     Ok(())
 }
 
@@ -97,9 +139,11 @@ async fn erase(c: &Character) -> Result<(), Error> {
         // Sans lui, un groupe vide n'a plus lieu d'être ; les autres continuent.
         coll(TRAVELS_COLLECTION_NAME).delete_many(doc! {"universe_id": c.universe_id, "members": [c.user_id.to_string()]}).session(&mut session).await?;
         coll(TRAVELS_COLLECTION_NAME).update_many(groups, doc! {"$pull": {"members": c.user_id.to_string()}}).session(&mut session).await?;
-        for name in [KNOWN_ROADS_COLLECTION_NAME, TRAVEL_ATTEMPTS_COLLECTION_NAME] {
+        for name in player_collections() {
             coll(name).delete_many(mine.clone()).session(&mut session).await?;
         }
+        // Ses échanges terminés (ceux en cours ont été annulés avant).
+        coll(TRADES_COLLECTION_NAME).delete_many(doc! {"universe_id": c.universe_id, "participants": c.user_id.to_string(), "active": false}).session(&mut session).await?;
         Ok(())
     }
     .await;
@@ -189,6 +233,19 @@ mod tests {
             let group = TravelGroup { _id: ObjectId::new(), universe_id: u, actual_space_id: place, members: vec![me, friend], is_in_move: true, ..Default::default() };
             group.clone().insert().await.unwrap();
             crate::database::known_roads::remember_road(u, &[me, friend], 5).await.unwrap();
+            // Données du joueur dans l'univers, et un échange terminé avec le compagnon.
+            let player_doc = |user: u64| doc! {"universe_id": u, "user_id": user.to_string(), "place_id": "1", "channel_id": "2", "item_id": ObjectId::new(), "until": 1_i64};
+            for name in player_collections() {
+                for user in [me, friend] {
+                    let key = doc! {"universe_id": u, "user_id": user.to_string()};
+                    coll(name).update_one(key, doc! {"$setOnInsert": player_doc(user)}).upsert(true).await.unwrap();
+                }
+            }
+            coll(TRADES_COLLECTION_NAME).insert_one(doc! {"universe_id": u, "participants": [me.to_string(), friend.to_string()], "active": false}).await.unwrap();
+            let count = |name: &'static str, user: u64| {
+                let c = coll(name);
+                async move { c.count_documents(doc! {"universe_id": u, "user_id": user.to_string()}).await.unwrap() }
+            };
             let result = async {
                 assert_eq!(delete(None, u, me, "Aldrik").await.unwrap_err().to_string(), "character_delete__wrong_name");
                 // En voyage : refusé, rien n'a bougé.
@@ -200,11 +257,27 @@ mod tests {
                 assert!(get_character_by_user_id(u, me).await.unwrap().is_none());
                 assert!(Inventory::get_by_character_id(u, ids[0]).await.unwrap().is_empty());
                 assert!(crate::database::known_roads::known_road_ids(u, me).await.unwrap().is_empty());
+                for name in player_collections() {
+                    assert_eq!(count(name, me).await, 0, "{name} erased");
+                    assert_eq!(count(name, friend).await, 1, "{name} of the companion kept");
+                }
+                assert_eq!(coll(TRADES_COLLECTION_NAME).count_documents(doc! {"universe_id": u}).await.unwrap(), 0, "finished trades erased");
                 // Le compagnon garde tout, dans le même groupe.
                 assert_eq!(get_group_of_user(u, friend).await.unwrap().unwrap().members, vec![friend]);
                 assert_eq!(Inventory::get_by_character_id(u, ids[1]).await.unwrap().len(), 1);
                 assert_eq!(crate::database::known_roads::known_road_ids(u, friend).await.unwrap().len(), 1);
                 assert_eq!(delete(None, u, me, "Aldric").await.unwrap_err().to_string(), "character_delete__not_found");
+
+                // Restauration simulée : le personnage et ses données reviennent, puis sont refaits.
+                let back = Character { _id: ids[0], user_id: me, universe_id: u, name: "Aldric".into(), stats: vec![], description: None, image: None };
+                db.collection::<Character>(CHARACTERS_COLLECTION_NAME).insert_one(&back).await.unwrap();
+                Inventory::add_item_to_inventory(u, back._id, HolderType::Character, ObjectId::new(), 1).await.unwrap();
+                coll(crate::activity::away::VISITS_COLLECTION_NAME).insert_one(player_doc(me)).await.unwrap();
+                erase_again(u, me).await.unwrap();
+                assert!(get_character_by_user_id(u, me).await.unwrap().is_none());
+                assert!(Inventory::get_by_character_id(u, ids[0]).await.unwrap().is_empty());
+                assert_eq!(count(crate::activity::away::VISITS_COLLECTION_NAME, me).await, 0);
+                erase_again(u, me).await.unwrap();
 
                 // Dernier du groupe : le groupe disparaît.
                 delete(None, u, friend, "Mirelle").await.unwrap();
@@ -212,7 +285,7 @@ mod tests {
                 assert_eq!(coll(TRAVELS_COLLECTION_NAME).count_documents(doc! {"universe_id": u}).await.unwrap(), 0);
             };
             let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;
-            for n in [CHARACTERS_COLLECTION_NAME, INVENTORY_COLLECTION_NAME, TRAVELS_COLLECTION_NAME, KNOWN_ROADS_COLLECTION_NAME, AUDIT_LOG_COLLECTION_NAME] {
+            for n in [CHARACTERS_COLLECTION_NAME, INVENTORY_COLLECTION_NAME, TRAVELS_COLLECTION_NAME, AUDIT_LOG_COLLECTION_NAME, TRADES_COLLECTION_NAME].into_iter().chain(player_collections()) {
                 coll(n).delete_many(doc! {"universe_id": u}).await.unwrap();
             }
             outcome.unwrap();

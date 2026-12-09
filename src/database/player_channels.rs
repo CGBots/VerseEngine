@@ -11,7 +11,7 @@ use serde_with::{serde_as, DisplayFromStr};
 use crate::database::db_client::get_db_client;
 use crate::database::db_namespace::VERSEENGINE_DB_NAME;
 
-const COLLECTION: &str = "player_channels";
+pub const COLLECTION: &str = "player_channels";
 
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -47,10 +47,6 @@ pub fn local_channel(last: Option<&PlayerChannel>, category_id: u64, central_cha
         Some(c) if c.place_id == category_id => Some(c.channel_id),
         _ => central_channel_id,
     }
-}
-
-pub async fn delete_universe(universe_id: ObjectId) -> mongodb::error::Result<()> {
-    collection().await.delete_many(doc! {"universe_id": universe_id}).await.map(|_| ())
 }
 
 #[cfg(test)]

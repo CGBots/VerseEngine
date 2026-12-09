@@ -123,6 +123,7 @@ verseengine-20261201T143512Z-before_import.archive.gz
 verseengine-20261201T143512Z-before_import.json
 verseengine-20261201T143958Z-after_import.archive.gz
 verseengine-20261201T143958Z-after_import.json
+erasures.jsonl                                           journal des effacements (jamais supprimé)
 ```
 
 - Le **nom** porte l'heure de début (UTC, à la seconde) et la raison : la rétention ne lit que le
@@ -233,6 +234,26 @@ Procédure testée dans `docs/activity/DEPLOY.md`, section « Sauvegardes ». En
   vide que les collections présentes dans l'archive : les fichiers audio en place sont gardés.
 - **Musiques** (facultatif, si les fichiers audio sont perdus) :
   `mongorestore --archive=<music> --gzip --nsInclude 'VerseEngine.music_files.*' --drop`.
+
+### Restauration et effacements
+
+Une sauvegarde contient les données effacées depuis (personnage supprimé par son joueur, univers
+supprimé). Restaurer les ferait revenir : chaque effacement est donc noté dans
+`<BACKUP_DIR>/erasures.jsonl` (`src/erasure.rs`), **hors de la base** (une restauration ne le
+touche pas), une ligne JSON par effacement : `{ at, kind: character|universe, universe_id,
+user_id? }`. Le fichier ne contient que des identifiants ; il n'est jamais purgé par la rétention.
+
+Après **toute** restauration complète, avant de relancer le bot :
+
+```bash
+RpBot_reborn reapply-erasures <nom de l'archive restaurée>   # ou des secondes Unix
+```
+
+Le binaire refait les effacements notés depuis la date de l'archive (une heure de marge) puis
+s'arrête sans lancer le bot. Refaire un effacement déjà fait est sans effet. Personnage : comme
+la suppression par le joueur (personnage, inventaire, groupe, données du joueur, échanges
+terminés, propriétés rendues à l'univers), sans toucher à Discord (rôles déjà retirés). Univers :
+tout document qui porte son identifiant, dans toutes les collections, et ses fichiers.
 
 ## Questions ouvertes
 

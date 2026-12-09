@@ -1,9 +1,8 @@
 use futures::TryStreamExt;
 use crate::database::db_client::{get_db_client};
 use crate::database::db_namespace::{
-    CHARACTERS_COLLECTION_NAME, TRAVELS_COLLECTION_NAME, VERSEENGINE_DB_NAME,
+    CHARACTERS_COLLECTION_NAME, VERSEENGINE_DB_NAME,
     SERVERS_COLLECTION_NAME, STATS_COLLECTION_NAME, UNIVERSES_COLLECTION_NAME,
-    PLACES_COLLECTION_NAME, ROADS_COLLECTION_NAME
 };
 use mongodb::bson::{doc, from_document};
 use mongodb::bson::oid::ObjectId;
@@ -12,13 +11,9 @@ use mongodb::options::{IndexOptions};
 use mongodb::results::{CreateIndexResult, InsertOneResult};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
-use tokio::join;
 use crate::database::characters::Character;
-use crate::database::places::Place;
-use crate::database::road::Road;
 use crate::database::server::{Server};
 use crate::database::stats::Stat;
-use crate::database::travel::TravelGroup;
 use crate::discord::poise_structs::Error;
 
 /// Represents a Universe entity with associated metadata.
@@ -370,98 +365,19 @@ impl Universe {
         }
     }
 
-    /// Deletes the universe and its associated servers from the database.
+    /// Efface définitivement l'univers et **tout** ce qui lui appartient : chaque document de la
+    /// base qui porte son identifiant, dans toutes les collections, et ses fichiers (musiques,
+    /// cartes). L'effacement est noté dans le journal des effacements (`crate::erasure`) pour être
+    /// refait après la restauration d'une sauvegarde. Les objets Discord (salons, rôles) restent.
     ///
-    /// This function performs the following operations:
-    /// 1. Connects to the database client using a globally initialized asynchronous client.
-    /// 2. Drops the database corresponding to the `universe_id`.
-    /// 3. Deletes metadata for the universe from the `Universe` collection.
-    /// 4. Deletes metadata for its associated servers from the `Server` collection.
-    /// 5. Performs error handling to check if any of the above operations fail.
-    ///
-    /// ## Returns
-    /// - `Ok(&str)` with a success message `"universe_delete__passed"` if all operations succeed.
-    /// - `Err(Error)` with an error message `"universe_delete__failed"` if any operation fails.
-    ///
-    /// ## Errors
-    /// This function will return an error if:
-    /// - The database cannot be dropped.
-    /// - The universe metadata cannot be deleted from the `Universe` collection.
-    /// - The server metadata cannot be deleted from the `Server` collection.
-    ///
-    /// ## Example
-    /// ```rust
-    /// let result = my_object.delete().await;
-    /// match result {
-    ///     Ok(message) => println!("Success: {}", message),
-    ///     Err(err) => eprintln!("Error: {}", err),
-    /// }
-    /// ```
-    ///
-    /// ## Note
-    /// - Ensure that `DB_CLIENT`, `RPBOT_DB_NAME`, `UNIVERSE_COLLECTION_NAME`, and `SERVER_COLLECTION_NAME`
-    ///   are properly defined and initialized in your application.
-    /// - The function assumes that `self.universe_id` is correctly set and corresponds to a valid universe.
+    /// # Errors
+    /// `universe_delete__failed` (une partie a pu être effacée : recommencer termine le travail).
     pub async fn delete(&self) -> Result<&str, Error> {
-        let db_client = get_db_client().await;
-        let db = db_client.database(VERSEENGINE_DB_NAME);
-        let filter = doc! {"universe_id": self.universe_id};
-
-        let universes = db.collection::<Universe>(UNIVERSES_COLLECTION_NAME);
-        let servers = db.collection::<Server>(SERVERS_COLLECTION_NAME);
-        let places = db.collection::<Place>(PLACES_COLLECTION_NAME);
-        let stats = db.collection::<Stat>(STATS_COLLECTION_NAME);
-        let roads = db.collection::<Road>(ROADS_COLLECTION_NAME);
-        let characters = db.collection::<Character>(CHARACTERS_COLLECTION_NAME);
-        let travels = db.collection::<TravelGroup>(TRAVELS_COLLECTION_NAME);
-
-        let universe_delete = universes.delete_one(doc! {"_id": self.universe_id});
-        let servers_delete = servers.delete_many(filter.clone());
-        let places_delete = places.delete_many(filter.clone());
-        let stats_delete = stats.delete_many(filter.clone());
-        let roads_delete = roads.delete_many(filter.clone());
-        let characters_delete = characters.delete_many(filter.clone());
-        let travels_delete = travels.delete_many(filter);
-
-        let (universe_res, servers_res, places_res, stats_res, roads_res, characters_res, travels_res) = join!(
-            universe_delete,
-            servers_delete,
-            places_delete,
-            stats_delete,
-            roads_delete,
-            characters_delete,
-            travels_delete
-        );
-
-        if universe_res.is_err() || servers_res.is_err() || places_res.is_err() || stats_res.is_err() 
-            || roads_res.is_err() || characters_res.is_err() || travels_res.is_err() {
+        if let Err(e) = crate::erasure::erase_universe(self.universe_id).await {
+            tracing::error!(error = %e, universe = %self.universe_id, "univers : effacement incomplet");
             return Err("universe_delete__failed".into());
         }
-        // Adminshops de l'univers.
-        if let Err(e) = db.collection::<mongodb::bson::Document>(crate::database::db_namespace::ADMIN_SHOPS_COLLECTION_NAME).delete_many(doc! {"universe_id": self.universe_id}).await {
-            tracing::warn!(error = %e, "universe: adminshops non supprimés");
-        }
-        // Navettes de l'univers : lignes et groupes à bord.
-        if let Err(e) = crate::database::shuttles::delete_universe(self.universe_id).await {
-            tracing::warn!(error = %e, "universe: navettes non supprimées");
-        }
-        // Actions d'objets et recharges.
-        if let Err(e) = crate::database::item_actions::delete_universe(self.universe_id).await {
-            tracing::warn!(error = %e, "universe: actions d'objets non supprimées");
-        }
-        // Salon « local » de chaque joueur.
-        if let Err(e) = crate::database::player_channels::delete_universe(self.universe_id).await {
-            tracing::warn!(error = %e, "universe: salons des joueurs non supprimés");
-        }
-        // Propriétés privées (présences, effractions).
-        if let Err(e) = crate::database::properties::delete_universe(self.universe_id).await {
-            tracing::warn!(error = %e, "universe: propriétés non supprimées");
-        }
-        // Musique de l'univers : morceaux et fichiers.
-        if let Err(e) = crate::database::music::delete_universe_music(self.universe_id).await {
-            tracing::warn!(error = %e, "universe: musique non supprimée");
-        }
-
+        crate::erasure::record(crate::erasure::Kind::Universe, self.universe_id, None);
         Ok("universe_delete__passed")
     }
     

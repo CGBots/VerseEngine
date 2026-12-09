@@ -5,8 +5,16 @@
 # multi-documents, qui n'existent pas sur un `mongod` « standalone ».
 # Si vous utilisez votre propre MongoDB, il doit lui aussi être un replica set.
 
+# Journaux des conteneurs : vers journald de l'hôte, qui les garde 30 jours (réglage de l'hôte,
+# docs/activity/DEPLOY.md, « Journaux »). `docker compose logs` continue de fonctionner.
+x-logging: &logging
+  driver: journald
+  options:
+    tag: "verseengine-{{.Name}}"
+
 services:
   bot:
+    logging: *logging
     build:
       context: .
       dockerfile: Dockerfile
@@ -54,6 +62,7 @@ services:
 
   mongo:
     image: mongo:8
+    logging: *logging
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USER:?Renseignez MONGODB_USER dans .env}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:?Renseignez MONGODB_PASSWORD dans .env}

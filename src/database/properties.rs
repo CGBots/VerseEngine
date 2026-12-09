@@ -352,15 +352,6 @@ pub async fn ensure_indexes() {
     }
 }
 
-/// Supprime les trois collections d'un univers (suppression de l'univers).
-pub async fn delete_universe(universe_id: ObjectId) -> mongodb::error::Result<()> {
-    let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
-    for name in [PROPERTIES_COLLECTION_NAME, PROPERTY_PRESENCE_COLLECTION_NAME, PROPERTY_INTRUSIONS_COLLECTION_NAME] {
-        db.collection::<Document>(name).delete_many(doc! {"universe_id": universe_id}).await?;
-    }
-    Ok(())
-}
-
 /// Supprime les propriétés (présences, effractions) des lieux `place_ids`, dans la transaction
 /// de l'import qui supprime ces lieux.
 pub async fn delete_places_with_session(session: &mut ClientSession, universe_id: ObjectId, place_ids: &[String]) -> mongodb::error::Result<()> {

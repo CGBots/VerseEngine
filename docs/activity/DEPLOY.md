@@ -83,6 +83,13 @@ activity.example.com {
 
 	# Pas de version de serveur dans les réponses.
 	header -Server
+
+	# Journal des accès (facultatif) : fichiers gardés 30 jours au plus.
+	log {
+		output file /var/log/caddy/activity.log {
+			roll_keep_for 720h
+		}
+	}
 }
 ```
 
@@ -95,6 +102,29 @@ Remarques :
 - Avec un autre reverse proxy déjà en place (nginx, Traefik…), il doit : terminer le TLS, transmettre la mise à niveau WebSocket sur `/api/ws`, et garder une connexion inactive ouverte plus de 25 s (intervalle du battement de cœur du serveur).
 - Les en-têtes de sécurité (`Content-Security-Policy` du front, `X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control: no-store` sur l'API) sont posés par le bot : inutile de les dupliquer.
 - Les fichiers JS et CSS du front ont des noms hachés à chaque build. Discord recommande ce cache-busting, car son proxy retire les en-têtes de cache des seules réponses `text/html`.
+
+### Journaux : 30 jours au plus
+
+La politique de confidentialité annonce 30 jours pour les journaux techniques. Trois sources :
+
+- **Conteneurs** (bot, MongoDB ; site, Umami) : le compose les envoie à **journald** de l'hôte
+  (`logging: driver: journald`).
+- **Caddy de l'hôte** : son journal de fonctionnement va aussi dans journald (service systemd) ;
+  son journal des accès, s'il est activé, est un fichier roulé par Caddy (`roll_keep_for 720h`
+  ci-dessus).
+- **journald** garde 30 jours : à régler une fois sur l'hôte.
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nMaxRetentionSec=30day\nMaxFileSec=1day\n' | sudo tee /etc/systemd/journald.conf.d/30-jours.conf
+sudo systemctl restart systemd-journald
+journalctl --disk-usage
+```
+
+`MaxFileSec=1day` fait tourner le fichier chaque jour : sans lui, un fichier encore actif pourrait
+garder des lignes plus vieilles que 30 jours. Les journaux déjà écrits par l'ancien pilote
+`json-file` restent dans `/var/lib/docker/containers/` jusqu'à la recréation des conteneurs
+(`docker compose up -d --force-recreate`).
 
 ## 5. Vérifications
 
@@ -189,9 +219,13 @@ docker compose run --rm --no-deps -e ARCHIVE="$ARCHIVE" --entrypoint sh bot -c '
     --authenticationDatabase "$MONGODB_AUTH_SOURCE" --config /tmp/restore.yaml \
     --archive="/backups/$ARCHIVE" --gzip --nsInclude "VerseEngine.*" --drop
   rm -f /tmp/restore.yaml'
+# Obligatoire : efface de nouveau ce qui avait été supprimé depuis cette sauvegarde
+# (personnages, univers ; journal /backups/erasures.jsonl, BACKUP_SPEC.md).
+docker compose run --rm --no-deps bot reapply-erasures "$ARCHIVE"
 docker compose start bot
 ```
 
+- `reapply-erasures` affiche le nombre de personnages et d'univers effacés de nouveau. Ne pas le sauter : la politique de confidentialité s'y engage.
 - `--drop` vide chaque collection présente dans l'archive avant de la recharger. Les fichiers audio ne sont pas dans l'archive : ils ne sont pas touchés. Les utilisateurs MongoDB (`admin`) non plus.
 - Les collections sont copiées l'une après l'autre (pas d'`--oplog`, voir `BACKUP_SPEC.md`, « Cohérence ») : une écriture faite pendant la copie (qui dure quelques secondes) peut manquer dans une collection.
 

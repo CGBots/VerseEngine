@@ -87,9 +87,3 @@ pub async fn set_cooldown_with_session(session: &mut ClientSession, universe_id:
     Ok(())
 }
 
-/// Suppression d'un univers : réglages et recharges.
-pub async fn delete_universe(universe_id: ObjectId) -> mongodb::error::Result<()> {
-    actions().await.delete_many(doc! {"universe_id": universe_id}).await?;
-    cooldowns().await.delete_many(doc! {"universe_id": universe_id}).await?;
-    Ok(())
-}

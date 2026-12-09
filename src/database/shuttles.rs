@@ -227,13 +227,6 @@ pub async fn count_lines(universe_id: ObjectId) -> mongodb::error::Result<u64> {
     lines().await.count_documents(doc! {"universe_id": universe_id}).await
 }
 
-/// Univers supprimé : ses lignes et ses passagers disparaissent avec lui.
-pub async fn delete_universe(universe_id: ObjectId) -> mongodb::error::Result<()> {
-    lines().await.delete_many(doc! {"universe_id": universe_id}).await?;
-    rides().await.delete_many(doc! {"universe_id": universe_id}).await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Passagers
 // ---------------------------------------------------------------------------
