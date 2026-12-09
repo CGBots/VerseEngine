@@ -35,10 +35,10 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// 24 heures, 15 jours, 3 ans ; imports gardés au moins 30 jours ; musiques : une par
+    /// 24 heures, 15 jours, 1 an ; imports gardés au moins 30 jours ; musiques : une par
     /// semaine, les 2 dernières.
     fn default() -> Self {
-        Policy { hours: 24, days: 15, months: 36, labeled_min_age: Duration::days(30), music_keep: 2, music_every: Duration::days(7) }
+        Policy { hours: 24, days: 15, months: 12, labeled_min_age: Duration::days(30), music_keep: 2, music_every: Duration::days(7) }
     }
 }
 
@@ -235,13 +235,13 @@ mod tests {
     }
 
     #[test]
-    fn monthly_backups_are_kept_36_months() {
+    fn monthly_backups_are_kept_12_months() {
         let now = at(2026, 12, 15, 12, 0, 0);
         // Une sauvegarde le 1er de chaque mois, de janvier 2023 à décembre 2026 (48 mois).
         let entries: Vec<Entry> = (0..48).map(|i| sched(at(2023 + i / 12, (i % 12) as u32 + 1, 1, 0, 0, 0))).collect();
         let doomed = to_delete(&entries, now, &Policy::default());
-        // Gardés : janvier 2024 → décembre 2026 (36 mois). Supprimés : toute l'année 2023.
-        let expected: Vec<String> = (1..=12).map(|m| sched(at(2023, m, 1, 0, 0, 0)).name).collect();
+        // Gardés : janvier → décembre 2026 (12 mois). Supprimés : 2023, 2024 et 2025.
+        let expected: Vec<String> = (0..36).map(|i| sched(at(2023 + i / 12, (i % 12) as u32 + 1, 1, 0, 0, 0)).name).collect();
         assert_eq!(doomed, expected);
     }
 
@@ -253,11 +253,11 @@ mod tests {
         let jan = sched(now);
         let entries = vec![dec, jan];
         assert!(to_delete(&entries, now, &Policy::default()).is_empty());
-        // Fenêtre de 36 mois au 1er janvier 2027 : de février 2024 à janvier 2027.
-        let jan_2024 = sched(at(2024, 1, 31, 23, 59, 59));
-        let feb_2024 = sched(at(2024, 2, 1, 0, 0, 0));
-        let entries = vec![jan_2024.clone(), feb_2024, sched(now)];
-        assert_eq!(to_delete(&entries, now, &Policy::default()), vec![jan_2024.name]);
+        // Fenêtre de 12 mois au 1er janvier 2027 : de février 2026 à janvier 2027.
+        let jan_2026 = sched(at(2026, 1, 31, 23, 59, 59));
+        let feb_2026 = sched(at(2026, 2, 1, 0, 0, 0));
+        let entries = vec![jan_2026.clone(), feb_2026, sched(now)];
+        assert_eq!(to_delete(&entries, now, &Policy::default()), vec![jan_2026.name]);
     }
 
     #[test]

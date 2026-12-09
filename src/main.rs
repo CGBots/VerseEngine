@@ -77,7 +77,7 @@ async fn main() -> ExitCode {
     // Navettes : un nom de ligne par univers, un groupe à bord d'une seule navette.
     tokio::spawn(database::shuttles::ensure_indexes());
     // Sauvegardes à chaud de la base (une par heure sans les fichiers audio, rétention 24 h / 15 j /
-    // 3 ans ; fichiers audio : une par semaine, 2 gardées), si
+    // 1 an ; fichiers audio : une par semaine, 2 gardées), si
     // `BACKUP_DIR` est défini. Voir docs/activity/BACKUP_SPEC.md.
     tokio::spawn(backup::run_scheduler());
     // Propriétés privées : index, fin des délais d'effraction, présences, permissions des salons

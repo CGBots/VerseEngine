@@ -80,7 +80,7 @@ Une sauvegarde est **gardée** si au moins une règle la garde :
 |---|---|
 | Horaire | c'est la **plus ancienne** sauvegarde de son heure UTC, et cette heure fait partie des **24 dernières heures** (l'heure en cours et les 23 précédentes). |
 | Quotidienne | c'est la plus ancienne sauvegarde de son jour UTC, et ce jour fait partie des **15 derniers jours** (aujourd'hui et les 14 précédents). |
-| Mensuelle | c'est la plus ancienne sauvegarde de son mois UTC, et ce mois fait partie des **36 derniers mois** (3 ans : le mois en cours et les 35 précédents). |
+| Mensuelle | c'est la plus ancienne sauvegarde de son mois UTC, et ce mois fait partie des **12 derniers mois** (1 an : le mois en cours et les 11 précédents). |
 | Annotée | c'est une sauvegarde `before_import` / `after_import` (ou `before_map_edit` / `after_map_edit`, édition de la carte) de **moins de 30 jours**. |
 | Sécurité | c'est la **plus récente** des sauvegardes régulières (jamais supprimée, même si l'horloge a reculé). |
 | Sécurité | sa date est **dans le futur** (horloge déréglée) : on ne supprime pas ce qu'on ne comprend pas. |
@@ -100,9 +100,9 @@ Pourquoi **30 jours** pour les sauvegardes annotées : un import mal fait (lieux
 joueurs déplacés) peut n'être remarqué qu'après plusieurs semaines de jeu ; 30 jours couvrent
 deux fois la rétention quotidienne, pour un coût limité (les imports sont rares).
 
-Volume à prévoir : au plus ~24 + 15 + 36 = 75 archives régulières (souvent moins, une archive
+Volume à prévoir : au plus ~24 + 15 + 12 = 51 archives régulières (souvent moins, une archive
 pouvant occuper plusieurs cases), plus deux par import des 30 derniers jours, plus 2 archives des
-musiques. Sur la base de test du 01/12/2026 : ~1,4 Mo par archive régulière (~110 Mo pour 75) et
+musiques. Sur la base de test du 01/12/2026 : ~1,4 Mo par archive régulière (~70 Mo pour 51) et
 ~350 Mo par archive des musiques (~700 Mo pour 2). Pendant la copie des musiques, une troisième
 archive (`.partial`) existe temporairement.
 

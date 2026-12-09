@@ -136,7 +136,7 @@ Pendant le développement, mettez temporairement l'URL du tunnel comme cible du 
 
 Le bot sauvegarde lui-même la base du jeu (`VerseEngine`), à chaud, dans le volume `backups` (`BACKUP_DIR=/backups`) :
 
-- **régulières**, tout **sauf les fichiers audio des musiques** : une par heure, gardées 24 h ; une par jour, gardée 15 jours ; une par mois, gardée 3 ans ; plus une juste avant et une juste après chaque import de carte, gardées au moins 30 jours ;
+- **régulières**, tout **sauf les fichiers audio des musiques** : une par heure, gardées 24 h ; une par jour, gardée 15 jours ; une par mois, gardée 1 an ; plus une juste avant et une juste après chaque import de carte, gardées au moins 30 jours ;
 - **musiques** (fichiers audio seuls, `…-music.archive.gz`) : une par semaine, les 2 dernières gardées. Leur perte est acceptée : un morceau envoyé depuis la dernière sauvegarde des musiques serait à renvoyer.
  Règles, format des fichiers et sécurité : [`BACKUP_SPEC.md`](BACKUP_SPEC.md).
 
