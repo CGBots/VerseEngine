@@ -31,7 +31,8 @@ Météo simple de l'univers : un temps par jour de l'univers, le même partout. 
 - Activité : icône à côté de l'horloge ; l'infobulle donne la saison, le temps du jour et celui
   du lendemain. La session (`/api/me/session`) envoie `weather` : aujourd'hui et les deux jours
   suivants ; l'activité relit la session quand le jour n'y est plus.
-- Discord : seulement à la demande, `/météo` (réponse visible du seul joueur) : « Saison · Météo : … ».
-  Rien n'est posté dans les salons (ni sous le message jour/nuit), pour limiter le bruit.
+- Discord : une ligne « Saison · Météo : … » sous le message jour/nuit du salon « Temps universel »
+  (message modifié sur place, sans notification), et `/météo` (réponse visible du seul joueur).
+  Aucun nouveau message n'est posté.
 - Formules : variable `meteo` (alias `météo`, `weather`), texte `canicule`, `beau`, `nuageux`,
   `pluie` ou `tempete` ; vide sans météo. Exemple : `meteo = "pluie"`.

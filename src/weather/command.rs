@@ -1,5 +1,5 @@
-//! `/météo` : la météo du lieu où se trouve le joueur, en réponse privée. Rien n'est plus posté
-//! dans les salons (ni avec l'annonce jour/nuit) : la météo ne s'affiche qu'à la demande.
+//! `/météo` : la météo du lieu où se trouve le joueur, en réponse privée. Ailleurs, elle n'est que
+//! dans des textes modifiés sur place (message jour/nuit), jamais dans un nouveau message.
 
 use poise::CreateReply;
 
@@ -20,5 +20,6 @@ pub async fn weather(ctx: Context<'_>) -> Result<(), Error> {
 
 /// Texte de `/météo` pour un joueur (son groupe, s'il en a un). `None` : pas de météo.
 pub async fn describe(universe: &crate::database::universe::Universe, _group: Option<&crate::database::travel::TravelGroup>, now: u64, locale: &str) -> Option<String> {
-    super::announcement(universe, now, locale)
+    // Sans le « -# » (petit texte) du message jour/nuit.
+    super::announcement(universe, now, locale).map(|l| l.trim_start_matches("-# ").to_string())
 }
