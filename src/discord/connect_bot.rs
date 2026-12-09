@@ -72,7 +72,7 @@ pub(crate) static TEST_PASSED: Mutex<VecDeque<bool>> = Mutex::new(VecDeque::new(
 /// - If the framework or client creation fails.
 ///
 /// # Configuration
-/// - `GatewayIntents` are configured to include `GUILDS`, `GUILD_MESSAGES`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT` and `GUILD_MEMBERS`.
+/// - `GatewayIntents` are configured to include `GUILDS`, `GUILD_MESSAGES`, `DIRECT_MESSAGES` and `GUILD_MEMBERS` (no `MESSAGE_CONTENT`: the bot never reads what players write).
 /// - Translations are applied using the `apply_translations` function with the data read by `read_ftl`.
 ///
 /// # Environment Variables
@@ -119,7 +119,6 @@ pub async fn connect_bot() -> Result<Client, ()>{
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
-        | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_MEMBERS;
 
     let framework = poise::Framework::builder()
