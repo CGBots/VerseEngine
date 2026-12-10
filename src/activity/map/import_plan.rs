@@ -1034,7 +1034,8 @@ mod partition_report {
     #[test]
     #[ignore]
     fn partition_report() {
-        let path = std::env::var("AZGAAR_MAP_FILE").expect("set AZGAAR_MAP_FILE");
+        // Outil lancé à la main : sans `AZGAAR_MAP_FILE` (CI), il ne fait rien.
+        let Ok(path) = std::env::var("AZGAAR_MAP_FILE") else { return eprintln!("AZGAAR_MAP_FILE absent : outil ignoré") };
         let f = crate::activity::map::azgaar_file::parse_map_file(&std::fs::read(&path).unwrap()).unwrap();
         for sea in [false, true] {
             let options = ImportOptions { include_sea: sea, ..Default::default() };
@@ -1082,7 +1083,8 @@ mod partition_report {
     #[test]
     #[ignore]
     fn partition_survey() {
-        let dir = std::env::var("AZGAAR_MAP_DIR").expect("set AZGAAR_MAP_DIR");
+        // Outil lancé à la main : sans `AZGAAR_MAP_DIR` (CI), il ne fait rien.
+        let Ok(dir) = std::env::var("AZGAAR_MAP_DIR") else { return eprintln!("AZGAAR_MAP_DIR absent : outil ignoré") };
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "map")).collect();
         files.sort();
         let useful = crate::activity::map::partition::useful_places(crate::activity::map::partition::DEFAULT_MAX_PLACES_PER_SERVER);

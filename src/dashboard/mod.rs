@@ -103,8 +103,16 @@ mod integration {
             let (r1, r2) = (random_id(), random_id());
             let now = crate::trade::service::now_secs();
 
-            // Univers minimal (lu comme document : seule la monnaie compte ici).
-            db.collection::<Document>(UNIVERSES_COLLECTION_NAME).insert_one(doc! {"_id": u, "currency_item_id": gold}).await.unwrap();
+            // Univers complet : un document partiel ferait échouer, pendant ce test, la relecture de
+            // tous les univers par les autres tests (file de craft au démarrage).
+            crate::database::universe::Universe { weather_climate: None, year_days: None,
+                universe_id: u,
+                name: "dashboard test".into(),
+                creator_id: random_id(),
+                global_time_modifier: 100,
+                time_origin_timestamp: 0,
+                creation_timestamp: 0, fog_enabled: false, theft_delay_secs: crate::database::universe::DEFAULT_THEFT_DELAY_SECS, theft_ping_victim: false, currency_item_id: Some(gold), travel_attempt_cooldown_secs: crate::database::universe::DEFAULT_TRAVEL_ATTEMPT_COOLDOWN_SECS
+            }.insert_universe().await.unwrap();
             db.collection::<Document>(ITEM_COLLECTION_NAME).insert_one(doc! {"_id": gold, "universe_id": u, "item_name": "Or"}).await.unwrap();
             let chars = db.collection::<Document>(CHARACTERS_COLLECTION_NAME);
             for (id, user, name) in [(alice_c, alice, "Alice"), (bob_c, bob, "Bob"), (carl_c, carl, "Carl")] {

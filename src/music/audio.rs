@@ -191,7 +191,8 @@ mod tests {
     #[test]
     #[ignore = "measure: needs AUDIO_TIMING_FILE"]
     fn time_a_large_file_check() {
-        let path = std::env::var("AUDIO_TIMING_FILE").expect("AUDIO_TIMING_FILE");
+        // Outil lancé à la main : sans `AUDIO_TIMING_FILE` (CI), il ne fait rien.
+        let Ok(path) = std::env::var("AUDIO_TIMING_FILE") else { return eprintln!("AUDIO_TIMING_FILE absent : outil ignoré") };
         let bytes = std::fs::read(path).unwrap();
         let start = std::time::Instant::now();
         let r = check_audio(&bytes);

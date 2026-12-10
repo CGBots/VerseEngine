@@ -320,7 +320,9 @@ mod dump {
     fn dump_universe_map() {
         use futures::TryStreamExt;
         crate::test_support::block_on(async {
-            let id = mongodb::bson::oid::ObjectId::parse_str(std::env::var("MAP_DUMP_UNIVERSE").unwrap()).unwrap();
+            // Outil lancé à la main : sans `MAP_DUMP_UNIVERSE` (CI), il ne fait rien.
+            let Ok(universe) = std::env::var("MAP_DUMP_UNIVERSE") else { return eprintln!("MAP_DUMP_UNIVERSE absent : outil ignoré") };
+            let id = mongodb::bson::oid::ObjectId::parse_str(&universe).unwrap();
             let map = crate::database::universe_maps::get_universe_map(id).await.unwrap().unwrap();
             let places: Vec<crate::database::places::Place> = crate::database::places::get_places_by_universe_id(id).await.unwrap().try_collect().await.unwrap();
             let roads: Vec<crate::database::road::Road> = crate::database::road::get_roads_by_universe(id).await.unwrap().try_collect().await.unwrap();

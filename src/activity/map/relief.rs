@@ -172,7 +172,8 @@ mod survey {
     #[test]
     #[ignore]
     fn relief_survey() {
-        let dir = std::env::var("AZGAAR_MAP_DIR").expect("AZGAAR_MAP_DIR");
+        // Outil lancé à la main : sans `AZGAAR_MAP_DIR` (CI), il ne fait rien.
+        let Ok(dir) = std::env::var("AZGAAR_MAP_DIR") else { return eprintln!("AZGAAR_MAP_DIR absent : outil ignoré") };
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
         files.sort();
         for f in files {
