@@ -21,9 +21,14 @@ pub struct Tool{
     pub chained: Option<ObjectId>,
     pub inventory_id: Option<ObjectId>,
     pub inventory_size: u64,
+    /// Contenant protégé du vol par un admin (`docs/activity/THEFT_SPEC.md`). Absent des objets
+    /// posés avant : non protégé.
+    #[serde(default)]
+    pub protected: bool,
 }
 
 impl Tool {
+    #[cfg(test)] // seulement utilisé par les tests
     pub async fn save(self) -> mongodb::error::Result<InsertOneResult> {
         let db_client = get_db_client().await;
         db_client
@@ -84,6 +89,42 @@ impl Tool {
             results.push(tool);
         }
         Ok(results)
+    }
+
+    /// Outils posés dans un lieu, tous salons de sa catégorie confondus (activité : le joueur
+    /// n'est dans aucun salon précis).
+    pub async fn get_by_category_id(universe_id: ObjectId, category_id: u64) -> mongodb::error::Result<Vec<Tool>> {
+        let db_client = get_db_client().await;
+        db_client
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME)
+            .find(doc! { "universe_id": universe_id, "category_id": category_id as i64 })
+            .await?
+            .try_collect()
+            .await
+    }
+
+    /// Contenants (objets posés avec un inventaire) de l'univers.
+    pub async fn get_containers(universe_id: ObjectId) -> mongodb::error::Result<Vec<Tool>> {
+        get_db_client()
+            .await
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME)
+            .find(doc! { "universe_id": universe_id, "inventory_id": { "$ne": null } })
+            .await?
+            .try_collect()
+            .await
+    }
+
+    /// Protège (ou non) un contenant du vol. Renvoie faux si l'objet n'existe pas dans l'univers.
+    pub async fn set_protected(universe_id: ObjectId, tool_id: ObjectId, protected: bool) -> mongodb::error::Result<bool> {
+        let res = get_db_client()
+            .await
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME)
+            .update_one(doc! { "_id": tool_id, "universe_id": universe_id }, doc! { "$set": { "protected": protected } })
+            .await?;
+        Ok(res.matched_count > 0)
     }
 
     pub async fn get_by_id(tool_id: ObjectId) -> mongodb::error::Result<Option<Tool>> {

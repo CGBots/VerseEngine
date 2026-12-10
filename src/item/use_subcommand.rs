@@ -195,7 +195,7 @@ pub async fn execute_use_modal(
         if let Err(e) = result {
             ctx.interaction.create_followup(ctx.serenity_context, 
                 serenity::all::CreateInteractionResponseFollowup::new()
-                    .content(format!("Error: {}", e))
+                    .content(format!("Error: {}", get_by_locale(ctx.interaction.locale.as_str(), &e.to_string(), None, None)))
                     .ephemeral(true)
             ).await?;
         } else {
@@ -222,11 +222,27 @@ async fn process_use_with_transaction(
     
     session.start_transaction().await?;
     
-    let result = process_use_transfer_with_session(&mut session, universe_id, character_id, tool, content).await;
+    let result = process_use_transfer_with_session(&mut session, universe_id, character_id, tool.clone(), content).await;
     
     match result {
-        Ok(_) => {
+        Ok(moves) => {
             session.commit_transaction().await?;
+            // Journal : ce que le personnage a pris (`in`) ou déposé (`out`) dans le contenant.
+            let entry = crate::audit::Audit::new(universe_id, "item.use")
+                .by_character(character_id)
+                .at_place(tool.category_id)
+                .target("container", tool._id.map(|i| i.to_hex()).unwrap_or_default(), tool.name.clone());
+            // Rien n'a bougé (saisie vide) : rien à noter.
+            if moves.is_empty() {
+                return Ok(());
+            }
+            moves
+                .into_iter()
+                .fold(entry, |a, (item_id, delta)| {
+                    let dir = if delta > 0 { crate::audit::Dir::In } else { crate::audit::Dir::Out };
+                    a.item(item_id, delta.unsigned_abs(), Some(dir))
+                })
+                .record();
             Ok(())
         }
         Err(e) => {
@@ -315,7 +331,14 @@ async fn process_use_transfer_with_session(
     character_id: ObjectId,
     tool: Tool,
     content: String,
-) -> Result<(), String> {
+) -> Result<Vec<(ObjectId, i64)>, String> {
+    // Pendant un échange ouvert, les objets offerts ne doivent pas quitter l'inventaire.
+    crate::trade::service::ensure_character_not_trading(universe_id, character_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::theft::service::ensure_character_not_stealing(universe_id, character_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let (tool_items, char_items) = validate_transfer_with_session(session, universe_id, &tool, character_id, &content).await?;
 
     // 4. Apply changes using session
@@ -336,8 +359,13 @@ async fn process_use_transfer_with_session(
         .map_err(|e| e.to_string())?
         .into_iter().map(|i| (i.item_id, i.quantity)).collect();
 
+    // Variation de l'inventaire du personnage, pour le journal.
+    let mut moves: Vec<(ObjectId, i64)> = Vec::new();
     for (item_id, &new_q) in &char_items {
         let old_q = initial_char_inv_map.get(item_id).cloned().unwrap_or(0);
+        if new_q != old_q {
+            moves.push((*item_id, new_q as i64 - old_q as i64));
+        }
         if new_q > old_q {
             let _ = Inventory::add_item_to_inventory_with_session(session, universe_id, character_id, HolderType::Character, *item_id, new_q - old_q).await.map_err(|e| e.to_string());
         } else if new_q < old_q {
@@ -345,7 +373,7 @@ async fn process_use_transfer_with_session(
         }
     }
 
-    Ok(())
+    Ok(moves)
 }
 
 pub async fn create_tool_selection_page(
@@ -598,7 +626,7 @@ pub async fn execute_use_modal_from_interaction(
                 session.abort_transaction().await?;
                 interaction.create_followup(ctx, 
                     serenity::all::CreateInteractionResponseFollowup::new()
-                        .content(format!("Error: {}", err_msg))
+                        .content(format!("Error: {}", get_by_locale(locale, &err_msg, None, None)))
                         .ephemeral(true)
                 ).await?;
             }

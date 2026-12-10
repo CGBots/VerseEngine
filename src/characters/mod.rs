@@ -1,4 +1,5 @@
 pub mod create_character_sub_command;
+pub mod deletion;
 pub mod inventory_subcommand;
 
 use crate::characters::create_character_sub_command::create_character;

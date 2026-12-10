@@ -21,9 +21,18 @@ use crate::discord::poise_structs::Data;
 use crate::item::item;
 use crate::loot::loot;
 use crate::loot_table::loot_table;
-use crate::tip::support_command::support_command;
 use crate::universe::universe;
 use crate::travel::travel__sub_command::travel;
+use crate::teleport::teleport;
+use crate::trade::trade;
+use crate::shop::shop;
+use crate::shop::admin::adminshop;
+use crate::shuttle::{adminshuttle, shuttle};
+use crate::theft::steal;
+use crate::property::{adminproperty, property};
+use crate::audit::command::journal;
+use crate::dashboard::command::dashboard;
+use crate::stats_admin::command::stat;
 
 #[cfg(not(test))]
 static SHARD_NUMBER: u32 = 1;
@@ -63,7 +72,7 @@ pub(crate) static TEST_PASSED: Mutex<VecDeque<bool>> = Mutex::new(VecDeque::new(
 /// - If the framework or client creation fails.
 ///
 /// # Configuration
-/// - `GatewayIntents` are configured to include `GUILD_MESSAGES`, `DIRECT_MESSAGES`, and `MESSAGE_CONTENT`.
+/// - `GatewayIntents` are configured to include `GUILDS`, `GUILD_MESSAGES`, `DIRECT_MESSAGES` and `GUILD_MEMBERS` (no `MESSAGE_CONTENT`: the bot never reads what players write).
 /// - Translations are applied using the `apply_translations` function with the data read by `read_ftl`.
 ///
 /// # Environment Variables
@@ -90,20 +99,26 @@ pub(crate) static TEST_PASSED: Mutex<VecDeque<bool>> = Mutex::new(VecDeque::new(
 /// ```
 use crate::recipe::recipe;
 
+/// Toutes les commandes slash du bot, avant traduction.
+pub fn all_commands() -> Vec<poise::Command<Data, crate::discord::poise_structs::Error>> {
+    vec![ping(), universe(), start(), place(), road(), character(), travel(), item(), loot_table(), loot(), recipe(), teleport(), trade(), steal(), journal(), shop(), adminshop(), dashboard(), stat(), shuttle(), adminshuttle(), property(), adminproperty(), crate::weather::command::weather(), crate::personal_data::my_data(), crate::license::license()]
+}
+
 pub async fn connect_bot() -> Result<Client, ()>{
     tracing_subscriber::fmt::init();
     
     
-    let mut commands= vec![ping(), universe(), start(), place(), road(), character(), travel(), support_command(), item(), loot_table(), loot(), recipe()];
+    let mut commands = all_commands();
     
     
     let translations = translation::read_ftl().expect("failed to read translation files");
     translation::apply_translations(&translations, &mut commands);
     
     let token = env::var("DISCORD_TOKEN").expect("Expected a token in the environment");
-    let intents = GatewayIntents::GUILD_MESSAGES
+    // GUILDS : arrivée et départ du bot d'un serveur (liste des serveurs de l'import de carte).
+    let intents = GatewayIntents::GUILDS
+        | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
-        | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_MEMBERS;
 
     let framework = poise::Framework::builder()
@@ -125,7 +140,8 @@ pub async fn connect_bot() -> Result<Client, ()>{
         })
         .setup(|ctx, _ready, framework| {
             Box::pin(async move {
-                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                // Conserve la commande « Launch » de l'activité (voir commands_registration).
+                crate::discord::commands_registration::register_globally(&ctx.http, &framework.options().commands).await?;
                 Ok(Data {translations})
             })
         })
@@ -180,6 +196,9 @@ pub async fn connect_bot() -> Result<Client, ()>{
             *http_client = Some(client.http.clone());
         }
 
+        // API de l'activité Discord (no-op si ACTIVITY_ENABLED n'est pas défini).
+        crate::activity::spawn(client.http.clone());
+
         if let Err(why) = client.start_shards(SHARD_NUMBER).await {
             println!("Client error: {why:?}");
         }
@@ -192,6 +211,7 @@ mod test {
     use crate::discord::connect_bot::{connect_bot, TEST_PASSED};
 
     #[tokio::test]
+    #[ignore = "integration test: needs DISCORD_TOKEN and MongoDB; run with --ignored"]
     async fn test_discord_bot_connection(){
         let _ = connect_bot().await;
         assert_eq!(TEST_PASSED.try_lock().unwrap().pop_front().unwrap(), true);

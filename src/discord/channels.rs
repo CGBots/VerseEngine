@@ -1,6 +1,4 @@
-use serenity::all::{ChannelType, CreateChannel, GuildChannel, PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId};
-use poise::serenity_prelude::Builder;
-use crate::discord::poise_structs::Context;
+use serenity::all::{GuildChannel, PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId};
 
 pub static SPACE_TAG: &str = "space";
 pub static PLACE_TAG: &str = "place";
@@ -163,66 +161,32 @@ pub fn get_universal_time_permission_set(everyone_role_id: RoleId) -> Vec<Permis
     ]
 }
 
-/// Asynchronously creates a new channel in a Discord guild.
-///
-/// # Parameters
-///
-/// - `ctx`: A reference to the context of the current command or operation, holding
-///          necessary data like the HTTP client and guild information.
-/// - `channel_name`: The name of the channel to be created.
-/// - `channel_type`: The type of the channel to be created (e.g., text, voice, or category).
-/// - `position`: The position of the channel in the guild's channel listing.
-/// - `permissions`: A vector of `PermissionOverwrite` objects specifying permission 
-///                  overrides for roles or users within the new channel.
-/// - `category`: An optional category ID to organize the channel into a specific category.
-///
-/// # Returns
-///
-/// This function returns a `Result` wrapping a `GuildChannel` object on success, or a
-/// `serenity::Error` if the operation fails.
-///
-/// # Behavior
-///
-/// - A new channel is created with the specified `channel_name`, `channel_type`, `position`,
-///   and `permissions`.
-/// - If the `channel_type` is not a category and a valid `category` ID is provided, the
-///   channel will be placed within the specified category.
-/// - Executes the operation using the guild's ID and the provided context.
-///
-/// # Errors
-///
-/// - Returns an error if the HTTP request to create the channel fails.
-/// - Returns an error if the guild ID is not present in the context.
-///
-/// # Examples
-///
-/// ```rust
-/// use serenity::model::id::ChannelId;
-/// use serenity::model::channel::{ChannelType, PermissionOverwrite, PermissionOverwriteType};
-/// use serenity::model::permissions::Permissions;
-/// use serenity::prelude::*;
-///
-/// let permissions = vec![
-///     PermissionOverwrite {
-///         allow: Permissions::SEND_MESSAGES,
-///         deny: Permissions::empty(),
-///         kind: PermissionOverwriteType::Role(RoleId(123456789012345678)),
-///     },
-/// ];
-/// let channel = create_channel(&ctx, "general".to_string(), ChannelType::Text, 0, permissions, None).await?;
-/// println!("Created channel ID: {:?}", channel.id);
-/// ```
-pub async fn create_channel(ctx: &Context<'_>, channel_name: String, channel_type: ChannelType, position: u16, permissions: Vec<PermissionOverwrite>, category: Option<u64>) -> serenity::Result<GuildChannel> {
-    let mut channel = CreateChannel::new(channel_name)
-        .kind(channel_type)
-        .position(position)
-        .permissions(permissions);
+/// Liste des salons d'un serveur, gardée [`GUILD_CHANNELS_TTL`] : Discord n'accepte que
+/// 10 lectures par minute de cette liste, et la création d'un salon partage ce compteur. Les
+/// annonces (voyages, navettes, vols, échanges, propriétés) la relisaient à chaque message et
+/// bloquaient toute création de salon (02/12/2026).
+pub const GUILD_CHANNELS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-    if channel_type != ChannelType::Category {
-        if let Some(cat) = category {
-            channel = channel.category(cat);
+type ChannelCache = std::collections::HashMap<u64, (std::time::Instant, std::sync::Arc<Vec<GuildChannel>>)>;
+
+fn channel_cache() -> &'static std::sync::Mutex<ChannelCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ChannelCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Salons du serveur, depuis le cache s'il a moins de [`GUILD_CHANNELS_TTL`].
+pub async fn guild_channels(http: &serenity::all::Http, guild_id: u64) -> serenity::Result<std::sync::Arc<Vec<GuildChannel>>> {
+    if let Some((at, list)) = channel_cache().lock().unwrap_or_else(|p| p.into_inner()).get(&guild_id) {
+        if at.elapsed() < GUILD_CHANNELS_TTL {
+            return Ok(list.clone());
         }
     }
-    
-    channel.execute(ctx.http(), ctx.guild_id().unwrap()).await
+    let list = std::sync::Arc::new(http.get_channels(serenity::all::GuildId::new(guild_id)).await?);
+    channel_cache().lock().unwrap_or_else(|p| p.into_inner()).insert(guild_id, (std::time::Instant::now(), list.clone()));
+    Ok(list)
+}
+
+/// Oublie la liste d'un serveur (salon créé, supprimé ou déplacé par le bot).
+pub fn forget_guild_channels(guild_id: u64) {
+    channel_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&guild_id);
 }
