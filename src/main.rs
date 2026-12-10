@@ -30,6 +30,7 @@ mod dashboard;
 mod backup;
 mod erasure;
 mod personal_data;
+mod license;
 mod stats_admin;
 mod shuttle;
 mod property;

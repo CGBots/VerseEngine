@@ -1175,3 +1175,10 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { flex-wra
 @media (max-width: 640px) {
   [data-collapsed] { top: auto !important; bottom: 8px !important; }
 }
+
+/* Paramètres : boutons de liens côte à côte, renvoyés à la ligne si étroit. */
+.link-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

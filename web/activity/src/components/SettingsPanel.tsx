@@ -5,6 +5,7 @@ import { CloseIcon } from './icons/Icons';
 import { movable } from '../windowMove';
 import { DeleteCharacter } from './DeleteCharacter';
 import { MyData } from './MyData';
+import { License } from './License';
 import { MapThemePicker } from './MapThemePicker';
 
 /** Paramètres. Le brouillard de l'univers est réglé en mode admin (`UniverseSettingsWindow`). */
@@ -36,6 +37,7 @@ export function SettingsPanel({ t, characterName, onCharacterDeleted, onClose }:
           </button>
         </section>
         <MyData t={t} />
+        <License t={t} />
         {characterName && <DeleteCharacter t={t} name={characterName} onDeleted={onCharacterDeleted} />}
       </div>
     </div>

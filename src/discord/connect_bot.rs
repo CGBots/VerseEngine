@@ -101,7 +101,7 @@ use crate::recipe::recipe;
 
 /// Toutes les commandes slash du bot, avant traduction.
 pub fn all_commands() -> Vec<poise::Command<Data, crate::discord::poise_structs::Error>> {
-    vec![ping(), universe(), start(), place(), road(), character(), travel(), item(), loot_table(), loot(), recipe(), teleport(), trade(), steal(), journal(), shop(), adminshop(), dashboard(), stat(), shuttle(), adminshuttle(), property(), adminproperty(), crate::weather::command::weather(), crate::personal_data::my_data()]
+    vec![ping(), universe(), start(), place(), road(), character(), travel(), item(), loot_table(), loot(), recipe(), teleport(), trade(), steal(), journal(), shop(), adminshop(), dashboard(), stat(), shuttle(), adminshuttle(), property(), adminproperty(), crate::weather::command::weather(), crate::personal_data::my_data(), crate::license::license()]
 }
 
 pub async fn connect_bot() -> Result<Client, ()>{

@@ -3261,6 +3261,11 @@ remove_server__not_empty = Server still in use
 remove_server__last_server = Last server
     .title = Last server of the universe
     .message = A universe keeps at least one server. To erase everything, use /universe delete.
+license = license
+    .description = VerseEngine's license and a link to its source code.
+license__message = VerseEngine is distributed under the **PolyForm Shield License 1.0.0** (Copyright CGBots): you may use, modify and share it, except to offer a product that competes with it.
+    Source code: <{ $source }>
+    License text: <{ $license }>
 my_data = my_data
     .description = Receive by direct message all the data the bot keeps about you (JSON file).
 my_data__dm = Here is all the data VerseEngine keeps about you, across all universes (characters, inventories, travels, properties, trades, log…). To have it erased: delete your character from the activity, or contact the universe administrator.
@@ -4030,6 +4035,10 @@ character_delete__done = Your character has been deleted.
 character_delete__not_found = You have no character in this universe.
 character_delete__wrong_name = The name you typed is not your character's.
 character_delete__busy = Finish what you are doing first (travel, shuttle, crafting, search, trade or theft).
+activity_ui__license_section = License
+activity_ui__license_text = VerseEngine is distributed under the PolyForm Shield License 1.0.0 (Copyright CGBots): you may use, modify and share it, except to offer a product that competes with it.
+activity_ui__license_source = Source code
+activity_ui__license_read = License text
 activity_ui__my_data_section = My data
 activity_ui__my_data_help = Receive by direct message a file with all the data VerseEngine keeps about you, across all universes.
 activity_ui__my_data_request = Get my data
