@@ -50,6 +50,27 @@ use crate::discord::poise_structs::Error;
 
 pub static SPEED_STAT: &str = "speed";
 
+/// Ancien plafond de vitesse posé d'office à la création d'un univers (999 km/h).
+const OLD_DEFAULT_SPEED_MAX: i64 = 999;
+
+/// Filtre des stats de vitesse qui portent encore l'ancien plafond par défaut, et seulement lui.
+pub fn old_speed_cap_filter() -> mongodb::bson::Document {
+    mongodb::bson::doc! {"name": SPEED_STAT, "max": {"I64": OLD_DEFAULT_SPEED_MAX}}
+}
+
+/// Retire l'ancien plafond de vitesse par défaut des univers existants (idempotent, au démarrage).
+/// Un autre maximum, choisi pour un univers, est gardé.
+pub async fn remove_default_speed_cap() {
+    let coll = crate::database::db_client::get_db_client().await
+        .database(crate::database::db_namespace::VERSEENGINE_DB_NAME)
+        .collection::<mongodb::bson::Document>(crate::database::db_namespace::STATS_COLLECTION_NAME);
+    match coll.update_many(old_speed_cap_filter(), mongodb::bson::doc! {"$set": {"max": mongodb::bson::Bson::Null}}).await {
+        Ok(r) if r.modified_count > 0 => tracing::info!(count = r.modified_count, "vitesse : ancien plafond de 999 km/h retiré"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "vitesse : ancien plafond non retiré"),
+    }
+}
+
 /// Represents a value that can hold different types of statistical data. 
 ///
 /// This enum is used to encapsulate multiple types of data commonly encountered 
@@ -171,6 +192,7 @@ impl PartialOrd for StatValue {
 ///     min: Some(StatValue::Int(0)),
 ///     max: Some(StatValue::Int(200)),
 ///     modifiers: vec![],
+///     hidden: false,
 /// };
 /// ```
 #[serde_as]
@@ -184,7 +206,21 @@ pub struct Stat {
     pub formula: Option<String>,
     pub min: Option<StatValue>,
     pub max: Option<StatValue>,
-    pub modifiers: Vec<Modifier>
+    pub modifiers: Vec<Modifier>,
+    /// Cachée aux joueurs : une variable de leur personnage, vue et réglée par les administrateurs.
+    /// Seule la valeur de l'univers compte (celle des copies des fiches est ignorée).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+/// Statistiques que les joueurs peuvent voir.
+pub fn visible(stats: Vec<Stat>) -> Vec<Stat> {
+    stats.into_iter().filter(|s| !s.hidden).collect()
+}
+
+/// Effets d'objet ou modificateurs que les joueurs peuvent voir (`stats` : toutes celles de l'univers).
+pub fn visible_modifiers(modifiers: &[Modifier], stats: &[Stat]) -> Vec<Modifier> {
+    modifiers.iter().filter(|m| !stats.iter().any(|s| s.hidden && s._id == m.stat_id)).cloned().collect()
 }
 
 impl Stat {
@@ -357,6 +393,13 @@ impl Stat {
     }
 
     pub async fn resolve(self, category_id: u64, user_id: u64) -> Result<(StatValue, Option<Modifier>), Error> {
+        self.resolve_detailed(category_id, user_id).await.map(|r| (r.value, r.shortest))
+    }
+
+    /// Comme [`Stat::resolve`], avec en plus la valeur de base (celle du personnage s'il en a une,
+    /// sinon celle de l'univers) et les modificateurs actifs appliqués à cette statistique, à
+    /// tous les niveaux (joueur, zone, lieu ou route, univers), dans l'ordre d'application.
+    pub async fn resolve_detailed(self, category_id: u64, user_id: u64) -> Result<ResolvedStat, Error> {
         let db_client = get_db_client().await;
         let db = db_client.database(VERSEENGINE_DB_NAME);
 
@@ -381,9 +424,19 @@ impl Stat {
         let mut place = crate::database::places::get_place_by_category_id(self.universe_id, category_id)
             .await.unwrap_or_else(|_| None);
 
-        // 3.5 Recover Area modifiers (Salon spécifique)
-        let mut area = crate::database::areas::get_area_by_channel_id(self.universe_id, category_id)
-            .await.unwrap_or_else(|_| None);
+        // 3.5 Effets du salon « local » du joueur : le dernier salon du lieu où il a écrit, sinon
+        // le salon central (`player_channels`). Sur une route, le salon de la route.
+        let area_channel = match &place {
+            Some(p) => {
+                let last = crate::database::player_channels::get(self.universe_id, user_id).await.unwrap_or(None);
+                crate::database::player_channels::local_channel(last.as_ref(), p.category_id, p.central_channel_id)
+            }
+            None => Some(category_id),
+        };
+        let mut area = match area_channel {
+            Some(c) => crate::database::areas::get_area_by_channel_id(self.universe_id, c).await.unwrap_or_else(|_| None),
+            None => None,
+        };
 
         // 4. Recover player stat/modifiers
         let mut character = match db.collection::<Character>(CHARACTERS_COLLECTION_NAME)
@@ -453,14 +506,19 @@ impl Stat {
 
 
         let mut grouped_modifiers: Vec<Modifier> = vec![];
+        let mut applied: Vec<Modifier> = vec![];
+        let mut base = self.base_value.clone();
 
-        let mut apply_modifiers = |modifiers: &Vec<Modifier>, multipliers: &mut f64, bases: &mut f64, flats: &mut f64| -> bool {
+        let mut last_set: Option<StatValue> = None;
+        let set_or = |set: &Option<StatValue>, x: f64| set.as_ref().map(|v| v.as_f64()).unwrap_or(x);
+        let mut apply_modifiers = |modifiers: &Vec<Modifier>, multipliers: &mut f64, bases: &mut f64, flats: &mut f64, set: &mut Option<StatValue>| -> bool {
             grouped_modifiers.append(modifiers.clone().as_mut());
             let mut local_has_multiplier = false;
             let mut multiplier_sum = 0.0;
             
             for modifier in modifiers {
                 if modifier.stat_id == stat_id {
+                    applied.push(modifier.clone());
                     match modifier.modifier_type {
                         ModifierType::Multiplier => {
                             multiplier_sum += modifier.value.as_f64();
@@ -468,6 +526,7 @@ impl Stat {
                         },
                         ModifierType::Base => *bases += modifier.value.as_f64(),
                         ModifierType::Flats => *flats += modifier.value.as_f64(),
+                        ModifierType::Set => *set = Some(modifier.value.clone()),
                     }
                 }
             }
@@ -490,16 +549,21 @@ impl Stat {
                 let mut multipliers = 1.0;
                 let mut bases = 0.0;
                 let mut flats = 0.0;
-                let _ = apply_modifiers(&c_stat.modifiers, &mut multipliers, &mut bases, &mut flats);
+                let mut set: Option<StatValue> = None;
+                let _ = apply_modifiers(&c_stat.modifiers, &mut multipliers, &mut bases, &mut flats, &mut set);
                 
                 // x = c_stat.base_value
-                value = multipliers * (c_stat.base_value.as_f64() + bases) + flats;
+                base = c_stat.base_value.clone();
+                value = multipliers * (set_or(&set, c_stat.base_value.as_f64()) + bases) + flats;
+                last_set = set.or(last_set);
             } else {
                 let mut multipliers = 1.0;
                 let mut bases = 0.0;
                 let mut flats = 0.0;
-                let _ = apply_modifiers(&vec![], &mut multipliers, &mut bases, &mut flats);
-                value = multipliers * (value + bases) + flats;
+                let mut set: Option<StatValue> = None;
+                let _ = apply_modifiers(&vec![], &mut multipliers, &mut bases, &mut flats, &mut set);
+                value = multipliers * (set_or(&set, value) + bases) + flats;
+            last_set = set.or(last_set);
             }
         } else {
             return Err("resolve_stat__character_not_found".into());
@@ -510,8 +574,10 @@ impl Stat {
             let mut multipliers = 1.0;
             let mut bases = 0.0;
             let mut flats = 0.0;
-            let _ = apply_modifiers(&_area.modifiers, &mut multipliers, &mut bases, &mut flats);
-            value = multipliers * (value + bases) + flats;
+            let mut set: Option<StatValue> = None;
+            let _ = apply_modifiers(&_area.modifiers, &mut multipliers, &mut bases, &mut flats, &mut set);
+            value = multipliers * (set_or(&set, value) + bases) + flats;
+            last_set = set.or(last_set);
         }
 
         // 3. Espace (Salon ou Route)
@@ -527,8 +593,10 @@ impl Stat {
             let mut multipliers = 1.0;
             let mut bases = 0.0;
             let mut flats = 0.0;
-            let _ = apply_modifiers(&space_modifiers, &mut multipliers, &mut bases, &mut flats);
-            value = multipliers * (value + bases) + flats;
+            let mut set: Option<StatValue> = None;
+            let _ = apply_modifiers(&space_modifiers, &mut multipliers, &mut bases, &mut flats, &mut set);
+            value = multipliers * (set_or(&set, value) + bases) + flats;
+            last_set = set.or(last_set);
         }
 
         // 4. Lieu (Catégorie ou Route)
@@ -537,8 +605,10 @@ impl Stat {
             let mut multipliers = 1.0;
             let mut bases = 0.0;
             let mut flats = 0.0;
-            let _ = apply_modifiers(&vec![], &mut multipliers, &mut bases, &mut flats);
-            value = multipliers * (value + bases) + flats;
+            let mut set: Option<StatValue> = None;
+            let _ = apply_modifiers(&vec![], &mut multipliers, &mut bases, &mut flats, &mut set);
+            value = multipliers * (set_or(&set, value) + bases) + flats;
+            last_set = set.or(last_set);
         }
 
         // 5. Univers
@@ -546,12 +616,14 @@ impl Stat {
             let mut multipliers = 1.0;
             let mut bases = 0.0;
             let mut flats = 0.0;
-            let has_multiplier = apply_modifiers(&u_stat.modifiers, &mut multipliers, &mut bases, &mut flats);
+            let mut set: Option<StatValue> = None;
+            let has_multiplier = apply_modifiers(&u_stat.modifiers, &mut multipliers, &mut bases, &mut flats, &mut set);
 
             // Appliquer également le global_time_modifier de l'univers si c'est la stat de vitesse
             if self.name == SPEED_STAT {
                 if let Ok(Some(universe)) = crate::database::universe::get_universe_by_id(self.universe_id).await {
                     let universe_mult = (universe.global_time_modifier as f64) / 100.0;
+                    if universe.global_time_modifier != 100 { applied.push(time_modifier(stat_id, self.universe_id, universe_mult)); }
                     if !has_multiplier {
                         multipliers = universe_mult;
                     } else {
@@ -560,11 +632,14 @@ impl Stat {
                 }
             }
 
-            value = multipliers * (value + bases) + flats;
+            value = multipliers * (set_or(&set, value) + bases) + flats;
+            last_set = set.or(last_set);
         } else if self.name == SPEED_STAT {
             // Si pas de stat globale mais que c'est la vitesse, on applique quand même le modificateur d'univers
             if let Ok(Some(universe)) = crate::database::universe::get_universe_by_id(self.universe_id).await {
-                value *= (universe.global_time_modifier as f64) / 100.0;
+                let universe_mult = (universe.global_time_modifier as f64) / 100.0;
+                if universe.global_time_modifier != 100 { applied.push(time_modifier(stat_id, self.universe_id, universe_mult)); }
+                value *= universe_mult;
             }
         }
 
@@ -581,10 +656,24 @@ impl Stat {
 
         let shortest_modifier_end_timestamp = grouped_modifiers.clone().into_iter().min_by_key(|modifier| modifier.end_timestamp);
 
-        match self.base_value {
-            StatValue::I64(_) => Ok((StatValue::I64(value.round() as i64), shortest_modifier_end_timestamp)),
-            _ => Ok((StatValue::F64(value), shortest_modifier_end_timestamp)),
-        }
+        // Booléen et texte : la dernière valeur imposée (`Set`, du joueur vers l'univers), sinon
+        // la valeur de base (celle du personnage s'il en a une).
+        let value = match &self.base_value {
+            StatValue::I64(_) => StatValue::I64(value.round() as i64),
+            StatValue::Bool(_) => match last_set {
+                Some(StatValue::Bool(b)) => StatValue::Bool(b),
+                _ => StatValue::Bool(matches!(base, StatValue::Bool(true))),
+            },
+            StatValue::String(_) => match last_set {
+                Some(StatValue::String(t)) => StatValue::String(t),
+                _ => match &base {
+                    StatValue::String(t) => StatValue::String(t.clone()),
+                    _ => self.base_value.clone(),
+                },
+            },
+            _ => StatValue::F64(value),
+        };
+        Ok(ResolvedStat { value, shortest: shortest_modifier_end_timestamp, base, modifiers: applied })
     }
     pub async fn get_stat_by_id(id: ObjectId) -> mongodb::error::Result<Option<Stat>> {
         let db_client = get_db_client().await;
@@ -601,4 +690,31 @@ pub async fn get_stat_by_name(universe_id: ObjectId, name: &str) -> mongodb::err
         .collection::<Stat>(STATS_COLLECTION_NAME)
         .find_one(doc! { "name": name, "universe_id":  universe_id })
         .await
+}
+
+/// Statistique résolue en détail (voir [`Stat::resolve_detailed`]).
+#[derive(Debug, Clone)]
+pub struct ResolvedStat {
+    /// Valeur finale, bornes (min, max) comprises.
+    pub value: StatValue,
+    /// Modificateur qui expire le plus tôt (voir [`Stat::resolve`]).
+    pub shortest: Option<Modifier>,
+    /// Valeur de départ, avant tout modificateur.
+    pub base: StatValue,
+    /// Modificateurs actifs appliqués à cette statistique, dans l'ordre d'application.
+    pub modifiers: Vec<Modifier>,
+}
+
+/// Vitesse du temps de l'univers (`global_time_modifier`), présentée comme un effet de niveau
+/// univers sur la vitesse : elle n'est pas stockée comme modificateur, mais change la valeur finale.
+/// Source : l'univers lui-même.
+fn time_modifier(stat_id: ObjectId, universe_id: ObjectId, factor: f64) -> Modifier {
+    Modifier {
+        stat_id,
+        value: StatValue::F64(factor),
+        modifier_type: ModifierType::Multiplier,
+        end_timestamp: None,
+        source: universe_id,
+        level: crate::database::modifiers::ModifierLevel::Universe,
+    }
 }

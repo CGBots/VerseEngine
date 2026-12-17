@@ -71,12 +71,8 @@ impl Timer {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Génération courante (incrémentée à chaque programmation ou arrêt).
-    pub fn generation(&self) -> u64 {
-        self.lock_state().generation
-    }
-
     /// Vrai si un réveil est programmé.
+    #[cfg(test)] // seulement utilisé par les tests
     pub fn is_armed(&self) -> bool {
         self.lock_state().deadline.is_some()
     }

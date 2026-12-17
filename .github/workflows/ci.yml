@@ -61,10 +61,29 @@ jobs:
           done
           docker logs mongo
           exit 1
-      # Les tests qui parlent à Discord (`discord` dans leur nom) demandent un jeton : ils
-      # restent à lancer à la main (voir README).
+      # Les tests qui parlent à Discord (`discord` dans leur nom) demandent un jeton, et ceux
+      # qui lisent une vraie carte Azgaar (`a_real_`) demandent ses fichiers : ils restent à
+      # lancer à la main (voir docs/activity/PROGRESS.md).
       - name: Tests d'intégration (sans Discord)
-        run: cargo test --locked -- --ignored --skip discord
+        run: cargo test --locked -- --ignored --skip discord --skip a_real_
+
+  activity-web:
+    name: Front de l'activité
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web/activity
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/activity/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
 
   docker:
     name: Docker image build

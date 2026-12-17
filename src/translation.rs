@@ -714,3 +714,19 @@ pub fn smart_tr(
 
     Ok(bundle.format_pattern(pattern, Some(&args), &mut vec![]).into_owned())
 }
+#[cfg(test)]
+mod tests {
+    /// Discord refuse l'enregistrement de **toutes** les commandes si une description localisée
+    /// (commande, sous-commande, option) dépasse 100 caractères.
+    #[test]
+    fn command_descriptions_fit_discord_limit() {
+        let re = regex::Regex::new(r"(?m)^\s*\.([\w-]*description[\w-]*)\s*=\s*(.*)$").unwrap();
+        for entry in std::fs::read_dir("translations").unwrap() {
+            let path = entry.unwrap().path();
+            let ftl = std::fs::read_to_string(&path).unwrap();
+            for c in re.captures_iter(&ftl) {
+                assert!(c[2].chars().count() <= 100, "{}: description de plus de 100 caractères : {}", path.display(), &c[2]);
+            }
+        }
+    }
+}

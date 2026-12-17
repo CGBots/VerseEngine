@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use serenity::all::{Http, GuildId, UserId, RoleId, ChannelId, CreateMessage, CreateEmbed, Color};
+use serenity::all::{Http, GuildId, UserId, RoleId, ChannelId, CreateMessage, CreateEmbed, Color, PermissionOverwrite, PermissionOverwriteType, Permissions};
 use anyhow::bail;
 use once_cell::sync::Lazy;
 use tokio::sync::{Mutex};
@@ -135,6 +135,8 @@ async fn process_due_move() -> Option<u64> {
         let mut next_id: Option<String> = None;
 
         let mut role_updates: Vec<(u64, u64, Option<u64>, Option<u64>)> = Vec::new();
+        // (salon de la route, joueur) : accès individuel à retirer à l'arrivée.
+        let mut road_access_updates: Vec<(u64, u64)> = Vec::new();
 
         {
             let mut moves = MOVES.lock().await;
@@ -153,6 +155,16 @@ async fn process_due_move() -> Option<u64> {
             match next_step_logic(&current_move).await {
                 Ok(updated_move) => {
                     if current_move.is_end {
+                        // Journal : arrivée du groupe (le chef en acteur, les membres en détail).
+                        if let (Some(&leader), Some(dest)) = (current_move.members.first(), current_move.destination_id) {
+                            crate::audit::Audit::new(current_move.universe_id, "travel.arrive")
+                                .by(leader)
+                                .at_place(dest)
+                                .detail("members", current_move.members.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+                                .detail("from", current_move.source_id.map(|s| s.to_string()).unwrap_or_default())
+                                .detail("road_id", current_move.road_id.map(|r| r.to_string()).unwrap_or_default())
+                                .record();
+                        }
                         // Le voyage est totalement fini (le temps d'attente pour l'arrivée est écoulé)
                         let current = Local::now();
                         let date = format!("{:02}:{:02}:{:02}", current.hour(), current.minute(), current.second());
@@ -227,16 +239,15 @@ async fn process_due_move() -> Option<u64> {
                         }
 
                         // Déclenche le retrait du rôle de la route et l'ajout du rôle du lieu de destination
-                        println!("[{date}] Trip for group {} finished. Destination role: {:?}, Road role: {:?}", current_move._id, current_move.destination_role_id, current_move.road_role_id);
+                        println!("[{date}] Trip for group {} finished. Destination role: {:?}, road: {:?}", current_move._id, current_move.destination_role_id, current_move.road_id);
                         
-                        // Récupère la route pour savoir sur quel serveur est le salon de la route
-                        let road_guild_id = current_move.road_server_id.unwrap_or(current_move.server_id);
-
                         // La destination finale est sur le serveur spécifié dans le PlayerMove (plus fiable que de recalculer)
                         let target_guild_id = current_move.destination_server_id.unwrap_or(current_move.server_id);
 
                         for &user_id in &current_move.members {
-                            role_updates.push((road_guild_id, user_id, None, current_move.road_role_id));
+                            if let Some(road_id) = current_move.road_id {
+                                road_access_updates.push((road_id, user_id));
+                            }
                             role_updates.push((target_guild_id, user_id, current_move.destination_role_id, None));
                         }
                     } else {
@@ -269,14 +280,17 @@ async fn process_due_move() -> Option<u64> {
             println!("[{date}] Next move process for group {id} in {delay}s");
         }
 
-        // Exécute les changements de rôles si nécessaire
-        if !role_updates.is_empty() {
+        // Exécute les changements de rôles et d'accès aux routes si nécessaire
+        if !role_updates.is_empty() || !road_access_updates.is_empty() {
             let http_opt = {
                 let lock = HTTP_CLIENT.lock().await;
                 lock.clone()
             };
 
             if let Some(http) = http_opt {
+                for (road_id, user_id) in road_access_updates {
+                    revoke_road_access(&http, road_id, user_id).await;
+                }
                 for (guild_id, user_id, add, remove) in role_updates {
                     manage_roles(http.clone(), guild_id, user_id, add, remove).await;
                 }
@@ -360,7 +374,7 @@ pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, a
 
         // Si le move est déjà marqué comme terminé, on applique la logique d'arrivée
         if actual_move.is_end {
-            println!("[Arrival DB Update] Members: {:?}, DestRole: {:?}, RoadRole: {:?}", new_move.members, new_move.destination_role_id, new_move.road_role_id);
+            println!("[Arrival DB Update] Members: {:?}, DestRole: {:?}, road: {:?}", new_move.members, new_move.destination_role_id, new_move.road_id);
             apply_arrival(&mut new_move);
 
             // Sauvegarde en base de données pour la persistance de l'arrivée
@@ -545,7 +559,6 @@ pub async fn setup(){
                             let dest_id = m.destination_id;
                             let universe_id = m.universe_id;
                             let dest_role = m.destination_role_id;
-                            let road_role = m.road_role_id;
                             let members = m.members.clone();
                             let destination_server_id = m.destination_server_id;
 
@@ -599,7 +612,9 @@ pub async fn setup(){
                                     }
                                     // Gestion des rôles pour chaque membre
                                     manage_roles(http_arc.clone(), destination_server_id.unwrap_or(guild_id), user_id, dest_role, None).await;
-                                    manage_roles(http_arc.clone(), guild_id, user_id, None, road_role).await;
+                                    if let Some(rid) = road_id {
+                                        revoke_road_access(&http_arc, rid, user_id).await;
+                                    }
                                 }
                             });
                         }
@@ -668,6 +683,41 @@ pub async fn manage_roles(http: Arc<Http>, guild_id: u64, user_id: u64, role_to_
         } else {
             println!("[{date}] Role {} does not exist on guild {}, skipping addition.", role_id, guild_id);
         }
+    }
+}
+
+/// Permissions données à un voyageur sur le salon de la route qu'il emprunte.
+pub fn road_access_permissions() -> Permissions {
+    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::READ_MESSAGE_HISTORY
+}
+
+/// Permission individuelle d'un voyageur sur le salon d'une route (remplace l'ancien rôle de
+/// route, décision Q1).
+pub fn road_access_overwrite(user_id: u64) -> PermissionOverwrite {
+    PermissionOverwrite {
+        allow: road_access_permissions(),
+        deny: Permissions::empty(),
+        kind: PermissionOverwriteType::Member(UserId::new(user_id)),
+    }
+}
+
+/// Donne au joueur l'accès au salon de la route. Idempotent. Un joueur absent du serveur de la
+/// route est ignoré (Discord répond 10009) : l'accès lui est donné quand il rejoint ce serveur
+/// (`guild_member_addition`).
+pub async fn grant_road_access(http: &Http, road_channel_id: u64, user_id: u64) {
+    if let Err(e) = ChannelId::new(road_channel_id).create_permission(http, road_access_overwrite(user_id)).await {
+        println!("Road access not granted to {user_id} on road {road_channel_id} (not a member of its server?): {e:?}");
+    }
+}
+
+/// Retire au joueur l'accès au salon de la route. Idempotent : retirer une permission absente
+/// réussit (vérifié contre l'API REST).
+pub async fn revoke_road_access(http: &Http, road_channel_id: u64, user_id: u64) {
+    if let Err(e) = ChannelId::new(road_channel_id)
+        .delete_permission(http, PermissionOverwriteType::Member(UserId::new(user_id)))
+        .await
+    {
+        eprintln!("Failed to revoke road access of {user_id} on road {road_channel_id}: {e:?}");
     }
 }
 
@@ -867,9 +917,10 @@ pub async fn add_travel(http: Arc<Http>, guild_id: u64, mut player_move: TravelG
         }
     }
 
-    let road_guild_id = player_move.road_server_id.unwrap_or(start_guild_id);
-    for &user_id in &player_move.members {
-        manage_roles(http.clone(), road_guild_id, user_id, player_move.road_role_id, None).await;
+    if let Some(road_id) = player_move.road_id {
+        for &user_id in &player_move.members {
+            grant_road_access(&http, road_id, user_id).await;
+        }
     }
 
     // Calcule la première étape réelle (avec la vraie vitesse et le premier modifier)
@@ -1004,6 +1055,10 @@ pub fn earliest_timestamp(current: Option<u64>, candidate: Option<u64>) -> Optio
     }
 }
 
+/// Un trajet (ou le reste d'un trajet) plus court que ceci est instantané : le groupe arrive
+/// aussitôt, sans attendre la seconde entière.
+pub const INSTANT_TRAVEL_SECS: f64 = 1.0;
+
 /// Résultat du calcul du prochain segment d'un voyage (voir [`plan_step`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepPlan {
@@ -1052,7 +1107,13 @@ pub fn plan_step(
     }
 
     // remaining_distance_km / speed_kmh => heures ; *3600 => secondes
-    let full_time_needed_secs = ((remaining_distance_km / speed_kmh) * 3600.0).ceil() as u64;
+    let exact_secs = (remaining_distance_km / speed_kmh) * 3600.0;
+    // Moins d'une seconde : trajet instantané, arrivée immédiate (même si un modificateur de
+    // vitesse expire entre-temps : il n'a pas le temps de jouer).
+    if exact_secs < INSTANT_TRAVEL_SECS {
+        return Ok(StepPlan::Step { remaining_distance_km, full_time_needed_secs: 0, time_to_wait_secs: 0, is_end: true });
+    }
+    let full_time_needed_secs = exact_secs.ceil() as u64;
 
     let mut time_to_wait_secs = full_time_needed_secs;
     if let Some(mod_end_ts) = modifier_end_ts {
@@ -1086,7 +1147,7 @@ fn apply_arrival(group: &mut TravelGroup) {
 /// Efface les informations de route et de destination d'un groupe arrivé.
 fn clear_route(group: &mut TravelGroup) {
     group.road_id = None;
-    group.road_role_id = None;
+    group.road_role_id = None; // ancien champ (Q1), toujours vidé
     group.destination_id = None;
     group.destination_role_id = None;
 }
@@ -1247,6 +1308,19 @@ mod travel_pure_tests {
         assert_eq!(plan_step(10.0, 10.0, 5.0, None, 0).unwrap(), StepPlan::Arrived);
         // dépassement de la distance (arrondis) : toujours "arrivé", jamais de distance négative
         assert_eq!(plan_step(10.0, 10.4, 5.0, None, 0).unwrap(), StepPlan::Arrived);
+    }
+
+    #[test]
+    fn a_trip_shorter_than_a_second_is_instant() {
+        let instant = |p: StepPlan| matches!(p, StepPlan::Step { time_to_wait_secs: 0, full_time_needed_secs: 0, is_end: true, .. });
+        // 10 km à 100 000 km/h : 0,36 s.
+        assert!(instant(plan_step(10.0, 0.0, 100_000.0, None, 1_000).unwrap()));
+        // Un modificateur qui expire avant ne coupe pas un trajet instantané.
+        assert!(instant(plan_step(10.0, 0.0, 100_000.0, Some(1_000 + 1), 1_000).unwrap()));
+        // Exactement une seconde : pas instantané (36 000 km/h sur 10 km).
+        assert!(matches!(plan_step(10.0, 0.0, 36_000.0, None, 0).unwrap(), StepPlan::Step { time_to_wait_secs: 1, is_end: true, .. }));
+        // Le reste d'un trajet, après un changement de vitesse, aussi.
+        assert!(instant(plan_step(10.0, 9.999, 5_000.0, None, 0).unwrap()));
     }
 
     #[test]
@@ -1434,5 +1508,52 @@ mod travel_pure_tests {
 
         assert_eq!((g.road_id, g.road_role_id, g.destination_id, g.destination_role_id), (None, None, None, None));
         assert_eq!((g.road_server_id, g.destination_server_id), (Some(5), Some(6)));
+    }
+}
+
+/// Recalcule tout de suite la vitesse du groupe en route de `user_id` (une statistique d'un des
+/// membres vient de changer : objet consommé…). La distance parcourue est figée à maintenant, puis
+/// l'étape suivante est recalculée avec la vitesse actuelle du membre le plus lent, comme à
+/// l'expiration d'un modificateur. Sans effet si le joueur ne voyage pas.
+pub async fn refresh_moving_group(user_id: u64) -> Result<(), anyhow::Error> {
+    let group = {
+        let mut moves = MOVES.lock().await;
+        let Some(i) = moves.iter().position(|m| m.members.contains(&user_id)) else { return Ok(()) };
+        // Une arrivée déjà programmée n'est pas touchée : le groupe est au bout de la route.
+        if moves[i].is_end && moves[i].step_start_timestamp.is_none() {
+            return Ok(());
+        }
+        moves.remove(i)
+    };
+    let now = Utc::now().timestamp() as u64;
+    let mut frozen = group.clone();
+    frozen.distance_traveled = calculate_distance_at(&group, now);
+    frozen.step_start_timestamp = Some(now);
+    frozen.step_end_timestamp = Some(now);
+    frozen.modified_speed = 0.0;
+    frozen.is_end = false;
+    match next_step_logic(&frozen).await {
+        Ok(mut next) => {
+            if next.step_end_timestamp.is_none() {
+                next.step_end_timestamp = Some(now);
+            }
+            add_move(next).await;
+            Ok(())
+        }
+        Err(e) => {
+            // Le groupe reprend son étape d'avant : il ne doit pas rester hors de la file.
+            add_move(group).await;
+            Err(e)
+        }
+    }
+}
+
+/// Recalcule l'étape de tous les groupes en voyage de l'univers (vitesse du temps modifiée).
+pub async fn refresh_moving_groups_of(universe_id: mongodb::bson::oid::ObjectId) {
+    let players: Vec<u64> = MOVES.lock().await.iter().filter(|m| m.universe_id == universe_id).filter_map(|m| m.members.first().copied()).collect();
+    for user_id in players {
+        if let Err(e) = refresh_moving_group(user_id).await {
+            tracing::warn!(user = user_id, error = %e, "voyage non recalculé après le changement de vitesse du temps");
+        }
     }
 }

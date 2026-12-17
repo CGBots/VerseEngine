@@ -33,6 +33,14 @@ pub async fn create_inventory_page(
     locale: &str,
 ) -> Result<(serenity::all::CreateEmbed, Vec<serenity::all::CreateActionRow>), Error> {
     let inventory_entries = Inventory::get_by_character_id(universe.universe_id, character._id).await?;
+    // Bourse (SHOP_SPEC) : toujours affichée quand l'univers a une monnaie, même vide.
+    let purse = match universe.currency_item_id {
+        Some(id) => get_item_by_id(id).await?.map(|c| {
+            let amount: u64 = inventory_entries.iter().filter(|e| e.item_id == id).map(|e| e.quantity).sum();
+            format!("{amount} {}", c.item_name)
+        }),
+        None => None,
+    };
 
     let mut items_text = Vec::new();
     for entry in inventory_entries {
@@ -61,9 +69,13 @@ pub async fn create_inventory_page(
     let carousel_page = CarouselPage {
         title: crate::translation::get_by_locale(locale, "inventory__title", None, Some(&title_args)),
         description: pages[current_page].clone(),
-        fields: vec![
-            (crate::translation::get_by_locale(locale, "inventory__universe_field", None, None), universe.name.clone(), true)
-        ],
+        fields: {
+            let mut f = vec![(crate::translation::get_by_locale(locale, "inventory__universe_field", None, None), universe.name.clone(), true)];
+            if let Some(p) = purse {
+                f.push((crate::translation::get_by_locale(locale, "inventory__purse_field", None, None), format!("💰 **{p}**"), true));
+            }
+            f
+        },
         footer: crate::translation::get_by_locale(locale, "inventory__page_footer", None, Some(&footer_args)),
         color: serenity::all::Colour::BLUE,
     };
