@@ -140,6 +140,7 @@ impl Inventory {
         Ok(result.modified_count > 0)
     }
 
+    #[cfg(test)]
     pub async fn add_item_to_inventory(universe_id: ObjectId, holder_id: ObjectId, holder_type: HolderType, item_id: ObjectId, amount: u64) -> mongodb::error::Result<ObjectId> {
         let db_client = get_db_client().await;
         let collection = db_client
@@ -191,25 +192,6 @@ impl Inventory {
         }
     }
 
-    pub async fn remove_item(inventory_id: ObjectId, amount: u64) -> mongodb::error::Result<bool> {
-        let db_client = get_db_client().await;
-        let collection = db_client
-            .database(VERSEENGINE_DB_NAME)
-            .collection::<Inventory>(INVENTORY_COLLECTION_NAME);
-
-        let filter = doc! {
-            "_id": inventory_id,
-            "quantity": { "$gte": amount as i64 }
-        };
-
-        let update = doc! {
-            "$inc": { "quantity": -(amount as i64) }
-        };
-
-        let result = collection.update_one(filter, update).await?;
-        Ok(result.modified_count > 0)
-    }
-
     pub async fn remove_item_with_session(session: &mut ClientSession, inventory_id: ObjectId, amount: u64) -> mongodb::error::Result<bool> {
         let db_client = get_db_client().await;
         let collection = db_client
@@ -229,6 +211,7 @@ impl Inventory {
         Ok(result.modified_count > 0)
     }
 
+    #[cfg(test)] // seulement utilisé par les tests
     pub async fn remove_item_from_holder(universe_id: ObjectId, holder_id: ObjectId, holder_type: HolderType, item_id: ObjectId, amount: u64) -> mongodb::error::Result<bool> {
         let db_client = get_db_client().await;
         let collection = db_client
@@ -254,6 +237,7 @@ impl Inventory {
         Ok(result.modified_count > 0)
     }
 
+    #[cfg(test)] // seulement utilisé par les tests
     pub async fn create_empty_inventory(universe_id: ObjectId, holder_type: HolderType, holder_id: ObjectId) -> mongodb::error::Result<ObjectId> {
         let db_client = get_db_client().await;
         let collection = db_client
@@ -369,10 +353,6 @@ impl Inventory {
 
         let cursor = collection.find(filter).await?;
         cursor.try_collect().await
-    }
-
-    pub async fn remove_all_by_item_id(universe_id: ObjectId, item_id: ObjectId) -> mongodb::error::Result<u64> {
-        Self::remove_all_by_item_id_with_optional_session(universe_id, item_id, None).await
     }
 
     pub async fn remove_all_by_item_id_with_session(session: &mut ClientSession, universe_id: ObjectId, item_id: ObjectId) -> mongodb::error::Result<u64> {

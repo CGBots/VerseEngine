@@ -49,10 +49,6 @@ impl Area {
         }
     }
 
-    pub async fn insert(&self) -> mongodb::error::Result<InsertOneResult> {
-        self.insert_with_optional_session(None).await
-    }
-
     pub async fn insert_with_session(&self, session: &mut mongodb::ClientSession) -> mongodb::error::Result<InsertOneResult> {
         self.insert_with_optional_session(Some(session)).await
     }
