@@ -220,6 +220,13 @@ pub async fn notify_access_changed(guild_id: u64, user_id: Option<u64>) {
     hub.publish(Event { kind: EventKind::AccessUpdated, universe_id: Some(server.universe_id), users: user_id.into_iter().collect() });
 }
 
+/// Réglages de l'univers changés hors de l'activité (`/univers vitesse`) : horloge à relire.
+pub fn notify_universe_updated(universe_id: ObjectId) {
+    if let Some(hub) = ACTIVE_HUB.get() {
+        hub.publish(Event { kind: EventKind::UniverseUpdated, universe_id: Some(universe_id), users: vec![] });
+    }
+}
+
 /// Fiches de personnage en attente modifiées : la fenêtre « Joueurs » des modérateurs se relit.
 /// Sans activité démarrée, ne fait rien.
 pub fn notify_requests_changed(universe_id: ObjectId) {

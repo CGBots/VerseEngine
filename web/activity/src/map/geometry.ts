@@ -64,9 +64,19 @@ export function terrainHeight(map: MapView, x: number, y: number): number {
 
 /** Vrai si le navigateur peut créer un contexte WebGL (sinon : carte 2D SVG). */
 export function webglAvailable(): boolean {
+  return (webgl ??= probeWebgl());
+}
+/**
+ * Une seule réponse par page, et le contexte d'essai rendu aussitôt : le navigateur n'en garde qu'une
+ * quinzaine, puis détruit le plus ancien, celui de la carte.
+ */
+let webgl: boolean | undefined;
+function probeWebgl(): boolean {
   try {
     const canvas = document.createElement('canvas');
-    return !!(canvas.getContext('webgl2') ?? canvas.getContext('webgl'));
+    const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null;
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    return !!gl;
   } catch {
     return false;
   }

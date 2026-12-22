@@ -509,7 +509,12 @@ export interface LabelCandidate {
   font: number;
   /** Plus grand : placé d'abord (lieu actuel, destinations, capitales, villes…). */
   priority: number;
+  /** Nom sous le point (une épingle occupe la place au-dessus). */
+  below?: boolean;
 }
+
+/** Ligne de base d'un nom écrit sous son lieu. */
+export const labelBelow = (y: number, radius: number, font: number) => y + radius + font * 1.05;
 
 /**
  * Noms affichés sans chevauchement, comme Azgaar qui n'affiche pas tout à petite échelle : les
@@ -528,7 +533,7 @@ export function declutterLabels(candidates: LabelCandidate[]): Set<string> {
   const sorted = [...candidates].sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1));
   for (const c of sorted) {
     const w = c.name.length * c.font * 0.56;
-    const yb = c.y - c.radius - c.font * 0.35;
+    const yb = c.below ? labelBelow(c.y, c.radius, c.font) : c.y - c.radius - c.font * 0.35;
     const box = { x0: c.x - w / 2, x1: c.x + w / 2, y0: yb - c.font, y1: yb + c.font * 0.15 };
     const ks = keys(box);
     const hit = ks.some((k) => (grid.get(k) ?? []).some((i) => {

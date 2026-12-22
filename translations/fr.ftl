@@ -221,6 +221,10 @@ universe_setup = configuration
     .setup_type-description = Type de configuration à effectuer (Complet ou Partiel).
 universe_time = temps
     .description = Affiche l'heure actuelle de l'univers.
+universe_speed = vitesse
+    .description = Règle la vitesse du temps de l'univers ; les voyages suivent la même allure.
+    .percent = pourcentage
+    .percent-description = 100 = temps réel, 200 = deux fois plus vite (de 1 à 10 000).
 
 #Places
 place = lieu
@@ -964,6 +968,13 @@ universe_time__current_time = Heure de l'univers
 universe_time__invalid_modifier = Modificateur de temps invalide
     .title = Erreur de temps
     .message = Le modificateur de temps de l'univers est invalide.
+universe_speed__changed = Vitesse du temps réglée
+    .title = Vitesse du temps : { $speed } %
+    .message = Une journée de l'univers dure maintenant **{ $day }** en temps réel. Les voyages vont à la même allure.
+        Il est **{ $time }** dans l'univers : **{ $phase }**
+universe_speed__invalid = Vitesse du temps invalide
+    .title = Vitesse du temps invalide
+    .message = Donnez un pourcentage de 1 à 10 000 (100 = temps réel).
 time__midnight = **_Il est minuit. Le silence s'abat sur l'univers._**
 time__sunrise = **_Le soleil se lève, une nouvelle journée commence._**
 time__noon = **_Il est midi. Le soleil est au zénith._**

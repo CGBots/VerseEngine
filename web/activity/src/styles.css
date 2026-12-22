@@ -271,6 +271,14 @@ section p { margin: 0; font-size: 14px; line-height: 18px; }
 }
 .map-label.azgaar.capital { font-variant: small-caps; font-weight: 700; }
 .map-place { cursor: pointer; }
+/* Zone de clic d'un lieu, plus large que son point ; éclairée au survol, comme la tête d'une épingle. */
+.place-hit { fill: transparent; pointer-events: all; }
+.map-place > .map-label { pointer-events: auto; }
+.pin-hit { fill: transparent; }
+@media (hover: hover) {
+  .map-place:hover .place-hit { fill: rgb(255 255 255 / .35); }
+  .map-pin.clickable:hover .pin-hit { fill: rgb(255 255 255 / .2); }
+}
 .map-road-hit { cursor: pointer; }
 .map-road-hit:hover { stroke: rgba(250, 166, 26, 0.45); }
 .link-button { background: none; border: none; padding: 0; color: var(--link, #00a8fc); cursor: pointer; font: inherit; text-align: left; }
@@ -1101,7 +1109,7 @@ label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { flex-wra
 .away-notice button { justify-self: end; }
 
 /* --- Navettes (docs/activity/SHUTTLE_SPEC.md) --- */
-.map-pin.clickable, .shuttle-mark.clickable { pointer-events: auto; cursor: pointer; }
+.map-pin.clickable .pin-hit, .map-pin.clickable .pin-count, .shuttle-mark.clickable { pointer-events: auto; cursor: pointer; }
 /* Médaillon d'une navette : son nom n'apparaît qu'au survol (toujours, au toucher, si on peut y monter). */
 .shuttle-mark { cursor: default; }
 .shuttle-mark .shuttle-name { opacity: 0; transition: opacity .15s ease-out; pointer-events: none; }

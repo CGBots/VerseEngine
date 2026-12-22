@@ -9,13 +9,13 @@ import { initials, pinPath } from '../map/player';
 import { Fog2D } from './Fog2D';
 import { iconBox, iconsIn, reliefIconsImage, reliefRasterScale, reliefZoomFactor, slotOf, symbolsMarkup, useReliefSet } from '../map/reliefIcons';
 import { fitRect, fogFocus } from '../map/fog';
-import { anchorPath, burgFont, burgRadius, declutterLabels, reliefRaster, reliefShade, riverOutline, seaCss, seaLayers, styleRaster, upscaleFactor, type Raster } from '../map/azgaarStyle';
+import { anchorPath, burgFont, burgRadius, declutterLabels, labelBelow, reliefRaster, reliefShade, riverOutline, seaCss, seaLayers, styleRaster, upscaleFactor, type Raster } from '../map/azgaarStyle';
 import { vectorLayers } from '../map/azgaarVector';
 import { paletteOf, readableLabel } from '../map/themePalette';
 import { useMapTheme } from '../map/themeStore';
 import { proceduralTerrain, type Heightmap } from '../map/procedural';
 
-import type { Company, OtherGroup } from '../map/motion';
+import { pinnedPlaces, placeHit, placeReach, type Company, type OtherGroup } from '../map/motion';
 
 interface Props {
   map: MapView;
@@ -210,6 +210,11 @@ function ShuttleMark({ group, kind, unit }: { group: OtherGroup; kind: ShuttleKi
   );
 }
 
+/** Zone de clic d'une épingle : sa tête seulement. La pointe et le point du lieu restent au lieu. */
+function PinHit({ pinR, pinH }: { pinR: number; pinH: number }) {
+  return <circle className="pin-hit" cx={0} cy={-pinH + pinR} r={pinR} />;
+}
+
 /** Petite bulle rouge en haut à droite d'une épingle : nombre de personnes à cet endroit. */
 function CountBubble({ count, unit, pinR, pinH }: { count: number; unit: number; pinR: number; pinH: number }) {
   return (
@@ -246,6 +251,7 @@ function OtherPin({ group, unit, pinR, pinH }: { group: OtherGroup; unit: number
           {group.name}
         </text>
       )}
+      {group.onClick && <PinHit pinR={pinR} pinH={pinH} />}
     </g>
   );
 }
@@ -405,17 +411,21 @@ export function MapView2D({ map, currentPlaceId, reachable, motion, playerPictur
   }, [rasterKey]);
   // Noms sans chevauchement à l'échelle courante (recalculés par paliers de zoom).
   const zoomStep = Math.round(Math.log2(unit) * 6);
+  const reach = useMemo(() => placeReach(map.places), [map.places]);
+  // Épingles posées sur un lieu : son nom passe dessous, lisible et cliquable.
+  const pinnedKey = [...pinnedPlaces(map.places, motion, others)].join(' ');
+  const pinned = useMemo(() => new Set(pinnedKey ? pinnedKey.split(' ') : []), [pinnedKey]);
   const labelled = useMemo(
     () =>
       declutterLabels(
         map.places.map((p) => ({
           id: p.id, x: p.x, y: p.y, name: p.name,
-          radius: burgRadius(p.burg) * unit, font: burgFont(p.burg) * unit,
+          radius: burgRadius(p.burg) * unit, font: burgFont(p.burg) * unit, below: pinned.has(p.id),
           priority: (p.id === currentPlaceId ? 1000 : reachable.has(p.id) ? 500 : 0) + (p.burg?.capital ? 100 : 0) + (p.burg?.size ?? 1) * 10,
         })),
       ),
     // `unit` varie avec `zoomStep`.
-    [map.places, zoomStep, currentPlaceId, reachable],
+    [map.places, zoomStep, currentPlaceId, reachable, pinned],
   );
   const rivers = useMemo(() => (map.style?.rivers ?? []).map((rv) => riverOutline(rv.points, rv.width)).filter(Boolean), [map.style]);
   const sea = seaCss(palette);
@@ -630,6 +640,7 @@ export function MapView2D({ map, currentPlaceId, reachable, motion, playerPictur
         const font = burgFont(p.burg) * unit;
         return (
           <g key={p.id} className="map-place" onClick={() => select.current(p.id)}>
+            <circle className="place-hit" cx={p.x} cy={p.y} r={placeHit(reach.get(p.id) ?? Infinity, r, unit)} />
             {p.burg?.capital ? (
               <rect x={p.x - r * 0.85} y={p.y - r * 0.85} width={r * 1.7} height={r * 1.7} fill={fill} stroke={burgStroke} strokeWidth={2 * unit} />
             ) : (
@@ -640,14 +651,14 @@ export function MapView2D({ map, currentPlaceId, reachable, motion, playerPictur
                 stroke={burgStroke} strokeWidth={1.4 * unit} strokeLinecap="round" />
             )}
             {labelled.has(p.id) && (
-              <text x={p.x} y={p.y - r - 5 * unit} fontSize={font} textAnchor="middle"
+              <text x={p.x} y={pinned.has(p.id) ? labelBelow(p.y, r, font) : p.y - r - 5 * unit} fontSize={font} textAnchor="middle"
                 className={`map-label azgaar${p.burg?.capital ? ' capital' : ''}`} style={labelStyle} strokeWidth={3.2 * unit} paintOrder="stroke">
                 {p.name}
               </text>
             )}
           </g>
         );
-      }), [map.places, currentPlaceId, reachable, burgFill, burgStroke, unit, labelled, labelStyle]);
+      }), [map.places, currentPlaceId, reachable, burgFill, burgStroke, unit, labelled, labelStyle, pinned, reach]);
   return (
     <>
     <svg
@@ -726,6 +737,7 @@ export function MapView2D({ map, currentPlaceId, reachable, motion, playerPictur
               <ShuttleGlyph kind={lastKind.current} size={9.5 * unit} />
             </g>
           )}
+          {(ride?.onClick || company) && <PinHit pinR={pinR} pinH={pinH} />}
         </g>
       )}
     </svg>

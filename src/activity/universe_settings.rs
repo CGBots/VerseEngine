@@ -179,12 +179,7 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
         entry.record();
     }
 
-    // Annonces des phases replanifiées ; voyages recalculés si la vitesse a changé.
-    tokio::spawn(crate::universe::time::setup_universal_time());
-    if modifier != old_modifier {
-        let universe_id = u.universe_id;
-        tokio::spawn(async move { crate::travel::logic::refresh_moving_groups_of(universe_id).await });
-    }
+    crate::universe::time::after_time_change(u.universe_id, modifier != old_modifier);
     state.hub.publish(Event { kind: EventKind::UniverseUpdated, universe_id: Some(u.universe_id), users: vec![] });
     Ok(Json(settings_json(&u, u.creator_id == s.user_id)))
 }

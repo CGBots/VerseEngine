@@ -4,6 +4,7 @@ pub mod export_sub_command;
 pub mod setup;
 pub mod time;
 pub mod time_sub_command;
+pub mod speed_sub_command;
 pub mod removal;
 
 use crate::universe::setup::setup_sub_command::setup;
@@ -11,6 +12,7 @@ use crate::universe::add_server_sub_command::add_server;
 use crate::discord::poise_structs::{Context, Error};
 use crate::universe::create_universe_sub_command::create_universe;
 use crate::universe::time_sub_command::time;
+use crate::universe::speed_sub_command::speed;
 use crate::universe::export_sub_command::export;
 use crate::universe::removal::{delete_universe, remove_server};
 
@@ -25,6 +27,7 @@ use crate::universe::removal::{delete_universe, remove_server};
 /// - **add_server**: Command to add a server to an existing universe.
 /// - **setup**: Command to configure or set up the universe.
 /// - **time**: Display current universe time.
+/// - **speed**: Set how fast universe time goes.
 /// - **remove_server** / **delete_universe**: `removal`.
 ///
 /// ### Parameters:
@@ -41,7 +44,7 @@ use crate::universe::removal::{delete_universe, remove_server};
 /// ### Notes:
 /// - This command requires specifying one of the listed subcommands as it does not
 ///   have a default action.
-#[poise::command(slash_command, subcommands("create_universe", "add_server", "remove_server", "setup", "time", "export", "delete_universe"), subcommand_required, rename = "universe")]
+#[poise::command(slash_command, subcommands("create_universe", "add_server", "remove_server", "setup", "time", "speed", "export", "delete_universe"), subcommand_required, rename = "universe")]
 pub async fn universe(_ctx: Context<'_>) -> Result<(), Error>{
     Ok(())
 }
