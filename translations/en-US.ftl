@@ -220,6 +220,10 @@ universe_setup = setup
     .setup_type-description = Type of setup to perform (Full or Partial).
 universe_time = time
     .description = Displays the current time of the universe.
+universe_speed = speed
+    .description = Sets how fast universe time goes; journeys follow the same pace.
+    .percent = percent
+    .percent-description = 100 = real time, 200 = twice as fast (from 1 to 10,000).
 
 #Places
 place = place
@@ -956,6 +960,13 @@ universe_time__current_time = Universe Time
 universe_time__invalid_modifier = Invalid time modifier
     .title = Time Error
     .message = The universe time modifier is invalid.
+universe_speed__changed = Time speed set
+    .title = Time speed: { $speed }%
+    .message = A universe day now lasts **{ $day }** in real time. Journeys go at the same pace.
+        It is **{ $time }** in the universe: **{ $phase }**
+universe_speed__invalid = Invalid time speed
+    .title = Invalid time speed
+    .message = Give a percentage from 1 to 10,000 (100 = real time).
 time__midnight = **_It is midnight. Silence falls upon the universe._**
 time__sunrise = **_The sun rises, a new day begins._**
 time__noon = **_It is noon. The sun is at its zenith._**

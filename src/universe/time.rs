@@ -111,6 +111,23 @@ pub fn universe_time_params(universe: &Universe) -> Option<(u64, u64)> {
     Some(((universe.time_origin_timestamp / 1000) as u64, duration))
 }
 
+/// Durée réelle d'une journée de l'univers, à lire : « 12 h », « 14 min 24 s ».
+pub fn day_length_text(phase_duration_secs: u64) -> String {
+    let secs = phase_duration_secs.saturating_mul(4);
+    let parts = [(secs / 3600, "h"), (secs % 3600 / 60, "min"), (secs % 60, "s")];
+    let text: Vec<String> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n} {unit}")).collect();
+    text.join(" ")
+}
+
+/// Suites d'un changement de vitesse ou de point zéro : annonces des phases replanifiées, voyages
+/// en cours recalculés si la vitesse a changé.
+pub fn after_time_change(universe_id: ObjectId, speed_changed: bool) {
+    tokio::spawn(setup_universal_time());
+    if speed_changed {
+        tokio::spawn(async move { crate::travel::logic::refresh_moving_groups_of(universe_id).await });
+    }
+}
+
 /// Heure de l'univers à l'instant `now` : `(heures, minutes, phase)`.
 ///
 /// Une journée de l'univers dure 4 phases (`phase_duration_secs` chacune) ; minuit correspond au
@@ -436,6 +453,15 @@ async fn delete_stale(http: &Http, channel: ChannelId, stale: &[MessageId]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_length_is_readable() {
+        let day = |percent: f64| day_length_text(phase_duration_secs(percent / 100.0).unwrap());
+        assert_eq!(day(100.0), "24 h");
+        assert_eq!(day(50.0), "48 h");
+        assert_eq!(day(5000.0), "28 min 48 s");
+        assert_eq!(day(10_000.0), "14 min 24 s");
+    }
 
     fn event(trigger: u64) -> TimeEvent {
         TimeEvent { universe_id: ObjectId::new(), trigger_timestamp: trigger, phase_index: 0, origin_secs: 0, phase_duration_secs: 100 }
