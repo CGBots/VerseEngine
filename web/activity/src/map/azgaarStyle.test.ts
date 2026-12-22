@@ -157,6 +157,9 @@ describe('declutterLabels', () => {
   it('garde le plus important de deux noms qui se chevauchent', () => {
     expect([...declutterLabels([c('a', 100, 1), c('b', 110, 5)])]).toEqual(['b']);
   });
+  it('un nom passé sous son point laisse la place au-dessus', () => {
+    expect([...declutterLabels([{ ...c('a', 100, 1), below: true }, c('b', 110, 5)])].sort()).toEqual(['a', 'b']);
+  });
   it('garde tous les noms éloignés', () => {
     expect(declutterLabels([c('a', 100, 1), c('b', 400, 1), c('c', 800, 0)]).size).toBe(3);
   });

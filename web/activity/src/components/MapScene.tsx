@@ -1,4 +1,4 @@
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber';
 import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { MapControls } from 'three/examples/jsm/controls/MapControls.js';
@@ -18,7 +18,7 @@ const ABOVE_FOG = FOG_ORDER + 1;
 /** Hauteur de la brume (unités de scène), juste au-dessus de la mer. */
 const FOG_HEIGHT = 0.5;
 
-import type { Company, OtherGroup } from '../map/motion';
+import { pinnedPlaces, placeReach, type Company, type OtherGroup } from '../map/motion';
 
 interface Props {
   map: MapView;
@@ -197,17 +197,23 @@ function Roads({ map, hm, scale }: { map: MapView; hm: Heightmap; scale: number 
   );
 }
 
-/** Lieu : cercle à plat (pastille + contour) et son nom. */
-function Place({ x, y, z, name, color, aboveFog, scale, onClick }: { x: number; y: number; z: number; name: string; color: string; aboveFog: boolean; scale: number; onClick: () => void }) {
+/** Lieu : cercle à plat (pastille + contour) et son nom, écrit dessous si une épingle est posée ici (`pinned`). */
+function Place({ x, y, z, name, color, aboveFog, scale, pinned, hit, onClick }: { x: number; y: number; z: number; name: string; color: string; aboveFog: boolean; scale: number; pinned: boolean; hit: number; onClick: () => void }) {
   const label = useMemo(() => labelTexture(name), [name]);
   useEffect(() => () => label.texture.dispose(), [label]);
   // Taille fixe à l'écran (sinon, proportionnelle à la hauteur de l'écran : énorme sur un téléphone).
   const labelH = LABEL_PX / Math.max(1, useThree((st) => st.size.height));
   // Sous brouillard, la pastille et le nom sont dessinés après la brume : toujours lisibles.
   const order = aboveFog ? ABOVE_FOG + 1 : 0;
+  const select = (e: ThreeEvent<MouseEvent>) => { e.stopPropagation(); onClick(); };
   return (
     <group position={[x, y, z]}>
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.06, 0]} renderOrder={order} onClick={(e) => { e.stopPropagation(); onClick(); }}>
+      {/* Zone de clic, plus large que la pastille. */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.1, 0]} onClick={select}>
+        <circleGeometry args={[hit, 24]} />
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+      </mesh>
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.06, 0]} renderOrder={order}>
         <circleGeometry args={[1.25 * scale, 32]} />
         <meshBasicMaterial color={color} transparent={aboveFog} />
       </mesh>
@@ -215,14 +221,14 @@ function Place({ x, y, z, name, color, aboveFog, scale, onClick }: { x: number; 
         <ringGeometry args={[1.25 * scale, 1.6 * scale, 32]} />
         <meshBasicMaterial color="#141518" transparent={aboveFog} />
       </mesh>
-      <sprite position={[0, 0.8 + 1.6 * scale, 0]} scale={[labelH * label.aspect, labelH, 1]} renderOrder={aboveFog ? ABOVE_FOG + 2 : 0}>
+      <sprite position={[0, pinned ? 0 : 0.8 + 1.6 * scale, pinned ? 1.6 * scale : 0]} center={new THREE.Vector2(0.5, pinned ? 1.1 : 0.5)} onClick={select} scale={[labelH * label.aspect, labelH, 1]} renderOrder={aboveFog ? ABOVE_FOG + 2 : 0}>
         <spriteMaterial map={label.texture} sizeAttenuation={false} depthTest={false} transparent />
       </sprite>
     </group>
   );
 }
 
-/** Épingle du joueur, ancrée par sa pointe, de taille constante à l'écran. */
+/** Épingle du joueur, ancrée par sa pointe, de taille constante à l'écran. Seule sa tête se clique : sous elle, le clic va au lieu. */
 function PlayerPin({ x, y, z, picture, name, corner, docked, ride, onClick }: { x: number; y: number; z: number; picture: string | null; name: string; corner?: string; docked: boolean; ride?: RiderMark | null; onClick?: (at?: { x: number; y: number }) => void }) {
   const { invalidate } = useThree();
   const { texture, aboard } = useMemo(() => pinTexture(picture, name, () => invalidate(), corner), [picture, name, corner, invalidate]);
@@ -236,7 +242,7 @@ function PlayerPin({ x, y, z, picture, name, corner, docked, ride, onClick }: { 
   const anchor = k * lerp(PIN_CENTER, PIN_ROUND_BOTTOM - 0.16, dock);
   const h = (PIN_PX * lerp(1, 0.78, k)) / Math.max(1, useThree((st) => st.size.height));
   return (
-    <sprite position={[x, y, z]} center={new THREE.Vector2(0.5, anchor)} scale={[h * PIN_ASPECT, h, 1]} renderOrder={10} onClick={onClick ? (e) => { e.stopPropagation(); onClick({ x: e.nativeEvent.clientX, y: e.nativeEvent.clientY }); } : undefined}>
+    <sprite position={[x, y, z]} center={new THREE.Vector2(0.5, anchor)} scale={[h * PIN_ASPECT, h, 1]} renderOrder={10} onClick={onClick ? (e) => { if (e.uv && e.uv.y < PIN_ROUND_BOTTOM) return; e.stopPropagation(); onClick({ x: e.nativeEvent.clientX, y: e.nativeEvent.clientY }); } : undefined}>
       <spriteMaterial map={texture} sizeAttenuation={false} depthTest={false} transparent />
     </sprite>
   );
@@ -318,6 +324,9 @@ export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture
   }, [map.width, map.height, JSON.stringify(map.fog ?? null)]);
   const placesKey = map.places.map((p) => p.id).join(',');
   const frame = useMemo(() => fogFrame ?? placesFrame(map), [fogFrame, map.width, map.height, placesKey]);
+  const reach = useMemo(() => placeReach(map.places), [map.places]);
+  const side = Math.max(map.width, map.height) || 1;
+  const pinned = pinnedPlaces(map.places, motion, others);
   const center = useMemo(() => (recenter ? toScene(recenter.at.x, recenter.at.y, map.width, map.height) : null), [recenter, map.width, map.height]);
   return (
     <Canvas
@@ -336,7 +345,8 @@ export function MapScene({ map, currentPlaceId, reachable, motion, playerPicture
       {map.places.map((p) => {
         const s = toScene(p.x, p.y, map.width, map.height);
         const color = p.id === currentPlaceId ? '#57f287' : reachable.has(p.id) ? '#5865f2' : '#f2f3f5';
-        return <Place key={p.id} x={s.x} y={elevation(hm, map, p.x, p.y)} z={s.z} name={p.name} color={color} aboveFog={!!map.fog} scale={scale} onClick={() => onSelectPlace(p.id)} />;
+        return <Place key={p.id} x={s.x} y={elevation(hm, map, p.x, p.y)} z={s.z} name={p.name} color={color} aboveFog={!!map.fog} scale={scale} pinned={pinned.has(p.id)}
+          hit={Math.max(1.25 * scale, Math.min(2.6 * scale, ((reach.get(p.id) ?? Infinity) / side) * SCENE_SIZE))} onClick={() => onSelectPlace(p.id)} />;
       })}
       {motion && <Player map={map} hm={hm} motion={motion} picture={playerPicture} name={playerName} ride={ride} corner={company ? (company.count > 99 ? '99+' : String(company.count)) : undefined} onClick={ride?.onClick ? undefined : company?.onClick} />}
       {others?.map((o) =>
