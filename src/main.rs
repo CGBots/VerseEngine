@@ -42,7 +42,7 @@ use discord::poise_structs::{Context, Data, Error};
 use crate::database::db_client::{constraint, init_db_client};
 use std::process::ExitCode;
 use crate::discord::connect_bot::connect_bot;
-use dotenv::dotenv;
+use dotenvy::dotenv;
 
 /// Entry point: connects to MongoDB, makes sure the indexes exist, then starts the Discord bot.
 ///
