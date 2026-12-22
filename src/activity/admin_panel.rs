@@ -478,7 +478,7 @@ async fn delete_item(State(state): State<AppState>, Authed(s): Authed, Path(id):
     let (universe_id, _) = require(&state, &s, Need::Edit).await?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
-    let item = crate::database::items::get_item_by_id(item_id)
+    let item = crate::database::items::get_item_by_id(universe_id, item_id)
         .await?
         .filter(|i| i.universe_id == universe_id)
         .ok_or_else(|| ApiError::not_found("item_delete__not_found"))?;

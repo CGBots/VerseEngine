@@ -130,8 +130,17 @@ struct Arc_ {
 struct Item(f64, usize);
 impl Eq for Item {}
 impl Ord for Item {
-    fn cmp(&self, o: &Self) -> Ordering { o.0.partial_cmp(&self.0).unwrap_or(Ordering::Equal).then_with(|| self.1.cmp(&o.1)) }
+    fn cmp(&self, o: &Self) -> Ordering { o.0.total_cmp(&self.0).then_with(|| self.1.cmp(&o.1)) }
 }
+
+/// Voisins proposés au plus depuis un bourg (les plus proches) : sur une carte Azgaar, un bourg a
+/// quelques voisins directs, et les routes plus longues sont presque toutes retirées comme
+/// détours. Sans plafond, K bourgs reliés à un même carrefour donnaient K² routes, puis un
+/// élagage en K³ (audit n°3, M2).
+pub const MAX_NEIGHBORS: usize = 24;
+/// Points de tracé gardés au plus, toutes routes candidates confondues : au-delà, le calcul est
+/// abandonné (`activity::heavy`).
+pub const MAX_CANDIDATE_PATH_POINTS: usize = 2_000_000;
 impl PartialOrd for Item {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
 }
@@ -190,7 +199,7 @@ pub fn road_candidates(map: &AzgaarMap, burg_ids: &[u64], zone: &Zone, include_s
                 .enumerate()
                 .map(|(i, &(x, y))| (i, ((x - b.x).powi(2) + (y - b.y).powi(2)).sqrt()))
                 .filter(|&(_, d)| d <= snap_px)
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i)
         });
         if let Some(n) = n { burg_node.push((b.id, n)); }
@@ -198,18 +207,32 @@ pub fn road_candidates(map: &AzgaarMap, burg_ids: &[u64], zone: &Zone, include_s
     let node_burg: HashMap<usize, u64> = burg_node.iter().map(|&(b, n)| (n, b)).collect();
 
     let mut best: HashMap<(u64, u64), RoadCandidate> = HashMap::new();
+    let n = coords.len();
+    let mut dist = vec![f64::INFINITY; n];
+    let mut prev: Vec<Option<(usize, Arc_)>> = vec![None; n];
+    let mut touched: Vec<usize> = vec![];
+    let mut path_points = 0usize;
     for &(src_burg, src) in &burg_node {
-        let n = coords.len();
-        let mut dist = vec![f64::INFINITY; n];
-        let mut prev: Vec<Option<(usize, Arc_)>> = vec![None; n];
+        if crate::activity::heavy::over_budget() {
+            return vec![];
+        }
+        // Remise à zéro des seuls nœuds atteints au tour précédent.
+        for &t in &touched {
+            dist[t] = f64::INFINITY;
+            prev[t] = None;
+        }
+        touched.clear();
+        let mut found = 0usize;
         let mut heap = BinaryHeap::new();
         dist[src] = 0.0;
+        touched.push(src);
         heap.push(Item(0.0, src));
         while let Some(Item(d, u)) = heap.pop() {
             if d > dist[u] { continue; }
             if u != src {
                 if let Some(&other) = node_burg.get(&u) {
                     if other != src_burg {
+                        found += 1;
                         // Burg voisin atteint : on remonte le chemin, sans traverser ce burg.
                         let (mut sea, mut routes, mut cur) = (false, vec![], u);
                         let mut path = vec![coords[u]];
@@ -225,8 +248,16 @@ pub fn road_candidates(map: &AzgaarMap, burg_ids: &[u64], zone: &Zone, include_s
                             path.reverse();
                         }
                         let pair = (src_burg.min(other), src_burg.max(other));
+                        path_points += path.len();
+                        if path_points > MAX_CANDIDATE_PATH_POINTS {
+                            crate::activity::heavy::give_up();
+                            return vec![];
+                        }
                         let cand = RoadCandidate { burg_a: pair.0, burg_b: pair.1, distance_km: d, uses_sea: sea, azgaar_routes: routes, path };
                         best.entry(pair).and_modify(|c| if d < c.distance_km { *c = cand.clone() }).or_insert(cand);
+                        if found >= MAX_NEIGHBORS {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -234,6 +265,9 @@ pub fn road_candidates(map: &AzgaarMap, burg_ids: &[u64], zone: &Zone, include_s
             for arc in &adj[u] {
                 let nd = d + arc.km;
                 if nd < dist[arc.to] {
+                    if dist[arc.to].is_infinite() {
+                        touched.push(arc.to);
+                    }
                     dist[arc.to] = nd;
                     prev[arc.to] = Some((u, *arc));
                     heap.push(Item(nd, arc.to));
@@ -258,32 +292,42 @@ pub const DETOUR_TOLERANCE: f64 = 1.10;
 pub fn prune_detours(candidates: Vec<RoadCandidate>, tolerance: f64) -> Vec<RoadCandidate> {
     let dist: HashMap<(u64, u64), f64> = candidates.iter().map(|c| ((c.burg_a, c.burg_b), c.distance_km)).collect();
     let pair = |a: u64, b: u64| (a.min(b), a.max(b));
-    let burgs: Vec<u64> = {
-        let mut v: Vec<u64> = candidates.iter().flat_map(|c| [c.burg_a, c.burg_b]).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let mut kept: HashSet<(u64, u64)> = dist.keys().copied().collect();
+    // Voisins gardés de chaque bourg : un détour A–C–B passe par un voisin commun de A et de B
+    // (on parcourt la plus courte des deux listes, et non tous les bourgs).
+    let mut near: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for c in &candidates {
+        near.entry(c.burg_a).or_default().insert(c.burg_b);
+        near.entry(c.burg_b).or_default().insert(c.burg_a);
+    }
     let mut order: Vec<&RoadCandidate> = candidates.iter().collect();
-    order.sort_by(|x, y| y.distance_km.partial_cmp(&x.distance_km).unwrap_or(Ordering::Equal).then((x.burg_a, x.burg_b).cmp(&(y.burg_a, y.burg_b))));
-    for c in order {
+    order.sort_by(|x, y| y.distance_km.total_cmp(&x.distance_km).then((x.burg_a, x.burg_b).cmp(&(y.burg_a, y.burg_b))));
+    let mut removed: HashSet<(u64, u64)> = HashSet::new();
+    for (k, c) in order.into_iter().enumerate() {
+        if k.is_multiple_of(256) && crate::activity::heavy::over_budget() {
+            break;
+        }
         let (a, b) = (c.burg_a, c.burg_b);
-        let redundant = burgs.iter().filter(|&&m| m != a && m != b).any(|&m| {
-            match (kept.contains(&pair(a, m)), kept.contains(&pair(m, b))) {
-                (true, true) => dist[&pair(a, m)] + dist[&pair(m, b)] <= c.distance_km * tolerance,
-                _ => false,
-            }
-        });
+        let (na, nb) = (&near[&a], &near[&b]);
+        let (small, other) = if na.len() <= nb.len() { (na, nb) } else { (nb, na) };
+        let redundant = small
+            .iter()
+            .filter(|&&m| m != a && m != b && other.contains(&m))
+            .any(|&m| dist[&pair(a, m)] + dist[&pair(m, b)] <= c.distance_km * tolerance);
         if redundant {
-            kept.remove(&(a, b));
+            removed.insert((a, b));
+            if let Some(s) = near.get_mut(&a) {
+                s.remove(&b);
+            }
+            if let Some(s) = near.get_mut(&b) {
+                s.remove(&a);
+            }
         }
     }
-    candidates.into_iter().filter(|c| kept.contains(&(c.burg_a, c.burg_b))).collect()
+    candidates.into_iter().filter(|c| !removed.contains(&(c.burg_a, c.burg_b))).collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::activity::map::azgaar::parse;
 
@@ -439,5 +483,83 @@ mod tests {
         assert_eq!(z.bounds(100.0, 100.0), (0.0, 0.0, 10.0, 10.0));
         let mask = z.terrain_mask(20.0, 20.0, 2, 2);
         assert_eq!(mask, vec![true, false, false, false]);
+    }
+
+    /// Carte en étoile : `k` bourgs reliés chacun par une route au même carrefour (sans bourg).
+    pub(crate) fn star(k: usize) -> AzgaarMap {
+        use crate::activity::map::azgaar::{Burg, Route};
+        let at = |i: usize| ((1 + i % 900) as f64, (1 + i / 900) as f64);
+        AzgaarMap {
+            name: None,
+            width: 1000.0,
+            height: 1000.0,
+            distance_scale: None,
+            distance_unit: None,
+            burgs: (1..=k).map(|i| Burg { id: i as u64, name: "a".into(), x: at(i).0, y: at(i).1, cell: Some(i), capital: false }).collect(),
+            cells: vec![],
+            routes: (1..=k)
+                .map(|i| Route { id: Some(i as u64), group: None, length: None, points: vec![RoutePoint { x: at(i).0, y: at(i).1, cell: Some(i) }, RoutePoint { x: 500.0, y: 500.0, cell: Some(0) }] })
+                .collect(),
+            style: None,
+        }
+    }
+
+    /// Audit n°3 (carte M2) : 500 bourgs en étoile prenaient 48 s (K² routes, élagage en K³).
+    /// Chaque bourg garde maintenant ses voisins les plus proches seulement.
+    #[test]
+    fn a_star_map_stays_fast() {
+        let m = star(1500);
+        let ids: Vec<u64> = (1..=1500).collect();
+        let start = std::time::Instant::now();
+        let c = road_candidates(&m, &ids, &Zone::default(), false, 6.0);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+        assert!(!c.is_empty() && c.len() <= 1500 * MAX_NEIGHBORS);
+        // Témoin : une petite étoile garde toutes ses routes (aucun détour plus court).
+        assert_eq!(road_candidates(&star(5), &[1, 2, 3, 4, 5], &Zone::default(), false, 6.0).len(), 10);
+    }
+
+    /// Le budget de l'import arrête le calcul des routes, qui est alors abandonné.
+    #[test]
+    fn road_candidates_stop_when_the_budget_is_spent() {
+        let m = star(300);
+        let ids: Vec<u64> = (1..=300).collect();
+        assert!(crate::activity::heavy::with_budget(std::time::Duration::ZERO, || road_candidates(&m, &ids, &Zone::default(), false, 6.0)).is_err());
+    }
+
+    /// L'élagage par voisins communs donne le même résultat que la comparaison à tous les bourgs.
+    #[test]
+    fn pruning_by_common_neighbors_matches_the_full_search() {
+        let mut seed = 7u64;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..30 {
+            let mut all = vec![];
+            for a in 1..=12u64 {
+                for b in a + 1..=12 {
+                    if rnd(3) > 0 {
+                        all.push(RoadCandidate { burg_a: a, burg_b: b, distance_km: 1.0 + rnd(40) as f64, uses_sea: false, azgaar_routes: vec![], path: vec![] });
+                    }
+                }
+            }
+            // Ancienne règle : chaque route comparée à tous les bourgs.
+            let pair = |a: u64, b: u64| (a.min(b), a.max(b));
+            let dist: HashMap<(u64, u64), f64> = all.iter().map(|c| ((c.burg_a, c.burg_b), c.distance_km)).collect();
+            let mut kept: HashSet<(u64, u64)> = dist.keys().copied().collect();
+            let mut order: Vec<&RoadCandidate> = all.iter().collect();
+            order.sort_by(|x, y| y.distance_km.total_cmp(&x.distance_km).then((x.burg_a, x.burg_b).cmp(&(y.burg_a, y.burg_b))));
+            for c in order {
+                let (a, b) = (c.burg_a, c.burg_b);
+                let redundant = (1..=12u64).filter(|&m| m != a && m != b).any(|m| kept.contains(&pair(a, m)) && kept.contains(&pair(m, b)) && dist[&pair(a, m)] + dist[&pair(m, b)] <= c.distance_km * DETOUR_TOLERANCE);
+                if redundant {
+                    kept.remove(&(a, b));
+                }
+            }
+            let mut expected: Vec<_> = kept.into_iter().collect();
+            expected.sort_unstable();
+            let got: Vec<_> = prune_detours(all, DETOUR_TOLERANCE).iter().map(|c| (c.burg_a, c.burg_b)).collect();
+            assert_eq!(got, expected);
+        }
     }
 }

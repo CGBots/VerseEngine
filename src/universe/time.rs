@@ -1,25 +1,18 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration};
 use serenity::all::{ChannelId, CreateMessage, EditMessage, GetMessages, Http, MessageId, UserId};
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 use chrono::{Utc};
 use std::sync::Arc;
 use mongodb::bson::oid::ObjectId;
 use crate::database::universe::Universe;
 use crate::tr_locale;
+use crate::utility::timer::{self, Timer};
 use crate::travel::logic::HTTP_CLIENT;
 
-pub static TIME_SLEEPER: Lazy<Arc<Mutex<Option<JoinHandle<()>>>>> = Lazy::new(|| Arc::new(Mutex::new(None)));
-pub static PENDING_TIME_EVENTS: Lazy<Arc<Mutex<Vec<TimeEvent>>>> = Lazy::new(|| Arc::new(Mutex::new(vec![])));
-
-/// Génération du planificateur de temps.
-///
-/// `setup_universal_time` est rappelé à chaque événement `ready` de Discord (donc aussi après une
-/// reconnexion). Chaque appel incrémente cette valeur : un minuteur d'une génération précédente
-/// s'arrête dès qu'il se réveille au lieu de continuer en parallèle du nouveau.
-static TIME_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Minuteur des changements de phase de tous les univers (voir [`crate::utility::timer`]).
+static TIME_TIMER: Lazy<Timer> = Lazy::new(|| Timer::new("time"));
+/// Prochaine phase de chaque univers, triée par échéance : une entrée au plus par univers.
+static PENDING_TIME_EVENTS: Mutex<Vec<TimeEvent>> = Mutex::const_new(vec![]);
 
 /// Durée d'une phase (un quart de journée) en secondes, pour un temps d'univers égal au temps réel.
 const PHASE_SECS_AT_REAL_TIME: f64 = 21600.0;
@@ -119,10 +112,10 @@ pub fn day_length_text(phase_duration_secs: u64) -> String {
     text.join(" ")
 }
 
-/// Suites d'un changement de vitesse ou de point zéro : annonces des phases replanifiées, voyages
-/// en cours recalculés si la vitesse a changé.
+/// Suites d'un changement de vitesse ou de point zéro : annonces des phases replanifiées (de cet
+/// univers seulement : audit n°5, N4), voyages en cours recalculés si la vitesse a changé.
 pub fn after_time_change(universe_id: ObjectId, speed_changed: bool) {
-    tokio::spawn(setup_universal_time());
+    tokio::spawn(reschedule(universe_id));
     if speed_changed {
         tokio::spawn(async move { crate::travel::logic::refresh_moving_groups_of(universe_id).await });
     }
@@ -178,6 +171,18 @@ pub fn pick_bot_message_id(messages: &[(MessageId, UserId)], bot_id: UserId, ski
         .max()
 }
 
+/// Prochain changement de phase de l'univers ; `None` si son temps est à l'arrêt.
+fn next_event(universe: &Universe, now: u64) -> Option<TimeEvent> {
+    let (origin_secs, duration) = universe_time_params(universe)?;
+    // La prochaine phase est la phase actuelle + 1
+    Some(TimeEvent::new(universe.universe_id, origin_secs, duration, phase_index_at(now, origin_secs, duration) + 1))
+}
+
+fn time_job() -> timer::Job {
+    timer::job(process_due_phases)
+}
+
+/// Lit tous les univers et arme le minuteur. Rappelé à chaque `ready` (reconnexion comprise).
 pub async fn setup_universal_time() {
     let universes = match Universe::get_all_universes().await {
         Ok(u) => u,
@@ -186,106 +191,76 @@ pub async fn setup_universal_time() {
             return;
         }
     };
-
+    let _exclusive = TIME_TIMER.exclusive().await;
     let now = Utc::now().timestamp() as u64;
-    let mut events = Vec::new();
-
-    for universe in universes {
-        let Some((origin_secs, duration)) = universe_time_params(&universe) else { continue };
-
-        // La prochaine phase est la phase actuelle + 1
-        let next_phase_idx = phase_index_at(now, origin_secs, duration) + 1;
-        events.push(TimeEvent::new(universe.universe_id, origin_secs, duration, next_phase_idx));
-    }
-
-    // Invalide et arrête tout minuteur précédent : ce setup est rappelé à chaque `ready`
-    // (reconnexion comprise), et deux minuteurs se partageraient la même file d'événements.
-    let generation = TIME_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let previous = TIME_SLEEPER.lock().await.take();
-    if let Some(handle) = previous {
-        handle.abort();
-    }
-
-    // Trier par timestamp croissant
+    let mut events: Vec<TimeEvent> = universes.iter().filter_map(|u| next_event(u, now)).collect();
     events.sort_by_key(|e| e.trigger_timestamp);
-    let universes_count = events.len();
-    let delay = delay_until_next(&events, now);
+    let mut pending = PENDING_TIME_EVENTS.lock().await;
+    *pending = events;
+    let delay = delay_until_next(&pending, now);
+    TIME_TIMER.restart(delay, time_job());
+    println!("Universal Time system initialized: {} universes. Next event in {:?}s", pending.len(), delay);
+}
 
-    *PENDING_TIME_EVENTS.lock().await = events;
-
-    match delay {
-        Some(delay) => {
-            // Lancer le premier sleeper
-            let handle = time_process(delay, generation);
-            *TIME_SLEEPER.lock().await = Some(handle);
-            println!("Universal Time system initialized: {} universes. Next event in {}s", universes_count, delay);
+/// Replanifie la prochaine phase d'un seul univers ; les annonces des autres ne bougent pas.
+async fn reschedule(universe_id: ObjectId) {
+    let event = match crate::database::universe::get_universe_by_id(universe_id).await {
+        Ok(universe) => universe.and_then(|u| next_event(&u, Utc::now().timestamp() as u64)),
+        Err(e) => {
+            eprintln!("[time] cannot read universe {universe_id}: {e:?}. Its next phase keeps the previous settings.");
+            return;
         }
-        None => println!("Universal Time system initialized: 0 active universes."),
+    };
+    let mut pending = PENDING_TIME_EVENTS.lock().await;
+    pending.retain(|e| e.universe_id != universe_id);
+    if let Some(event) = event {
+        insert_sorted(&mut pending, event);
+    }
+    if let Some(delay) = delay_until_next(&pending, Utc::now().timestamp() as u64) {
+        TIME_TIMER.schedule(delay, time_job());
     }
 }
 
-fn time_process(delay: u64, generation: u64) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+/// Annonce les phases commencées et programme les suivantes.
+async fn process_due_phases() -> Option<u64> {
+    let now = Utc::now().timestamp() as u64;
+    // On ne retire que les événements réellement échus. Aucun verrou n'est gardé pendant
+    // les appels réseau / base de données qui suivent.
+    let due = drain_due_events(&mut *PENDING_TIME_EVENTS.lock().await, now);
+    let http_opt = HTTP_CLIENT.lock().await.clone();
 
-        // Un setup plus récent a pris la relève : ce minuteur n'a plus lieu d'être.
-        if TIME_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
-        }
-
-        let now = Utc::now().timestamp() as u64;
-
-        // On ne retire que les événements réellement échus. Aucun verrou n'est gardé pendant
-        // les appels réseau / base de données qui suivent.
-        let due = {
-            let mut events = PENDING_TIME_EVENTS.lock().await;
-            drain_due_events(&mut events, now)
-        };
-
-        let http_opt = {
-            let lock = HTTP_CLIENT.lock().await;
-            lock.clone()
-        };
-
-        for event in due {
-            // Paramètres à jour (le modificateur de temps a pu changer). Si la base est injoignable,
-            // on garde ceux mémorisés : une erreur passagère ne doit pas arrêter le cycle.
-            let params = match crate::database::universe::get_universe_by_id(event.universe_id).await {
-                Ok(Some(universe)) => universe_time_params(&universe), // `None` : temps à l'arrêt
-                Ok(None) => None, // univers supprimé
-                Err(e) => {
-                    eprintln!("[time] cannot read universe {}: {:?}. Using the cached time settings.", event.universe_id, e);
-                    Some((event.origin_secs, event.phase_duration_secs))
-                }
-            };
-            let Some((origin_secs, duration)) = params else { continue };
-
-            // L'heure réelle de l'univers fait foi : après une coupure ou un retard, on annonce la
-            // phase actuelle au lieu de rejouer les phases manquées une par une.
-            let phase_index = phase_index_at(now, origin_secs, duration);
-
-            if let Some(http) = &http_opt {
-                let phase = TimePhase::from_index(phase_index);
-                tokio::spawn(process_universe_phase_change(event.universe_id, phase, http.clone()));
+    for event in due {
+        // Paramètres à jour (le modificateur de temps a pu changer). Si la base est injoignable,
+        // on garde ceux mémorisés : une erreur passagère ne doit pas arrêter le cycle.
+        let params = match crate::database::universe::get_universe_by_id(event.universe_id).await {
+            Ok(Some(universe)) => universe_time_params(&universe), // `None` : temps à l'arrêt
+            Ok(None) => None, // univers supprimé
+            Err(e) => {
+                eprintln!("[time] cannot read universe {}: {:?}. Using the cached time settings.", event.universe_id, e);
+                Some((event.origin_secs, event.phase_duration_secs))
             }
-
-            // La phase suivante commence toujours après `now` : pas de boucle de réveils immédiats.
-            let next = TimeEvent::new(event.universe_id, origin_secs, duration, phase_index + 1);
-            insert_sorted(&mut *PENDING_TIME_EVENTS.lock().await, next);
-        }
-
-        // Prépare le prochain sleep
-        let next_delay = {
-            let events = PENDING_TIME_EVENTS.lock().await;
-            delay_until_next(&events, Utc::now().timestamp() as u64)
         };
+        let Some((origin_secs, duration)) = params else { continue };
 
-        let mut sleeper = TIME_SLEEPER.lock().await;
-        if TIME_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
+        // L'heure réelle de l'univers fait foi : après une coupure ou un retard, on annonce la
+        // phase actuelle au lieu de rejouer les phases manquées une par une.
+        let phase_index = phase_index_at(now, origin_secs, duration);
+
+        if let Some(http) = &http_opt {
+            let phase = TimePhase::from_index(phase_index);
+            tokio::spawn(process_universe_phase_change(event.universe_id, phase, http.clone()));
         }
-        *sleeper = next_delay.map(|delay| time_process(delay, generation));
-    })
+
+        // La phase suivante commence toujours après `now` : pas de boucle de réveils immédiats.
+        let next = TimeEvent::new(event.universe_id, origin_secs, duration, phase_index + 1);
+        let mut pending = PENDING_TIME_EVENTS.lock().await;
+        // Déjà replanifié par un changement de vitesse pendant ce traitement : on garde le sien.
+        if !pending.iter().any(|e| e.universe_id == event.universe_id) {
+            insert_sorted(&mut pending, next);
+        }
+    }
+
+    delay_until_next(&*PENDING_TIME_EVENTS.lock().await, Utc::now().timestamp() as u64)
 }
 
 async fn process_universe_phase_change(universe_id: mongodb::bson::oid::ObjectId, phase: TimePhase, http: Arc<Http>) {
@@ -453,6 +428,31 @@ async fn delete_stale(http: &Http, channel: ChannelId, stale: &[MessageId]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit n°5, N4 : régler la vitesse d'un univers ne touche pas l'annonce d'un autre.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn rescheduling_one_universe_keeps_the_others() {
+        crate::test_support::block_on(async {
+            let now = Utc::now().timestamp() as u64;
+            let other = event(now + 50_000);
+            let (other_id, other_at) = (other.universe_id, other.trigger_timestamp);
+            let changed = ObjectId::new();
+            Universe { weather_climate: None, year_days: None, universe_id: changed, name: "Temps".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: now as u128 * 1000,
+                creation_timestamp: 0, fog_enabled: false, theft_delay_secs: 0, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: 0 }
+                .insert_universe()
+                .await
+                .unwrap();
+            insert_sorted(&mut *PENDING_TIME_EVENTS.lock().await, other);
+            for _ in 0..3 {
+                reschedule(changed).await;
+            }
+            let pending = PENDING_TIME_EVENTS.lock().await;
+            let of = |u| pending.iter().filter(|e| e.universe_id == u).map(|e| e.trigger_timestamp).collect::<Vec<_>>();
+            assert_eq!(of(other_id), vec![other_at]);
+            assert_eq!(of(changed), vec![now + 21_600], "one entry, never several");
+        });
+    }
 
     #[test]
     fn day_length_is_readable() {

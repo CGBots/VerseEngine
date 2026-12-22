@@ -139,7 +139,7 @@ pub(crate) async fn place_channel(http: &Http, place: &Place) -> Option<ChannelI
 pub(crate) async fn announce(http: &Http, channel: Option<ChannelId>, content: String) {
     match channel {
         Some(channel) => {
-            if let Err(e) = channel.send_message(http, CreateMessage::new().content(content)).await {
+            if let Err(e) = channel.send_message(http, CreateMessage::new().allowed_mentions(crate::utility::people_only()).content(content)).await {
                 eprintln!("[travel] cannot send the public message in {channel}: {e:?}");
             }
         }
@@ -220,7 +220,7 @@ async fn congratulate_explorers(http: &Arc<Http>, universe_id: mongodb::bson::oi
             .description(get_by_locale(locale, "travel__map_complete", Some("message"), Some(&args)))
             .color(serenity::all::Colour::from_rgb(0xd0, 0x63, 0x24));
         if let Ok(dm) = serenity::all::UserId::new(user_id).create_dm_channel(http).await {
-            let _ = dm.send_message(http, CreateMessage::new().embed(embed)).await;
+            let _ = dm.send_message(http, CreateMessage::new().allowed_mentions(crate::utility::people_only()).embed(embed)).await;
         }
     }
     Ok(())
@@ -284,7 +284,7 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
         if group.members.first().is_some_and(|leader| *leader != actor.user_id) {
             return Err("travel__only_leader_can_stop".into());
         }
-        group = stop_travel(actor.user_id).await?;
+        group = stop_travel(server.universe_id, actor.user_id).await?;
     }
 
     match group.actual_space_type {
@@ -427,7 +427,7 @@ pub async fn stop(guild_id: u64, user_id: u64) -> Result<&'static str, Error> {
     if group.members.first().is_some_and(|leader| *leader != user_id) {
         return Err("travel__only_leader_can_stop".into());
     }
-    let stopped = stop_travel(user_id).await.map_err(|_| Error::from("travel__not_in_move"))?;
+    let stopped = stop_travel(group.universe_id, user_id).await.map_err(|_| Error::from("travel__not_in_move"))?;
     audit(stopped.universe_id, "travel.stop", user_id, &stopped)
         .detail("distance_km", (stopped.distance_traveled * 10.0).round() / 10.0)
         .detail("destination", stopped.destination_id.map(|d| d.to_string()).unwrap_or_default())
@@ -446,6 +446,10 @@ pub async fn join(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, target_id: 
 
     if my_group._id == target_group._id {
         return Err("travel__already_in_same_group".into());
+    }
+    // Un groupe qui compte un banni ne l'emmène pas (C2) : il ne se rejoint pas.
+    if target_group.members.iter().any(|&m| crate::characters::ban::active(server.universe_id, m).is_some()) {
+        return Err("travel__cannot_join_banned".into());
     }
     if my_group.actual_space_id != target_group.actual_space_id || my_group.actual_space_type != target_group.actual_space_type {
         return Err("travel__too_far_different_place".into());
@@ -483,28 +487,20 @@ pub async fn join(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, target_id: 
         }
     }
 
-    for member in &my_group.members {
-        if !target_group.members.contains(member) {
-            target_group.members.push(*member);
+    // Position du groupe rejoint, à écrire seulement s'il est en route (recalée ci-dessus).
+    let position = if target_group.is_in_move && target_group.actual_space_type == SpaceType::Road { target_group.position_fields() } else { mongodb::bson::Document::new() };
+    // Les deux groupes changent seulement s'ils sont encore tels qu'on les a lus : un départ ou
+    // une arrivée simultanée n'est jamais effacée (audit n°3, E4).
+    write_group_change(GroupChange::Join { mine: &my_group, target: &target_group, position }).await?;
+    // Groupe tel qu'il est en base (un autre a pu partir ou arriver en même temps).
+    let target_group = match crate::database::travel::get_group_by_id(server.universe_id, target_group._id).await? {
+        Some(g) => g,
+        None => {
+            let mut g = target_group;
+            g.members.extend(my_group.members.iter().filter(|m| !g.members.contains(m)).copied().collect::<Vec<_>>());
+            g
         }
-    }
-
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
-    let written: Result<(), mongodb::error::Error> = async {
-        my_group.remove_with_session(&mut session).await?;
-        target_group.upsert_with_session(&mut session).await?;
-        Ok(())
-    }
-    .await;
-    match written {
-        Ok(()) => session.commit_transaction().await?,
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            return Err(e.into());
-        }
-    }
+    };
 
     audit(server.universe_id, "travel.join", actor.user_id, &target_group).target_player(target_id).record();
     if target_group.is_in_move {
@@ -526,6 +522,61 @@ pub async fn join(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, target_id: 
     Ok("travel__joined_group")
 }
 
+/// Changement de groupe à écrire (rejoindre, quitter).
+enum GroupChange<'g> {
+    /// Le groupe `mine` disparaît dans `target` ; `position` : champs de position de `target`.
+    Join { mine: &'g TravelGroup, target: &'g TravelGroup, position: mongodb::bson::Document },
+    /// `user_id` quitte `group` et forme `new_group`.
+    Leave { group: &'g TravelGroup, new_group: &'g TravelGroup, user_id: u64 },
+}
+
+/// Écrit le changement ; faux si un groupe n'est plus tel qu'on l'a lu.
+async fn apply_group_change(session: &mut mongodb::ClientSession, change: &GroupChange<'_>) -> mongodb::error::Result<bool> {
+    use crate::database::travel::{add_members_with_session, delete_if_members_with_session, pull_member_with_session};
+    match change {
+        GroupChange::Join { mine, target, position } => Ok(delete_if_members_with_session(session, mine.universe_id, mine._id, &mine.members).await?
+            && add_members_with_session(session, target, &mine.members, position.clone()).await?),
+        GroupChange::Leave { group, new_group, user_id } => {
+            if !pull_member_with_session(session, group.universe_id, group._id, *user_id, group.position_fields()).await? {
+                return Ok(false);
+            }
+            new_group.insert_with_session(session).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Écrit un changement de groupe dans une transaction, recommencée sur un conflit d'écriture.
+/// Seules les listes de membres touchées changent (`$addToSet`, `$pull`), avec l'état attendu
+/// dans le filtre : un groupe changé entre-temps donne `travel__group_changed`, rien n'est écrit.
+async fn write_group_change(change: GroupChange<'_>) -> Result<(), Error> {
+    let db_client = crate::database::db_client::get_db_client().await;
+    let mut session = db_client.start_session().await?;
+    for attempt in 1..=crate::trade::service::TRANSACTION_ATTEMPTS {
+        session.start_transaction().await?;
+        let transient = |e: &mongodb::error::Error| e.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) && attempt < crate::trade::service::TRANSACTION_ATTEMPTS;
+        match apply_group_change(&mut session, &change).await {
+            Ok(true) => match crate::trade::service::commit(&mut session).await {
+                Ok(()) => return Ok(()),
+                Err(e) if transient(&e) => {}
+                Err(e) => return Err(e.into()),
+            },
+            Ok(false) => {
+                let _ = session.abort_transaction().await;
+                return Err("travel__group_changed".into());
+            }
+            Err(e) => {
+                let _ = session.abort_transaction().await;
+                if !transient(&e) {
+                    return Err(e.into());
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20 * attempt as u64)).await;
+    }
+    Err("travel__group_changed".into())
+}
+
 /// Quitte son groupe : le joueur forme un groupe seul à sa position. Équivaut à `/travel_leave`.
 pub async fn leave(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, announce_in: Announce) -> Result<&'static str, Error> {
     let (server, mut group) = server_and_group(guild_id, actor.user_id).await?;
@@ -540,7 +591,6 @@ pub async fn leave(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, announce_i
     let quitting_name = display_name(server.universe_id, actor.user_id, actor.fallback_name).await;
     let leader_name = display_name(server.universe_id, leader_before, &format!("Leader ({leader_before})")).await;
 
-    group.members.retain(|id| *id != actor.user_id);
     let mut new_group = group.clone();
     new_group._id = mongodb::bson::oid::ObjectId::new();
     new_group.members = vec![actor.user_id];
@@ -554,26 +604,21 @@ pub async fn leave(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, announce_i
         g.modified_speed = 0.0;
     }
 
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
-    let written: Result<(), mongodb::error::Error> = async {
-        group.upsert_with_session(&mut session).await?;
-        new_group.insert_with_session(&mut session).await?;
-        Ok(())
-    }
-    .await;
-    match written {
-        Ok(()) => session.commit_transaction().await?,
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            return Err(e.into());
+    // Seul le joueur qui part est retiré : une arrivée simultanée dans le groupe est gardée
+    // (audit n°3, E4).
+    write_group_change(GroupChange::Leave { group: &group, new_group: &new_group, user_id: actor.user_id }).await?;
+    let group = match crate::database::travel::get_group_by_id(server.universe_id, group._id).await? {
+        Some(g) => g,
+        None => {
+            let mut g = group;
+            g.members.retain(|id| *id != actor.user_id);
+            g
         }
-    }
+    };
 
     audit(server.universe_id, "travel.leave", actor.user_id, &new_group).target_player(leader_before).record();
     if group.is_in_move {
-        stop_travel(group.members[0]).await?;
+        stop_travel(server.universe_id, group.members[0]).await?;
         add_travel(http.clone(), server.server_id, group.clone()).await?;
         add_travel(http.clone(), server.server_id, new_group.clone()).await?;
     }
@@ -883,5 +928,46 @@ pub(crate) fn tests_support_road(universe_id: mongodb::bson::oid::ObjectId, chan
         distance: 10,
         secret,
         modifiers: vec![], impassable: false, crossing: None, wiki: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    use crate::database::db_namespace::TRAVELS_COLLECTION_NAME;
+    use crate::item::eco_test_support::{db, fake_discord, player, universe};
+    use crate::test_support::{block_on, random_id};
+    use mongodb::bson::{doc, Document};
+
+    /// E4 (audit n°3) : B quitte le groupe de A pendant que C le rejoint. Personne ne doit se
+    /// retrouver sans groupe (ni dans deux).
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn leaving_while_another_joins_keeps_everyone_on_the_map() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            for round in 0..30u64 {
+                let (u, guild) = universe().await;
+                let (a, b, c) = (random_id(), random_id(), random_id());
+                for x in [a, b, c] {
+                    player(u, x, 5).await;
+                }
+                let act = |x: u64| Actor { user_id: x, fallback_name: "x", locale: "fr" };
+                join(&http, guild, act(b), a, "a", Announce::AtPosition).await.unwrap();
+                let (h1, h2) = (http.clone(), http.clone());
+                let l = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_micros((round % 20) * 400)).await;
+                    leave(&h1, guild, Actor { user_id: b, fallback_name: "x", locale: "fr" }, Announce::AtPosition).await.map(|_| ()).map_err(|e| e.to_string())
+                });
+                let j = tokio::spawn(async move {
+                    join(&h2, guild, Actor { user_id: c, fallback_name: "x", locale: "fr" }, a, "a", Announce::AtPosition).await.map(|_| ()).map_err(|e| e.to_string())
+                });
+                let _ = tokio::join!(l, j);
+                for x in [a, b, c] {
+                    let n = db().await.collection::<Document>(TRAVELS_COLLECTION_NAME).count_documents(doc! {"universe_id": u, "members": x.to_string()}).await.unwrap();
+                    assert_eq!(n, 1, "tour {round} : joueur dans {n} groupe(s)");
+                }
+            }
+        });
     }
 }

@@ -310,7 +310,7 @@ pub async fn set_offer(universe_id: ObjectId, user_id: u64, id: ObjectId, lines:
     let character = get_character_by_user_id(universe_id, user_id).await?.ok_or("trade__no_character")?;
     let mut known = HashSet::new();
     for line in &lines {
-        if let Some(item) = crate::database::items::get_item_by_id(line.item_id).await? {
+        if let Some(item) = crate::database::items::get_item_by_id(universe_id, line.item_id).await? {
             if item.universe_id == universe_id {
                 known.insert(item._id);
             }
@@ -582,10 +582,10 @@ pub struct LineView {
 }
 
 /// Noms et images des objets d'une offre.
-pub async fn describe(lines: &[TradeLine]) -> Result<Vec<LineView>, Error> {
+pub async fn describe(universe_id: ObjectId, lines: &[TradeLine]) -> Result<Vec<LineView>, Error> {
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        let item = crate::database::items::get_item_by_id(line.item_id).await?;
+        let item = crate::database::items::get_item_by_id(universe_id, line.item_id).await?;
         let name = item.as_ref().map(|i| i.item_name.clone()).unwrap_or_else(|| line.item_id.to_hex());
         let image_url = item.and_then(|i| i.image).filter(|u| crate::activity::images::is_allowed_image_url(u));
         out.push(LineView { item_id: line.item_id, name, amount: line.amount, image_url });

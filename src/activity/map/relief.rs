@@ -23,6 +23,9 @@ pub const RELIEF_TYPES: [(&str, u8); 14] = [
 
 /// Octets par icône : cellule u32, type u8, variante u8, taille u16 (centièmes), x f32, y f32.
 pub const ICON_BYTES: usize = 16;
+/// Icônes gardées au plus (3,2 Mo) : une carte d'Azgaar de 100 000 cellules en a quelques
+/// dizaines de milliers ; au-delà, le reste est ignoré.
+pub const MAX_ICONS: usize = 200_000;
 
 /// Icône placée : coin haut-gauche et côté (avant le multiplicateur de taille du thème).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,6 +89,7 @@ fn from_record(record: Option<&&str>) -> Vec<Raw> {
             let n = |k: &str| i.get(k).and_then(Value::as_f64);
             raw(i.get("type")?.as_str()?, i.get("variant").and_then(Value::as_u64).unwrap_or(1), n("x")?, n("y")?, n("s")?)
         })
+        .take(MAX_ICONS)
         .collect()
 }
 
@@ -113,6 +117,7 @@ fn from_svg(record: Option<&&str>) -> Vec<Raw> {
             let num = |n: &str| attr(tag, n)?.parse::<f64>().ok();
             raw(kind, variant.parse().ok()?, num("x")?, num("y")?, num("width")?)
         })
+        .take(MAX_ICONS)
         .collect()
 }
 
@@ -127,7 +132,9 @@ pub(super) fn read(records: &[&str], cell_at: impl Fn(f64, f64) -> Option<usize>
     }
     icons
         .into_iter()
-        .filter_map(|(kind, variant, x, y, s)| {
+        .enumerate()
+        .take_while(|(k, _)| !k.is_multiple_of(4096) || !crate::activity::heavy::over_budget())
+        .filter_map(|(_, (kind, variant, x, y, s))| {
             let cell = cell_at(x + s / 2.0, y + s / 2.0)?;
             Some(ReliefIcon { cell: cell as u32, kind, variant, x: x as f32, y: y as f32, s: s as f32 })
         })

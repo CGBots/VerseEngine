@@ -176,12 +176,18 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         if let Some(modal) = interaction.as_modal_submit() {
             let modal_data = modal.data.custom_id.as_str();
-            let result = if modal_data == crate::characters::create_character_sub_command::ACCEPT_CHARACTER_MODAL_CUSTOM_ID {
-                handle_accept_character_modal(ctx.clone(), modal.clone()).await
-            } else if modal_data == crate::characters::create_character_sub_command::CHARACTER_MODAL_CUSTOM_ID {
-                handle_character_creation_modal(ctx.clone(), modal.clone()).await
-            } else {
+            // Les autres fenêtres sont attendues par leur commande (collecteur), déjà contrôlée.
+            if modal_data != crate::characters::create_character_sub_command::ACCEPT_CHARACTER_MODAL_CUSTOM_ID
+                && modal_data != crate::characters::create_character_sub_command::CHARACTER_MODAL_CUSTOM_ID
+            {
                 return;
+            }
+            let result = if refused_for_ban(modal.guild_id, modal.user.id.get(), modal_data).await {
+                Err("ban__active".into())
+            } else if modal_data == crate::characters::create_character_sub_command::ACCEPT_CHARACTER_MODAL_CUSTOM_ID {
+                handle_accept_character_modal(ctx.clone(), modal.clone()).await
+            } else {
+                handle_character_creation_modal(ctx.clone(), modal.clone()).await
             };
 
             if let Err(e) = result {
@@ -201,7 +207,8 @@ impl EventHandler for Handler {
             None => {}
             Some(modal) => {
                 let modal_data = modal.data.custom_id.as_str();
-                let result = match modal_data {
+                let user_id = modal.user.id.get();
+                let result = if refused_for_ban(modal.guild_id, user_id, modal_data).await { Err("ban__active".into()) } else { match modal_data {
                     "create_character__delete_character" => delete_character(ctx.clone(), modal.clone()).await,
                     "create_character__submit_character" => submit_character(ctx.clone(), modal.clone()).await,
                     "create_character__refuse_character" => refuse_character(ctx.clone(), modal.clone()).await,
@@ -234,7 +241,10 @@ impl EventHandler for Handler {
                                 let char_id = parts[2];
                                 let univ_id = parts[3];
                                 let page = parts[4].parse::<usize>().unwrap_or(0);
-                                handle_inventory_interaction(ctx.clone(), modal.clone(), char_id, univ_id, page).await
+                                match ensure_own_character(char_id, univ_id, user_id).await {
+                                    Ok(()) => handle_inventory_interaction(ctx.clone(), modal.clone(), char_id, univ_id, page).await,
+                                    Err(e) => Err(e),
+                                }
                             } else {
                                 return;
                             }
@@ -260,7 +270,10 @@ impl EventHandler for Handler {
                                 let char_id = parts[2];
                                 let univ_id = parts[3];
                                 let page = parts[4].parse::<usize>().unwrap_or(0);
-                                crate::item::lookup_subcommand::handle_lookup_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, page).await.map(|_| "")
+                                match ensure_own_character(char_id, univ_id, user_id).await {
+                                    Ok(()) => crate::item::lookup_subcommand::handle_lookup_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, page).await.map(|_| ""),
+                                    Err(e) => Err(e),
+                                }
                             } else {
                                 println!("item_lookup: parts.len() = {}", parts.len());
                                 return;
@@ -274,7 +287,10 @@ impl EventHandler for Handler {
                                 let univ_id = parts[3];
                                 let salon = if parts.len() == 6 { parts[4].parse::<u64>().ok().filter(|&c| c != 0) } else { None };
                                 let page = parts[parts.len() - 1].parse::<usize>().unwrap_or(0);
-                                crate::item::consume_subcommand::handle_consume_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, salon, page).await.map(|_| "")
+                                match ensure_own_character(char_id, univ_id, user_id).await {
+                                    Ok(()) => crate::item::consume_subcommand::handle_consume_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, salon, page).await.map(|_| ""),
+                                    Err(e) => Err(e),
+                                }
                             } else {
                                 println!("item_consume: parts.len() = {}", parts.len());
                                 return;
@@ -288,7 +304,10 @@ impl EventHandler for Handler {
                                 let univ_id = parts[3];
                                 let immutable = parts[4];
                                 let page = parts[5].parse::<usize>().unwrap_or(0);
-                                crate::item::place_subcommand::handle_place_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, immutable, page).await.map(|_| "")
+                                match ensure_own_character(char_id, univ_id, user_id).await {
+                                    Ok(()) => crate::item::place_subcommand::handle_place_interaction(ctx.clone(), modal.clone(), action, char_id, univ_id, immutable, page).await.map(|_| ""),
+                                    Err(e) => Err(e),
+                                }
                             } else {
                                 println!("item_place: parts.len() = {}", parts.len());
                                 return;
@@ -306,10 +325,10 @@ impl EventHandler for Handler {
                             crate::shop::handle_browse_component(&ctx, &modal).await.map(|_| "")
                         } else if modal_data.starts_with("shopadm:") {
                             // Carrousel `/adminshop search`.
-                            crate::shop::admin::handle_search_component(&ctx, &modal).await.map(|_| "")
+                            if is_admin(&modal) { crate::shop::admin::handle_search_component(&ctx, &modal).await.map(|_| "") } else { Err("audit__admin_only".into()) }
                         } else if modal_data.starts_with("statadm:") {
                             // Carrousel `/stat liste`.
-                            crate::stats_admin::command::handle_list_component(&ctx, &modal).await.map(|_| "")
+                            if is_admin(&modal) { crate::stats_admin::command::handle_list_component(&ctx, &modal).await.map(|_| "") } else { Err("audit__admin_only".into()) }
                         } else if modal_data.starts_with("audit:") {
                             // Journal (`/journal`) : pages et export ; filtres dans l'identifiant.
                             crate::audit::command::handle_component(&ctx, &modal).await.map(|_| "")
@@ -330,7 +349,7 @@ impl EventHandler for Handler {
                             return;
                         }
                     }
-                };
+                } };
 
                 if let Err(e) = result {
                     let locale = modal.locale.as_str();
@@ -354,6 +373,11 @@ impl EventHandler for Handler {
             Ok(Some(s)) => s,
             _ => return,
         };
+
+        // Un banni qui revient ne retrouve ni ses rôles ni sa position (C2) : la levée les rendra.
+        if crate::characters::ban::active(server.universe_id, user_id).is_some() {
+            return;
+        }
 
         // Vérifier si un personnage existe pour cette personne
         if let Ok(Some(character)) = server.clone().has_character(user_id).await {
@@ -397,5 +421,46 @@ impl EventHandler for Handler {
                 }
             }
         }
+    }
+}
+/// Un joueur banni de l'univers du serveur n'utilise aucun bouton, menu ou fenêtre, sauf la
+/// suppression de sa fiche (C2). Hors serveur (message privé), le service vérifie lui-même.
+async fn refused_for_ban(guild: Option<serenity::all::GuildId>, user_id: u64, custom_id: &str) -> bool {
+    let Some(guild) = guild else { return false };
+    !crate::characters::ban::open_component(custom_id) && crate::characters::ban::banned_in_guild(guild.get(), user_id).await
+}
+
+/// Administrateur du serveur, revérifié au clic (carrousels d'admin).
+fn is_admin(click: &serenity::all::ComponentInteraction) -> bool {
+    click.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| p.administrator())
+}
+
+/// Personnage et univers lus dans l'identifiant d'un bouton : seulement ceux de l'auteur du clic.
+async fn ensure_own_character(char_id: &str, univ_id: &str, user_id: u64) -> Result<(), crate::discord::poise_structs::Error> {
+    let (Ok(char_id), Ok(univ_id)) = (mongodb::bson::oid::ObjectId::parse_str(char_id), mongodb::bson::oid::ObjectId::parse_str(univ_id)) else {
+        return Err("create_character__not_owner".into());
+    };
+    let character = crate::database::characters::get_character_by_id(char_id).await?;
+    if character.is_some_and(|c| owns(&c, user_id, univ_id)) { Ok(()) } else { Err("create_character__not_owner".into()) }
+}
+
+/// Le personnage appartient à `user_id`, dans l'univers `universe_id`.
+pub fn owns(character: &crate::database::characters::Character, user_id: u64, universe_id: mongodb::bson::oid::ObjectId) -> bool {
+    character.user_id == user_id && character.universe_id == universe_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mongodb::bson::oid::ObjectId;
+
+    /// Le personnage d'un autre joueur, ou d'un autre univers, n'est pas pris d'un identifiant.
+    #[test]
+    fn a_button_acts_on_the_clicker_character_only() {
+        let u = ObjectId::new();
+        let c = crate::database::characters::Character { _id: ObjectId::new(), user_id: 7, universe_id: u, name: "Aldric".into(), stats: vec![], description: None, image: None };
+        assert!(owns(&c, 7, u));
+        assert!(!owns(&c, 8, u), "another player");
+        assert!(!owns(&c, 7, ObjectId::new()), "another universe");
     }
 }

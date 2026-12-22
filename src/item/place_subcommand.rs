@@ -62,7 +62,7 @@ pub async fn create_place_carousel_page(
     
     let mut placeable_items = Vec::new();
     for inv in inventory {
-        if let Ok(Some(item)) = get_item_by_id(inv.item_id).await {
+        if let Ok(Some(item)) = get_item_by_id(universe_id, inv.item_id).await {
             if matches!(item.item_usage, ItemUsage::Placeable) && inv.quantity > 0 {
                 if let Some(inv_id) = inv._id {
                     placeable_items.push((item, inv.quantity, inv_id));
@@ -80,6 +80,8 @@ pub async fn create_place_carousel_page(
 
     let items_per_page = 5;
     let total_pages = (placeable_items.len() as f64 / items_per_page as f64).ceil() as usize;
+    // Page demandée par un vieux bouton : la liste a pu raccourcir depuis.
+    let page_idx = page_idx.min(total_pages.saturating_sub(1));
     let start_idx = page_idx * items_per_page;
     let end_idx = (start_idx + items_per_page).min(placeable_items.len());
     let page_items = &placeable_items[start_idx..end_idx];
@@ -166,7 +168,8 @@ pub async fn handle_place_interaction(
                             }
                             
                             let rp_msg = crate::translation::get_by_locale(locale, "item_placed_rp", None, Some(&rp_args));
-                            let _ = interaction.channel_id.say(&ctx.http, rp_msg).await;
+                            // Le nom du personnage ne mentionne personne.
+                            let _ = interaction.channel_id.send_message(&ctx.http, serenity::all::CreateMessage::new().content(rp_msg).allowed_mentions(serenity::all::CreateAllowedMentions::new())).await;
 
                             serenity::all::CreateEmbed::new()
                                 .title(get_by_locale(locale, "item_place__title", None, None))
@@ -211,14 +214,14 @@ async fn _apply_place(
     session.start_transaction().await?;
 
     let result = async {
-        let inventory_entry = Inventory::get_by_id_with_session(&mut session, inventory_id).await?
+        let inventory_entry = Inventory::get_by_id_with_session(&mut session, universe_id, inventory_id).await?
             .ok_or("item__not_found_in_inventory")?;
 
         if inventory_entry.holder.holder_id != character_id {
             return Err("item__not_your_item".into());
         }
 
-        let item = get_item_by_id(inventory_entry.item_id).await?
+        let item = get_item_by_id(universe_id, inventory_entry.item_id).await?
             .ok_or("item__not_found")?;
 
         if !matches!(item.item_usage, ItemUsage::Placeable) {
@@ -269,7 +272,7 @@ async fn _apply_place(
             inventory_size: item.inventory_size, protected: false,
         };
 
-        if !Inventory::remove_item_with_session(&mut session, inventory_id, 1).await? {
+        if !Inventory::remove_item_with_session(&mut session, universe_id, inventory_id, 1).await? {
             return Err("item__failed_to_remove".into());
         }
 

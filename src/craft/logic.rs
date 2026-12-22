@@ -184,8 +184,17 @@ async fn process_due_crafts() -> Option<u64> {
     };
 
     for craft in completed {
-        if let Err(e) = finalize_craft(craft, false).await {
+        if let Err(e) = finalize_craft(craft.clone(), false).await {
             eprintln!("[craft] cannot finalize a craft: {e:?}");
+            // Erreur de la base (passagère) : remis en file un peu plus tard, sans retarder les
+            // autres. Les autres refus (déjà livré, recette disparue) ne se répètent pas.
+            if e.downcast_ref::<mongodb::error::Error>().is_some() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(timer::RETRY_SECS)).await;
+                    CRAFTS.lock().await.push(craft);
+                    CRAFT_TIMER.schedule(0, craft_job());
+                });
+            }
         }
     }
 
@@ -245,7 +254,10 @@ async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), cra
     if crate::activity::online::is_online(craft.universe_id, craft.user_id) {
         return Ok(());
     }
-    if let Some(http) = HTTP_CLIENT.lock().await.as_ref() {
+    // Message privé en tâche de fond : les crafts suivants n'attendent pas Discord.
+    let Some(http) = HTTP_CLIENT.lock().await.clone() else { return Ok(()) };
+    tokio::spawn(async move {
+        let http = &http;
         let mut universe_name = String::new();
         if let Ok(Some(u)) = get_universe_by_id(craft.universe_id).await {
             universe_name = u.name;
@@ -265,11 +277,13 @@ async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), cra
             .color(Color::from_rgb(0, 255, 0));
 
         let _ = UserId::new(craft.user_id).direct_message(http, CreateMessage::new().embed(embed)).await;
-    }
+    });
 
     Ok(())
 }
 
+/// Met en file un craft **déjà enregistré** par la transaction de départ : le réécrire ici ferait
+/// renaître un craft arrêté entre-temps (audit n°5, E3).
 pub async fn add_craft(http: Arc<Http>, player_craft: PlayerCraft) -> Result<(), crate::discord::poise_structs::Error> {
     {
         let mut http_client = HTTP_CLIENT.lock().await;
@@ -277,8 +291,6 @@ pub async fn add_craft(http: Arc<Http>, player_craft: PlayerCraft) -> Result<(),
             *http_client = Some(http);
         }
     }
-
-    let _ = player_craft.clone().upsert().await;
 
     let mut crafts = CRAFTS.lock().await;
     crafts.push(player_craft.clone());
@@ -303,6 +315,8 @@ pub struct CraftStopped {
 /// ingrédients des autres sont rendus, dans une seule transaction. `None` s'il n'y avait aucun
 /// craft (ou s'il vient de se terminer : l'ordonnanceur l'a déjà livré).
 pub async fn stop_craft(universe_id: ObjectId, user_id: u64) -> Result<Option<CraftStopped>, crate::discord::poise_structs::Error> {
+    // Un départ en cours se termine d'abord.
+    let _lock = crate::occupation::lock(universe_id, user_id).await;
     let from_queue = {
         let mut crafts = CRAFTS.lock().await;
         crafts
@@ -401,30 +415,18 @@ pub async fn setup() {
     // Gardé jusqu'au remplacement de la file : un craft lancé pendant la relecture n'est pas perdu.
     let mut crafts = CRAFTS.lock().await;
 
-    let universes = match crate::database::universe::Universe::get_all_universes().await {
-        Ok(u) => u,
+    let all = match PlayerCraft::get_all_active().await {
+        Ok(all) => all,
         Err(e) => {
-            eprintln!("Impossible d'initialiser la file de craft : erreur lors de la récupération des univers : {:?}", e);
+            eprintln!("Impossible d'initialiser la file de craft : {:?}", e);
             // On reprend la file en mémoire telle quelle plutôt que de tout arrêter.
             CRAFT_TIMER.restart(next_wakeup_delay(&crafts, now_secs()), craft_job());
             return;
         }
     };
 
-    let mut all_active_crafts = Vec::new();
-    for universe in universes {
-        match PlayerCraft::get_active_crafts(universe.universe_id).await {
-            Ok(active_crafts) => all_active_crafts.extend(active_crafts),
-            Err(e) => {
-                eprintln!("Impossible d'initialiser la file de craft : erreur lors de la récupération des crafts pour l'univers {:?} : {:?}", universe.universe_id, e);
-                CRAFT_TIMER.restart(next_wakeup_delay(&crafts, now_secs()), craft_job());
-                return;
-            }
-        }
-    }
-
     let now = now_secs();
-    let (finished, pending) = split_finished(all_active_crafts, now);
+    let (finished, pending) = split_finished(all, now);
 
     // Crafts terminés pendant que le bot était éteint (ou déconnecté).
     for craft in finished {
@@ -750,6 +752,46 @@ mod reconnect_integration {
             let given: u64 = inventory.iter().filter(|i| i.item_id == item_id).map(|i| i.quantity).sum();
             assert_eq!(given, 3, "the recipe result is given exactly once");
             assert!(remaining.is_empty(), "the craft is removed");
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    use crate::item::eco_test_support::{item, player, total, universe};
+    use crate::test_support::{block_on, random_id};
+
+    /// E3 (audit n°3) : un craft échu, en attente de son tour, est arrêté (et livré) puis remplacé
+    /// par un nouveau craft. Son tour venu, il ne doit ni effacer le nouveau ni livrer une seconde
+    /// fois.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_stopped_craft_is_not_delivered_again_nor_erases_the_next_one() {
+        block_on(async {
+            let (u, _) = universe().await;
+            let user = random_id();
+            player(u, user, 5).await;
+            let (wood, plank) = (item(u, "Bois").await, item(u, "Planche").await);
+            let recipe_id = ObjectId::new();
+            Recipe { _id: Some(recipe_id), universe_id: u, tool_id: None, ingredients: vec![(1, wood)], result: vec![(1, plank)], tools_needed: vec![], delay: 1,
+                raw_text: String::new(), recipe_name: "Lot".into(), wiki_posts_id: None }.save().await.unwrap();
+
+            // Craft de 5 déjà échu, sorti de la file par l'ordonnanceur (copie en mémoire).
+            let now = now_secs();
+            let old = new_player_craft(u, user, 1, recipe_id, 1, 5, vec![(1, wood)], now - 10);
+            old.upsert().await.unwrap();
+            // Le joueur l'arrête : 5 planches livrées.
+            assert_eq!(stop_craft(u, user).await.unwrap().map(|s| s.delivered), Some(5));
+            // Puis lance un petit craft.
+            let new = new_player_craft(u, user, 1, recipe_id, 60, 1, vec![(1, wood)], now);
+            new.upsert().await.unwrap();
+
+            // Tour de l'ancien craft : refusé (déjà livré).
+            assert!(finalize_craft(old, false).await.is_err());
+            assert_eq!(total(u, plank).await, 5, "jamais 10");
+            let left = PlayerCraft::get_by_user_id(u, user).await.unwrap().expect("le nouveau craft est toujours en base");
+            assert_eq!((left.quantity, left.start_timestamp), (1, now));
         });
     }
 }

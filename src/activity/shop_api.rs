@@ -81,7 +81,7 @@ fn item_dto(item: &Item, stat_names: &HashMap<ObjectId, String>) -> ShopItemDto 
         name: item.item_name.clone(),
         usage: usage_name(&item.item_usage),
         description: item.description.clone(),
-        image: item.image.clone(),
+        image: item.image.clone().filter(|u| crate::activity::images::is_allowed_image_url(u)),
         stats,
         effects,
         value: item.value,

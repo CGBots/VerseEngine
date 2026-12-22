@@ -199,7 +199,8 @@ pub fn build_file(s: &Snapshot, now: u64) -> UniverseFile {
             effects: file_modifiers(&it.effects, &stat_key, &mut skipped),
             description: it.description.clone(),
             secret_informations: it.secret_informations.clone(),
-            image: it.image.clone(),
+            // Une image d'un ancien import, que l'import refuserait, n'empêche pas la reprise.
+            image: it.image.clone().filter(|u| crate::item::service::valid_image_url(u)),
             inventory_size: it.inventory_size,
             value: it.value,
             action: s.item_actions.iter().find(|a| a.item_id == it._id).map(|a| action_text(a, &s.stats)),

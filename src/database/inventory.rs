@@ -192,7 +192,7 @@ impl Inventory {
         }
     }
 
-    pub async fn remove_item_with_session(session: &mut ClientSession, inventory_id: ObjectId, amount: u64) -> mongodb::error::Result<bool> {
+    pub async fn remove_item_with_session(session: &mut ClientSession, universe_id: ObjectId, inventory_id: ObjectId, amount: u64) -> mongodb::error::Result<bool> {
         let db_client = get_db_client().await;
         let collection = db_client
             .database(VERSEENGINE_DB_NAME)
@@ -200,6 +200,7 @@ impl Inventory {
 
         let filter = doc! {
             "_id": inventory_id,
+            "universe_id": universe_id,
             "quantity": { "$gte": amount as i64 }
         };
 
@@ -297,7 +298,7 @@ impl Inventory {
         cursor.try_collect().await
     }
 
-    pub async fn get_by_id(id: ObjectId) -> mongodb::error::Result<Option<Inventory>> {
+    pub async fn get_by_id(universe_id: ObjectId, id: ObjectId) -> mongodb::error::Result<Option<Inventory>> {
         let db_client = get_db_client().await;
         let collection = db_client
             .database(VERSEENGINE_DB_NAME)
@@ -305,6 +306,7 @@ impl Inventory {
 
         let filter = doc! {
             "_id": id,
+            "universe_id": universe_id,
             "quantity": { "$gt": 0 }
         };
 
@@ -393,7 +395,7 @@ impl Inventory {
 
         cursor.try_collect().await
     }
-    pub async fn get_by_id_with_session(session: &mut ClientSession, id: ObjectId) -> mongodb::error::Result<Option<Inventory>> {
+    pub async fn get_by_id_with_session(session: &mut ClientSession, universe_id: ObjectId, id: ObjectId) -> mongodb::error::Result<Option<Inventory>> {
         let db_client = get_db_client().await;
         let collection = db_client
             .database(VERSEENGINE_DB_NAME)
@@ -401,9 +403,85 @@ impl Inventory {
 
         let filter = doc! {
             "_id": id,
+            "universe_id": universe_id,
             "quantity": { "$gt": 0 }
         };
 
         collection.find_one(filter).session(&mut *session).await
+    }
+}
+
+/// Clés d'une ligne d'inventaire : une seule ligne par porteur et par objet.
+fn line_keys() -> mongodb::bson::Document {
+    doc! {"universe_id": 1, "holder.holder_type": 1, "holder.holder_id": 1, "item_id": 1}
+}
+
+/// Fusionne les lignes en double (même porteur, même objet) : la première garde la somme des
+/// quantités, les autres sont supprimées, dans une transaction par pile. Renvoie le nombre de
+/// piles fusionnées.
+pub async fn merge_duplicate_lines() -> mongodb::error::Result<u64> {
+    let client = get_db_client().await;
+    let coll = client.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(INVENTORY_COLLECTION_NAME);
+    let pipeline = vec![
+        doc! {"$group": {
+            "_id": {"u": "$universe_id", "t": "$holder.holder_type", "h": "$holder.holder_id", "i": "$item_id"},
+            "ids": {"$push": "$_id"},
+            "n": {"$sum": 1},
+        }},
+        doc! {"$match": {"n": {"$gt": 1}}},
+    ];
+    let groups: Vec<mongodb::bson::Document> = coll.aggregate(pipeline).await?.try_collect().await?;
+    let mut merged = 0;
+    for g in groups {
+        let ids: Vec<ObjectId> = g.get_array("ids").map(|a| a.iter().filter_map(|b| b.as_object_id()).collect()).unwrap_or_default();
+        let Some((keep, rest)) = ids.split_first() else { continue };
+        let mut session = client.start_session().await?;
+        session.start_transaction().await?;
+        let result: mongodb::error::Result<()> = async {
+            let lines: Vec<Inventory> = client
+                .database(VERSEENGINE_DB_NAME)
+                .collection::<Inventory>(INVENTORY_COLLECTION_NAME)
+                .find(doc! {"_id": {"$in": &ids}})
+                .session(&mut session)
+                .await?
+                .stream(&mut session)
+                .try_collect()
+                .await?;
+            let total: u64 = lines.iter().map(|l| l.quantity).sum();
+            coll.update_one(doc! {"_id": keep}, doc! {"$set": {"quantity": total as i64}}).session(&mut session).await?;
+            coll.delete_many(doc! {"_id": {"$in": rest}}).session(&mut session).await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                session.commit_transaction().await?;
+                merged += 1;
+            }
+            Err(e) => {
+                let _ = session.abort_transaction().await;
+                eprintln!("Could not merge duplicate inventory lines {ids:?}: {e:?}");
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Index unique de l'inventaire (audit n°3, E5) : deux premiers ajouts simultanés du même objet
+/// au même porteur ne coupent plus la pile en deux lignes (le second entre en conflit et sa
+/// transaction échoue au lieu d'écrire une seconde ligne). Les doublons existants sont fusionnés
+/// d'abord.
+pub async fn ensure_indexes() {
+    match merge_duplicate_lines().await {
+        Ok(0) => {}
+        Ok(n) => println!("Inventaire : {n} pile(s) en double fusionnée(s)."),
+        Err(e) => eprintln!("Could not merge duplicate inventory lines: {e:?}"),
+    }
+    let index = mongodb::IndexModel::builder()
+        .keys(line_keys())
+        .options(mongodb::options::IndexOptions::builder().unique(true).name("one_line_per_holder_and_item".to_string()).build())
+        .build();
+    if let Err(e) = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Inventory>(INVENTORY_COLLECTION_NAME).create_index(index).await {
+        eprintln!("Could not create the unique index on `{INVENTORY_COLLECTION_NAME}`: {e:?}");
     }
 }

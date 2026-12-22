@@ -28,6 +28,9 @@ const FIRST_CHECK: Duration = Duration::from_secs(120);
 const CHECK_EVERY: Duration = Duration::from_secs(300);
 /// Durée maximale d'une sauvegarde par défaut (`BACKUP_TIMEOUT_SECS`).
 const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+/// Une sauvegarde plus récente que ce délai sert de sauvegarde « avant » d'un import (la
+/// sauvegarde « après » de l'import précédent, typiquement) : pas de copie en double.
+const BEFORE_IMPORT_REUSE_MINUTES: i64 = 10;
 
 /// Sauvegardes activées : configuration et verrou (une seule sauvegarde à la fois).
 struct Backups {
@@ -162,11 +165,22 @@ async fn backup_music(b: &Backups) {
 
 /// Sauvegarde annotée autour d'un import de carte (`before_import` / `after_import`).
 ///
-/// Attend la fin d'une sauvegarde en cours, puis prend la sienne. Ne renvoie jamais d'erreur :
+/// Attend la fin d'une sauvegarde en cours, puis prend la sienne ; « avant » : rien si une
+/// sauvegarde a moins de [`BEFORE_IMPORT_REUSE_MINUTES`] minutes. Ne renvoie jamais d'erreur :
 /// un échec est journalisé et l'import continue. Sans effet si les sauvegardes sont désactivées.
 pub async fn around_import(reason: Reason, universe_id: Option<ObjectId>, universe_name: Option<String>, user_id: u64) {
     let Some(b) = state().await else { return };
     let _guard = b.running.lock().await;
+    if matches!(reason, Reason::BeforeImport | Reason::BeforeMapEdit) {
+        let dir = b.cfg.dir.clone();
+        let recent = tokio::task::spawn_blocking(move || dump::list(&dir)).await.ok().and_then(Result::ok).is_some_and(|existing| {
+            retention::recent_backup(&existing, Utc::now(), chrono::Duration::minutes(BEFORE_IMPORT_REUSE_MINUTES))
+        });
+        if recent {
+            tracing::info!(reason = reason.as_str(), "backup: sauvegarde récente réutilisée, pas de nouvelle copie");
+            return;
+        }
+    }
     let label = Label { universe_id: universe_id.map(|id| id.to_hex()), universe_name, user_id: Some(user_id) };
     backup_and_prune(b, reason, &label, &dump::Scope::regular()).await;
 }

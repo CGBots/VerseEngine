@@ -179,7 +179,9 @@ async fn set_settings(State(state): State<AppState>, Authed(s): Authed, Json(req
         entry.record();
     }
 
-    crate::universe::time::after_time_change(u.universe_id, modifier != old_modifier);
+    if modifier != old_modifier || origin_ms != before.time_origin_timestamp {
+        crate::universe::time::after_time_change(u.universe_id, modifier != old_modifier);
+    }
     state.hub.publish(Event { kind: EventKind::UniverseUpdated, universe_id: Some(u.universe_id), users: vec![] });
     Ok(Json(settings_json(&u, u.creator_id == s.user_id)))
 }

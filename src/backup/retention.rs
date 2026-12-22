@@ -15,6 +15,8 @@ pub struct Entry {
     pub name: String,
     pub started_at: DateTime<Utc>,
     pub reason: Reason,
+    /// Univers d'une sauvegarde annotée (lu dans ses métadonnées), s'il est connu.
+    pub universe: Option<String>,
 }
 
 /// Paramètres de la rétention.
@@ -28,6 +30,11 @@ pub struct Policy {
     pub months: i64,
     /// Durée minimale de conservation des sauvegardes annotées (imports).
     pub labeled_min_age: Duration,
+    /// Sauvegardes annotées protégées au plus, par univers puis en tout (les plus récentes) :
+    /// au-delà, elles suivent la règle des autres (audit n°3, S2 : sans ce plafond, des imports
+    /// répétés remplissaient le disque de copies de toute la base).
+    pub labeled_keep_per_universe: usize,
+    pub labeled_keep_total: usize,
     /// Nombre de sauvegardes des musiques gardées (les plus récentes).
     pub music_keep: usize,
     /// Intervalle entre deux sauvegardes des musiques.
@@ -35,10 +42,19 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// 24 heures, 15 jours, 1 an ; imports gardés au moins 30 jours ; musiques : une par
-    /// semaine, les 2 dernières.
+    /// 24 heures, 15 jours, 1 an ; imports gardés au moins 30 jours (les 6 derniers de chaque
+    /// univers, 40 en tout) ; musiques : une par semaine, les 2 dernières.
     fn default() -> Self {
-        Policy { hours: 24, days: 15, months: 12, labeled_min_age: Duration::days(30), music_keep: 2, music_every: Duration::days(7) }
+        Policy {
+            hours: 24,
+            days: 15,
+            months: 12,
+            labeled_min_age: Duration::days(30),
+            labeled_keep_per_universe: 6,
+            labeled_keep_total: 40,
+            music_keep: 2,
+            music_every: Duration::days(7),
+        }
     }
 }
 
@@ -113,13 +129,28 @@ fn regular_to_delete<'a>(entries: &'a [Entry], now: DateTime<Utc>, policy: &Poli
     keep_oldest_per_bucket(&past, now, policy.days, day_bucket, &mut keep);
     keep_oldest_per_bucket(&past, now, policy.months, month_bucket, &mut keep);
 
-    for e in &past {
-        if e.reason.is_labeled() && now - e.started_at < policy.labeled_min_age {
-            keep.insert(e.name.clone());
+    // Annotées récentes : les plus récentes d'abord, dans les plafonds par univers et en tout.
+    let mut labeled: Vec<&&Entry> = past.iter().filter(|e| e.reason.is_labeled() && now - e.started_at < policy.labeled_min_age).collect();
+    labeled.sort_by(|a, b| (b.started_at, &b.name).cmp(&(a.started_at, &a.name)));
+    let mut per_universe: HashMap<Option<&str>, usize> = HashMap::new();
+    let mut total = 0;
+    for e in labeled {
+        let n = per_universe.entry(e.universe.as_deref()).or_default();
+        if *n >= policy.labeled_keep_per_universe || total >= policy.labeled_keep_total {
+            continue;
         }
+        *n += 1;
+        total += 1;
+        keep.insert(e.name.clone());
     }
 
     entries.iter().filter(|e| !keep.contains(&e.name)).collect()
+}
+
+/// Une sauvegarde régulière (horaire ou annotée) a-t-elle commencé il y a moins de `window` ?
+/// Elle sert alors de sauvegarde « avant » d'un import : pas de deuxième copie de toute la base.
+pub fn recent_backup(entries: &[Entry], now: DateTime<Utc>, window: Duration) -> bool {
+    entries.iter().any(|e| !e.reason.is_music() && e.started_at <= now && now - e.started_at < window)
 }
 
 /// Une sauvegarde régulière (horaire ou annotée) existe-t-elle déjà dans l'heure UTC de `now` ?
@@ -144,7 +175,7 @@ mod tests {
     }
 
     fn entry(t: DateTime<Utc>, reason: Reason) -> Entry {
-        Entry { name: archive_name(t, reason), started_at: t, reason }
+        Entry { name: archive_name(t, reason), started_at: t, reason, universe: None }
     }
 
     fn sched(t: DateTime<Utc>) -> Entry {
@@ -332,6 +363,37 @@ mod tests {
         let current = sched(at(2026, 12, 1, 12, 5, 0));
         let entries = vec![future, current];
         assert!(to_delete(&entries, now, &Policy::default()).is_empty());
+    }
+
+    /// Audit n°3 (système S2, univers U4) : des imports répétés ne gardent plus des dizaines de
+    /// copies de la base pendant 30 jours ; les plus récentes de chaque univers restent.
+    #[test]
+    fn labeled_backups_are_capped_per_universe_and_in_total() {
+        let now = at(2026, 12, 10, 12, 0, 0);
+        let labeled = |minutes: i64, universe: &str| Entry { universe: Some(universe.into()), ..entry(now - Duration::minutes(minutes), Reason::BeforeImport) };
+        let policy = Policy::default();
+        // L'attaquant : 50 imports dans la dernière heure. Un autre univers : 2 imports hier.
+        let mut entries: Vec<Entry> = (1..=50).map(|m| labeled(m, "attacker")).collect();
+        entries.push(labeled(24 * 60, "honest"));
+        entries.push(labeled(24 * 60 + 1, "honest"));
+        let doomed: HashSet<String> = to_delete(&entries, now, &policy).into_iter().collect();
+        let kept: Vec<&Entry> = entries.iter().filter(|e| !doomed.contains(&e.name)).collect();
+        assert!(kept.iter().filter(|e| e.universe.as_deref() == Some("honest")).count() == 2, "the other universe keeps its backups");
+        // 6 protégées pour l'attaquant, plus au plus une par case horaire ou journalière.
+        let attacker = kept.iter().filter(|e| e.universe.as_deref() == Some("attacker")).count();
+        assert!((6..=8).contains(&attacker), "{attacker}");
+        // Plafond total : 100 univers différents.
+        let many: Vec<Entry> = (1..=100).map(|m| labeled(m, &format!("u{m}"))).collect();
+        assert!(many.len() - to_delete(&many, now, &policy).len() <= policy.labeled_keep_total + 3);
+    }
+
+    #[test]
+    fn a_recent_backup_is_reused_before_an_import() {
+        let now = at(2026, 12, 1, 12, 30, 0);
+        let entries = vec![entry(now - Duration::minutes(4), Reason::AfterImport), music(now - Duration::minutes(1))];
+        assert!(recent_backup(&entries, now, Duration::minutes(10)));
+        assert!(!recent_backup(&entries, now, Duration::minutes(3)), "music backups do not count");
+        assert!(!recent_backup(&[], now, Duration::minutes(10)));
     }
 
     #[test]

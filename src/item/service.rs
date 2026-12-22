@@ -75,6 +75,11 @@ pub fn valid_item_name(name: &str) -> bool {
     VALID_NAME_RE.is_match(name) && name.chars().count() <= MAX_ITEM_NAME
 }
 
+/// Image d'un objet : une adresse `https`, bornée (commande, activité et import).
+pub fn valid_image_url(url: &str) -> bool {
+    url.len() <= MAX_IMAGE_URL && url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Champs bornés (longueurs des embeds Discord) ; l'image doit être une URL `https`.
 pub fn validate_fields(f: &ItemFields) -> Result<(), &'static str> {
     let len = |s: &Option<String>| s.as_deref().map_or(0, |s| s.chars().count());
@@ -85,7 +90,7 @@ pub fn validate_fields(f: &ItemFields) -> Result<(), &'static str> {
         return Err("activity__invalid_request");
     }
     if let Some(url) = &f.image {
-        if url.len() > MAX_IMAGE_URL || !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if !valid_image_url(url) {
             return Err("activity__invalid_image_url");
         }
     }
@@ -285,7 +290,7 @@ pub async fn create_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
         inventory_size: fields.inventory_size,
         value: fields.value,
     };
-    item.clone().save().await.map_err(|_| "create_item__db_error")?;
+    item.clone().save().await.map_err(|e| if crate::database::trades::is_duplicate_key(&e) { "create_item__already_exists" } else { "create_item__db_error" })?;
 
     let embed = item_embed(name, &public_fields(universe_id, &fields, &item.effects).await?, None, locale);
     if into_wiki {
@@ -300,7 +305,7 @@ pub async fn create_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
 /// Modifie un objet existant (éditeur de l'activité). Le nom ne change pas : les tables de loot
 /// et les posts wiki désignent l'objet par son nom.
 pub async fn update_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: ObjectId, fields: ItemFields, wiki: WikiAction, locale: &str) -> Result<Item, Error> {
-    let mut item = get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item__not_found")?;
+    let mut item = get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item__not_found")?;
     item.effects = parse_effects(universe_id, &fields.effects_raw).await?;
     item.item_usage = fields.usage.clone();
     item.description = fields.description.clone();
@@ -308,7 +313,19 @@ pub async fn update_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: O
     item.image = fields.image.clone();
     item.inventory_size = fields.inventory_size;
     item.value = fields.value;
-    item.clone().replace().await?;
+    // Seuls les champs édités sont écrits (jamais le nom, ni le document entier).
+    let set = mongodb::bson::doc! {
+        "effects": mongodb::bson::to_bson(&item.effects)?,
+        "item_usage": mongodb::bson::to_bson(&item.item_usage)?,
+        "description": &item.description,
+        "secret_informations": &item.secret_informations,
+        "image": &item.image,
+        "inventory_size": item.inventory_size as i64,
+        "value": item.value as i64,
+    };
+    if !Item::set_fields(universe_id, item._id, mongodb::bson::Document::new(), set).await? {
+        return Err("item__not_found".into());
+    }
 
     if wiki != WikiAction::Keep {
         let action = public_action_text(universe_id, item._id).await;
@@ -342,7 +359,7 @@ pub async fn rename_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: O
     if !valid_item_name(new_name) {
         return Err("create_item__invalid_name".into());
     }
-    let mut item = get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item__not_found")?;
+    let mut item = get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item__not_found")?;
     if item.item_name == new_name {
         return Ok(item);
     }
@@ -350,13 +367,15 @@ pub async fn rename_item(ctx: &impl CacheHttp, universe_id: ObjectId, item_id: O
         return Err("create_item__already_exists".into());
     }
     let old_name = std::mem::replace(&mut item.item_name, new_name.to_string());
-    item.clone().replace().await?;
+    // Le nom seulement, s'il n'a pas changé entre-temps.
+    if !Item::set_fields(universe_id, item._id, mongodb::bson::doc! {"item_name": &old_name}, mongodb::bson::doc! {"item_name": new_name}).await? {
+        return Err("item__not_found".into());
+    }
 
-    for mut table in crate::database::loot_tables::get_by_universe(universe_id).await? {
-        if crate::database::loot_tables::rename_in_entries(&mut table.entries, &old_name, new_name) {
-            table.raw_text = crate::loot_table::service::to_raw_text(&table.entries);
-            table.save_or_update().await?;
-        }
+    // Entrées et texte seulement (pas les dernières fouilles), si les entrées n'ont pas bougé
+    // depuis la lecture ; sinon on relit et on recommence.
+    for table in crate::database::loot_tables::get_by_universe(universe_id).await? {
+        crate::database::loot_tables::rename_in_table(universe_id, table.channel_id, &old_name, new_name).await?;
     }
     for server in universe_servers(universe_id).await? {
         let Some(forum) = wiki_forum(ctx, &server).await else { continue };
@@ -432,7 +451,7 @@ pub async fn delete_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
         // Échec critique : signalé dans le salon de log de chaque serveur de l'univers.
         let error_msg = format!("CRITICAL ERROR during item deletion: item='{}', universe='{}' (ID: {}). Database state may be inconsistent.", name, universe_name, universe_id);
         log::error!("{}", error_msg);
-        let message = CreateMessage::new().content(format!("⚠️ **ERREUR CRITIQUE**\n{}", error_msg));
+        let message = CreateMessage::new().content(format!("⚠️ **ERREUR CRITIQUE**\n{}", error_msg)).allowed_mentions(serenity::all::CreateAllowedMentions::new());
         for server in &servers {
             if let Some(log_channel_id) = &server.log_channel_id {
                 let _ = ChannelId::new(log_channel_id.id).send_message(ctx, message.clone()).await;
@@ -564,7 +583,7 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
     // Pendant un échange ouvert, les objets offerts ne doivent pas disparaître.
     crate::trade::service::ensure_not_trading(universe_id, user_id).await?;
     crate::theft::service::ensure_not_stealing(universe_id, user_id).await?;
-    let item = crate::database::items::get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("consume__item_not_found")?;
+    let item = crate::database::items::get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("consume__item_not_found")?;
     if !matches!(item.item_usage, ItemUsage::Consumable) {
         return Err("consume__not_consumable".into());
     }
@@ -575,6 +594,8 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
     crate::stats_admin::service::add_effect_copies(&mut character, &item.effects).await?;
     let now = chrono::Utc::now().timestamp() as u64;
     let mut stats_changed = false;
+    // Effets sur la fiche, ajoutés à la fiche relue dans la transaction.
+    let mut sheet_mods: Vec<(crate::database::stats::Stat, crate::database::modifiers::Modifier)> = Vec::new();
     // Effets sur tout l'univers : ajoutés à la statistique elle-même (comme une action d'objet).
     let mut universe_mods: Vec<crate::database::modifiers::Modifier> = Vec::new();
     for modifier in &item.effects {
@@ -586,8 +607,8 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
         }
         match m.level {
             ModifierLevel::Player => {
-                if let Some(stat) = character.stats.iter_mut().find(|s| s._id == m.stat_id) {
-                    stat.modifiers.push(m);
+                if let Some(stat) = character.stats.iter().find(|s| s._id == m.stat_id) {
+                    sheet_mods.push((crate::database::stats::Stat { modifiers: vec![], ..stat.clone() }, m));
                     stats_changed = true;
                 }
             }
@@ -603,31 +624,49 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
 
     let client = crate::database::db_client::get_db_client().await;
     let mut session = client.start_session().await?;
-    session.start_transaction().await?;
-    let written: Result<(), Error> = async {
-        if !Inventory::remove_item_from_holder_with_session(&mut session, universe_id, character._id, HolderType::Character, item_id, 1).await? {
-            return Err("consume__item_not_found".into());
-        }
-        character.update_with_session(&mut session).await?;
-        position.save(&mut session).await?;
-        let stats = client.database(crate::database::db_namespace::VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(crate::database::db_namespace::STATS_COLLECTION_NAME);
-        for m in &universe_mods {
-            let found = stats
-                .update_one(mongodb::bson::doc! {"_id": m.stat_id, "universe_id": universe_id}, mongodb::bson::doc! {"$push": {"modifiers": mongodb::bson::to_bson(m)?}})
-                .session(&mut session)
-                .await?;
-            if found.matched_count == 0 {
+    let mut attempt = 1;
+    loop {
+        session.start_transaction().await?;
+        let written: Result<(), Error> = async {
+            if !Inventory::remove_item_from_holder_with_session(&mut session, universe_id, character._id, HolderType::Character, item_id, 1).await? {
                 return Err("consume__item_not_found".into());
             }
+            let changed = crate::database::characters::Character::change_with_session(&mut session, character._id, |c| {
+                for (stat, m) in &sheet_mods {
+                    crate::item::action_service::sheet_stat(c, stat).modifiers.push(m.clone());
+                }
+            });
+            if !changed.await? {
+                return Err("consume__character_not_found".into());
+            }
+            position.save(&mut session).await?;
+            let stats = client.database(crate::database::db_namespace::VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(crate::database::db_namespace::STATS_COLLECTION_NAME);
+            for m in &universe_mods {
+                let found = stats
+                    .update_one(mongodb::bson::doc! {"_id": m.stat_id, "universe_id": universe_id}, mongodb::bson::doc! {"$push": {"modifiers": mongodb::bson::to_bson(m)?}})
+                    .session(&mut session)
+                    .await?;
+                if found.matched_count == 0 {
+                    return Err("consume__item_not_found".into());
+                }
+            }
+            Ok(())
         }
-        Ok(())
-    }
-    .await;
-    match written {
-        Ok(()) => session.commit_transaction().await?,
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            return Err(e);
+        .await;
+        let written = match written {
+            Ok(()) => crate::trade::service::commit(&mut session).await.map_err(Error::from),
+            Err(e) => {
+                let _ = session.abort_transaction().await;
+                Err(e)
+            }
+        };
+        match written {
+            Ok(()) => break,
+            Err(e) if crate::database::db_client::is_transient(&e) && attempt < crate::trade::service::TRANSACTION_ATTEMPTS => {
+                crate::database::db_client::before_retry(attempt as u32).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
         }
     }
 
@@ -640,7 +679,7 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
 
     // Vitesse du groupe en route : recalculée maintenant, pas au prochain changement prévu.
     if stats_changed {
-        if let Err(e) = crate::travel::logic::refresh_moving_group(user_id).await {
+        if let Err(e) = crate::travel::logic::refresh_moving_group(universe_id, user_id).await {
             tracing::warn!(user = user_id, error = %e, "objet consommé : vitesse du groupe non recalculée");
         }
     }
@@ -648,4 +687,31 @@ pub async fn consume_item(universe_id: ObjectId, user_id: u64, item_id: ObjectId
         crate::travel::logic::refresh_moving_groups_of(universe_id).await;
     }
     Ok(item.item_name)
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    use crate::item::eco_test_support::{fake_discord, universe};
+    use crate::test_support::block_on;
+
+    /// E6 (audit n°3) : deux approbations simultanées de la même proposition ne créent qu'un objet.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn two_approvals_create_a_single_item() {
+        block_on(async {
+            crate::database::items::ensure_indexes().await;
+            let http = fake_discord(0).await;
+            let (u, _) = universe().await;
+            let fields = ItemFields { usage: ItemUsage::None, description: None, secret: None, image: None, inventory_size: 0, effects_raw: String::new(), value: 0 };
+            let runs = (0..4).map(|_| {
+                let (http, fields) = (http.clone(), fields.clone());
+                tokio::spawn(async move { create_item(&*http, u, "Relique", fields, false, "fr").await.map(|_| ()).map_err(|e| e.to_string()) })
+            });
+            let results = futures::future::join_all(runs).await;
+            let items = crate::database::items::get_items_by_universe(u).await.unwrap();
+            assert_eq!(items.iter().filter(|i| i.item_name == "Relique").count(), 1, "{results:?}");
+            assert!(results.iter().flatten().filter(|r| r.is_err()).all(|r| r.as_ref().unwrap_err() == "create_item__already_exists"), "{results:?}");
+        });
+    }
 }

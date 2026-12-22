@@ -22,6 +22,7 @@ pub mod events;
 pub mod farm_results;
 pub mod fog;
 pub mod group_invites;
+pub mod heavy;
 pub mod http;
 pub mod images;
 pub mod import_exec;
@@ -49,6 +50,7 @@ pub mod map_sync;
 pub mod music_api;
 pub mod travel_view;
 pub mod universe_settings;
+pub mod uploads;
 pub mod universe_file;
 pub mod universe_file_api;
 pub mod universe_file_world;
@@ -64,7 +66,8 @@ use config::{ActivityConfig, ConfigError};
 
 /// CSP des fichiers statiques : tout passe par le proxy Discord (même origine).
 const STATIC_CSP: &str = "default-src 'self'; img-src 'self' data: blob: https://cdn.discordapp.com https://media.discordapp.net; \
-connect-src 'self'; media-src 'self' blob:; frame-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors https://discord.com https://*.discord.com https://*.discordsays.com";
+connect-src 'self'; media-src 'self' blob:; frame-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'; \
+frame-ancestors https://discord.com https://*.discord.com https://*.discordsays.com";
 
 /// CSP d'Azgaar (`/azgaar/`, étape E9). `sandbox` : le navigateur donne à la page une **origine
 /// opaque**, même ouverte directement ou dans un cadre sans attribut `sandbox`. Elle ne peut donc
@@ -112,7 +115,12 @@ fn static_files(dir: &std::path::Path) -> axum::Router {
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static(REVALIDATE)))
         .layer(SetResponseHeaderLayer::if_not_present(header::VARY, HeaderValue::from_static("accept-encoding")))
         .service(ServeDir::new(dir.join("azgaar")).precompressed_br().precompressed_gzip());
-    axum::Router::new().nest_service("/azgaar", azgaar).nest("/assets", assets).fallback_service(front)
+    axum::Router::new()
+        .nest_service("/azgaar", azgaar)
+        .nest("/assets", assets)
+        .fallback_service(front)
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
 }
 
 /// Cache d'un an pour un fichier versionné trouvé ; une erreur (404) ne doit pas être gardée.
@@ -162,8 +170,10 @@ pub fn spawn(bot_http: Arc<Http>) {
                 return;
             }
         };
+        tokio::spawn(music_api::sweep_abandoned());
         tracing::info!(bind = %cfg.bind, "activity: API démarrée");
-        if let Err(e) = axum::serve(listener, app).await {
+        // Adresse de la connexion : origine des requêtes sans `X-Forwarded-For` (`http::ClientSource`).
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
             tracing::error!(error = %e, "activity: arrêt du serveur");
         }
     });
@@ -205,6 +215,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let csp = h.get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
             assert!(!csp.contains("sandbox"), "the activity itself is not sandboxed");
+            assert!(csp.contains("base-uri 'none'; form-action 'none'; object-src 'none'"), "{csp}");
+            for uri in ["/", "/azgaar/app.js", "/assets/none.js"] {
+                let (_, h) = get(&app, uri).await;
+                assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff", "{uri}");
+                assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "no-referrer", "{uri}");
+            }
             assert!(csp.contains("media-src 'self' blob:"), "music is played from blob: URLs");
             assert!(csp.contains("frame-src 'self';"), "only our own pages (Azgaar) may be framed");
             assert!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());

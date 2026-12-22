@@ -88,13 +88,21 @@ fn locale_of(ctx: &Context<'_>) -> String {
     ctx.locale().unwrap_or("fr").to_string()
 }
 
-/// Lignes d'une offre, une par objet.
-async fn offer_text(lines: &[crate::database::trades::TradeLine], locale: &str) -> String {
-    match service::describe(lines).await {
-        Ok(views) if !views.is_empty() => views.iter().map(|v| format!("- {} × {}", v.amount, v.name)).collect::<Vec<_>>().join("\n"),
-        Ok(_) => get_by_locale(locale, "trade__recap", Some("empty"), None),
-        Err(_) => "?".to_string(),
+/// Lignes d'une offre, une par objet, puis une par propriété (audit n°5, E2).
+async fn offer_text(universe_id: ObjectId, offer: &crate::database::trades::TradeSide, locale: &str) -> String {
+    let Ok(views) = service::describe(universe_id, &offer.items).await else { return "?".to_string() };
+    let mut lines: Vec<String> = views.iter().map(|v| format!("- {} × {}", v.amount, v.name)).collect();
+    for id in &offer.properties {
+        let name = match crate::database::properties::get(universe_id, *id).await {
+            Ok(Some(p)) => p.name,
+            _ => "?".to_string(),
+        };
+        lines.push(format!("- 🏠 {name}"));
     }
+    if lines.is_empty() {
+        return get_by_locale(locale, "trade__recap", Some("empty"), None);
+    }
+    lines.join("\n")
 }
 
 /// Récapitulatif d'un échange pour `me` : titre et message de `key`, puis les deux offres et
@@ -113,7 +121,7 @@ async fn recap(trade: &Trade, me: u64, key: &str, locale: &str, color: Color) ->
     if trade.status == TradeStatus::Open || trade.status == TradeStatus::Done {
         let mine_title = format!("{} — {}", get_by_locale(locale, "trade__recap", Some("mine"), Some(&args)), mark(mine.validated));
         let theirs_title = format!("{} — {}", get_by_locale(locale, "trade__recap", Some("theirs"), Some(&args)), mark(theirs.validated));
-        embed = embed.field(mine_title, offer_text(&mine.items, locale).await, true).field(theirs_title, offer_text(&theirs.items, locale).await, true);
+        embed = embed.field(mine_title, offer_text(trade.universe_id, mine, locale).await, true).field(theirs_title, offer_text(trade.universe_id, theirs, locale).await, true);
     }
     let mut footer_args = notify::args(&my_name, &partner);
     footer_args.set("version", trade.version);
@@ -135,7 +143,7 @@ const GREEN: Color = Color::from_rgb(0, 200, 83);
 const ORANGE: Color = Color::from_rgb(255, 152, 0);
 
 /// Prévient le partenaire, sans faire attendre la réponse à la commande.
-fn tell_partner(ctx: &Context<'_>, trade: &Trade, key: &'static str) {
+pub(crate) fn tell_partner(ctx: &Context<'_>, trade: &Trade, key: &'static str) {
     let http = ctx.serenity_context().http.clone();
     let (trade, actor, locale) = (trade.clone(), ctx.author().id.get(), locale_of(ctx));
     tokio::spawn(async move { notify::partner(&http, &trade, actor, key, &locale).await });
@@ -177,7 +185,7 @@ pub(crate) async fn inventory_choices(universe_id: ObjectId, user_id: u64) -> Re
     let inventory = Inventory::get_by_character_id(universe_id, character._id).await?;
     let mut out = Vec::new();
     for line in inventory {
-        if let Some(item) = crate::database::items::get_item_by_id(line.item_id).await? {
+        if let Some(item) = crate::database::items::get_item_by_id(universe_id, line.item_id).await? {
             out.push((item._id, format!("{} (×{})", item.item_name, line.quantity)));
         }
     }
@@ -188,7 +196,7 @@ pub(crate) async fn inventory_choices(universe_id: ObjectId, user_id: u64) -> Re
 async fn offer_choices(universe_id: ObjectId, user_id: u64) -> Result<Vec<(ObjectId, String)>, Error> {
     let trade = service::active(universe_id, user_id, now_secs()).await?;
     let side = logic::side_of(&trade, user_id)?;
-    Ok(service::describe(&logic::side(&trade, side).items).await?.into_iter().map(|v| (v.item_id, v.name)).collect())
+    Ok(service::describe(universe_id, &logic::side(&trade, side).items).await?.into_iter().map(|v| (v.item_id, v.name)).collect())
 }
 
 async fn autocomplete_inventory(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
@@ -218,7 +226,7 @@ pub async fn propose(ctx: Context<'_>, player: User) -> Result<(), Error> {
     let from = service::player_name(universe_id, me).await?;
     let to = format!("<@{}>", player.id.get());
     let content = get_by_locale(&locale, "trade__proposed", Some("public"), Some(&notify::args(&from, &to)));
-    let message = CreateMessage::new().content(content).components(proposal_buttons(&trade, &locale, false));
+    let message = CreateMessage::new().allowed_mentions(crate::utility::people_only()).content(content).components(proposal_buttons(&trade, &locale, false));
     match ctx.channel_id().send_message(ctx.http(), message).await {
         Ok(message) => watch_proposal(ctx.serenity_context().clone(), message, trade.clone(), locale.clone()),
         // Salon fermé au bot : l'avis passe par le salon du lieu ou un message privé.

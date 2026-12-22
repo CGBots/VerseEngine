@@ -225,7 +225,7 @@ impl Audit {
         }
         for item in entry.items.iter_mut().filter(|i| i.name.is_empty()) {
             if let Some(id) = item.item_id {
-                item.name = crate::database::items::get_item_by_id(id).await.ok().flatten().map(|i| i.item_name).unwrap_or_else(|| id.to_hex());
+                item.name = crate::database::items::get_item_by_id(universe_id, id).await.ok().flatten().map(|i| i.item_name).unwrap_or_else(|| id.to_hex());
             }
         }
         entry
@@ -248,8 +248,8 @@ async fn target_name(universe_id: ObjectId, kind: &str, id: &str) -> Option<Stri
         }
         "place" => place_name(universe_id, id.parse().ok()?).await,
         "road" => road_name(universe_id, id.parse().ok()?).await,
-        "container" => crate::database::tool::Tool::get_by_id(ObjectId::parse_str(id).ok()?).await.ok().flatten().map(|t| t.name),
-        "item" => crate::database::items::get_item_by_id(ObjectId::parse_str(id).ok()?).await.ok().flatten().map(|i| i.item_name),
+        "container" => crate::database::tool::Tool::get_by_id(universe_id, ObjectId::parse_str(id).ok()?).await.ok().flatten().map(|t| t.name),
+        "item" => crate::database::items::get_item_by_id(universe_id, ObjectId::parse_str(id).ok()?).await.ok().flatten().map(|i| i.item_name),
         _ => None,
     }
 }

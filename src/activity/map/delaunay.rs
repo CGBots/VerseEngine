@@ -6,7 +6,6 @@
 //! Seuls les **voisins** servent (ils ne dépendent pas de l'ordre interne de la triangulation,
 //! hors cas dégénérés), d'où un portage simple, sans prédicats exacts.
 
-use std::cmp::Ordering;
 
 const EPSILON: f64 = f64::EPSILON;
 
@@ -85,9 +84,22 @@ struct Builder<'a> {
     hull_start: usize,
     cx: f64,
     cy: f64,
+    steps: u32,
+    stopped: bool,
 }
 
 impl Builder<'_> {
+    /// Un pas d'une boucle dont la longueur dépend des points : le budget de temps du calcul en
+    /// cours est consulté de temps en temps (audit n°5, C1 : des points presque alignés rendent
+    /// ces boucles quadratiques). `true` : on s'arrête.
+    fn tick(&mut self) -> bool {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps % 4096 == 0 && crate::activity::heavy::over_budget() {
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
     fn hash_key(&self, x: f64, y: f64) -> usize {
         let n = self.hull_hash.len();
         ((pseudo_angle(x - self.cx, y - self.cy) * n as f64).floor() as usize) % n
@@ -114,6 +126,9 @@ impl Builder<'_> {
         let mut stack: Vec<usize> = Vec::new();
         let mut ar;
         loop {
+            if self.tick() {
+                return a - a % 3 + (a + 2) % 3;
+            }
             let b = self.halfedges[a];
             let a0 = a - a % 3;
             ar = a0 + (a + 2) % 3;
@@ -146,7 +161,7 @@ impl Builder<'_> {
                             break;
                         }
                         e = self.hull_prev[e];
-                        if e == self.hull_start {
+                        if e == self.hull_start || self.tick() {
                             break;
                         }
                     }
@@ -170,11 +185,15 @@ impl Builder<'_> {
     }
 }
 
-/// Triangule `pts`. Moins de trois points, ou tous alignés : aucune triangulation (vide).
+/// Plus grande coordonnée acceptée : au-delà, les carrés des distances ne sont plus finis.
+const MAX_ABS: f64 = 1e100;
+
+/// Triangule `pts`. Moins de trois points, tous alignés, ou une coordonnée non finie (ou
+/// démesurée) : aucune triangulation (vide).
 pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
     let n = pts.len();
     let empty = Delaunay { triangles: vec![], halfedges: vec![] };
-    if n < 3 {
+    if n < 3 || pts.iter().any(|&(x, y)| !(x.abs() <= MAX_ABS && y.abs() <= MAX_ABS)) {
         return empty;
     }
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -193,7 +212,7 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
             .map(|i| (i, dist2(from.0, from.1, pts[i].0, pts[i].1)))
             .filter(|&(_, d)| !skip.is_empty() || d >= 0.0)
             .filter(|&(_, d)| skip.is_empty() || d > 0.0)
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     };
     let Some(i0) = closest((cx, cy), &[]) else { return empty };
@@ -219,7 +238,8 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
     let (ccx, ccy) = circumcenter(pts[i0].0, pts[i0].1, pts[i1].0, pts[i1].1, pts[i2].0, pts[i2].1);
     let mut ids: Vec<usize> = (0..n).collect();
     let dists: Vec<f64> = pts.iter().map(|&(x, y)| dist2(x, y, ccx, ccy)).collect();
-    ids.sort_by(|&a, &b| dists[a].partial_cmp(&dists[b]).unwrap_or(Ordering::Equal).then(a.cmp(&b)));
+    // `total_cmp` : un ordre total même si un calcul donnait NaN (le tri de Rust panique sinon).
+    ids.sort_by(|&a, &b| dists[a].total_cmp(&dists[b]).then(a.cmp(&b)));
 
     let hash_size = (n as f64).sqrt().ceil().max(1.0) as usize;
     let mut bld = Builder {
@@ -233,6 +253,8 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
         hull_start: i0,
         cx: ccx,
         cy: ccy,
+        steps: 0,
+        stopped: false,
     };
     bld.hull_next[i0] = i1;
     bld.hull_prev[i2] = i1;
@@ -251,6 +273,9 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
 
     let (mut xp, mut yp) = (f64::NAN, f64::NAN);
     for (k, &i) in ids.iter().enumerate() {
+        if bld.tick() {
+            return empty; // budget dépassé : aucun résultat partiel
+        }
         let (x, y) = pts[i];
         // Points presque confondus : ignorés.
         if k > 0 && (x - xp).abs() <= EPSILON && (y - yp).abs() <= EPSILON {
@@ -265,6 +290,9 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
         let mut start = 0usize;
         let key = bld.hash_key(x, y);
         for j in 0..hash_size {
+            if bld.tick() {
+                return empty;
+            }
             let s = bld.hull_hash[(key + j) % hash_size];
             if s >= 0 && s as usize != bld.hull_next[s as usize] {
                 start = s as usize;
@@ -275,6 +303,9 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
         let mut e = start;
         let mut found = true;
         loop {
+            if bld.tick() {
+                return empty;
+            }
             let q = bld.hull_next[e];
             if orient(x, y, pts[e].0, pts[e].1, pts[q].0, pts[q].1) {
                 break;
@@ -296,6 +327,9 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
         // Vers l'avant le long de l'enveloppe.
         let mut nn = bld.hull_next[e];
         loop {
+            if bld.tick() {
+                return empty;
+            }
             let q = bld.hull_next[nn];
             if !orient(x, y, pts[nn].0, pts[nn].1, pts[q].0, pts[q].1) {
                 break;
@@ -309,6 +343,9 @@ pub fn triangulate(pts: &[(f64, f64)]) -> Delaunay {
         // Puis vers l'arrière.
         if e == start {
             loop {
+                if bld.tick() {
+                    return empty;
+                }
                 let q = bld.hull_prev[e];
                 if !orient(x, y, pts[q].0, pts[q].1, pts[e].0, pts[e].1) {
                     break;
@@ -449,6 +486,29 @@ mod tests {
             (z ^ (z >> 31)) as f64 / u64::MAX as f64
         };
         (0..n).map(|_| (next() * 1000.0, next() * 600.0)).collect()
+    }
+
+    /// Audit n°3 (carte M6) : coordonnées infinies, NaN ou démesurées : ni panique ni boucle
+    /// (avant : « does not correctly implement a total order »). Témoin : points ordinaires.
+    #[test]
+    fn hostile_points_never_panic() {
+        use crate::activity::map::generate::Rng;
+        let specials = [0.0, 1.0, 1e300, -1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e16, 1e-300];
+        for seed in 1..3000u64 {
+            let mut r = Rng::new(seed);
+            let n = 3 + r.below(40);
+            let p: Vec<(f64, f64)> = (0..n)
+                .map(|_| {
+                    let v = |r: &mut Rng| if r.below(4) == 0 { specials[r.below(specials.len())] } else { r.below(8) as f64 };
+                    (v(&mut r), v(&mut r))
+                })
+                .collect();
+            let d = triangulate(&p);
+            let _ = voronoi_neighbors(&d, n);
+            let _ = voronoi_cells(&p, &d, n);
+        }
+        assert!(triangulate(&[(0.0, 0.0), (f64::INFINITY, 1.0), (1.0, 0.0), (0.0, 1.0)]).triangles.is_empty());
+        assert!(!triangulate(&points(50, 3)).triangles.is_empty());
     }
 
     #[test]

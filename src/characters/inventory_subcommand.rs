@@ -35,7 +35,7 @@ pub async fn create_inventory_page(
     let inventory_entries = Inventory::get_by_character_id(universe.universe_id, character._id).await?;
     // Bourse (SHOP_SPEC) : toujours affichée quand l'univers a une monnaie, même vide.
     let purse = match universe.currency_item_id {
-        Some(id) => get_item_by_id(id).await?.map(|c| {
+        Some(id) => get_item_by_id(universe.universe_id, id).await?.map(|c| {
             let amount: u64 = inventory_entries.iter().filter(|e| e.item_id == id).map(|e| e.quantity).sum();
             format!("{amount} {}", c.item_name)
         }),
@@ -44,7 +44,7 @@ pub async fn create_inventory_page(
 
     let mut items_text = Vec::new();
     for entry in inventory_entries {
-        if let Some(item) = get_item_by_id(entry.item_id).await? {
+        if let Some(item) = get_item_by_id(universe.universe_id, entry.item_id).await? {
             let id_str = entry._id.map(|oid| oid.to_hex()).unwrap_or_else(|| "N/A".to_string());
             items_text.push(format!("- {}x {} (ID: `{}`)", entry.quantity, item.item_name, id_str));
         }

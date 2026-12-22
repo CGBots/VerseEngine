@@ -48,6 +48,22 @@ use crate::database::characters::Character;
 use crate::database::road::Road;
 use crate::discord::poise_structs::Error;
 
+/// Retire les modificateurs expirés du tableau `path` (seul ce champ change).
+async fn pull_expired(collection: &str, filter: mongodb::bson::Document, path: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let mut pull = mongodb::bson::Document::new();
+    pull.insert(path, doc! { "end_timestamp": { "$lte": now } });
+    let res = get_db_client()
+        .await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<mongodb::bson::Document>(collection)
+        .update_one(filter, doc! { "$pull": pull })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(collection, error = %e, "modificateurs expirés non retirés");
+    }
+}
+
 pub static SPEED_STAT: &str = "speed";
 
 /// Ancien plafond de vitesse posé d'office à la création d'un univers (999 km/h).
@@ -450,20 +466,18 @@ impl Stat {
 
 
 
-        // Cleanup expired modifiers
+        // Modificateurs expirés : ignorés ici, retirés en base par un `$pull` ciblé (jamais en
+        // réécrivant le document entier : une modification simultanée de la fiche, du lieu ou
+        // de la route serait perdue ; audit n°3, U7).
         if let Some(ref mut _character) = character {
             let mut changed = false;
             for stat in &mut _character.stats {
                 let initial_len = stat.modifiers.len();
                 stat.modifiers.retain(|m| m.is_active());
-                if stat.modifiers.len() != initial_len {
-                    changed = true;
-                }
+                changed |= stat.modifiers.len() != initial_len;
             }
             if changed {
-                let _ = db.collection::<Character>(CHARACTERS_COLLECTION_NAME)
-                    .replace_one(doc! { "_id": _character._id }, _character.clone())
-                    .await;
+                pull_expired(CHARACTERS_COLLECTION_NAME, doc! { "_id": _character._id, "universe_id": self.universe_id }, "stats.$[].modifiers").await;
             }
         } else {return Err("resolve_stat__character_not_found".into())}
 
@@ -471,9 +485,7 @@ impl Stat {
             let initial_len = road.modifiers.len();
             road.modifiers.retain(|m| m.is_active());
             if road.modifiers.len() != initial_len {
-                let _ = db.collection::<Road>(ROADS_COLLECTION_NAME)
-                    .replace_one(doc! { "_id": road._id }, road.clone())
-                    .await;
+                pull_expired(ROADS_COLLECTION_NAME, doc! { "_id": road._id }, "modifiers").await;
             }
         }
 
@@ -481,7 +493,7 @@ impl Stat {
             let initial_len = _place.modifiers.len();
             _place.modifiers.retain(|m| m.is_active());
             if _place.modifiers.len() != initial_len {
-                let _ = _place.update().await;
+                pull_expired(crate::database::db_namespace::PLACES_COLLECTION_NAME, doc! { "_id": _place._id }, "modifiers").await;
             }
         }
 
@@ -489,7 +501,7 @@ impl Stat {
             let initial_len = _area.modifiers.len();
             _area.modifiers.retain(|m| m.is_active());
             if _area.modifiers.len() != initial_len {
-                let _ = _area.update().await;
+                pull_expired(crate::database::db_namespace::AREAS_COLLECTION_NAME, doc! { "_id": _area._id }, "modifiers").await;
             }
         }
 
@@ -497,13 +509,9 @@ impl Stat {
             let initial_len = _universe_stat.modifiers.len();
             _universe_stat.modifiers.retain(|m| m.is_active());
             if _universe_stat.modifiers.len() != initial_len {
-                let _ = db.collection::<Stat>(STATS_COLLECTION_NAME)
-                    .replace_one(doc! { "_id": _universe_stat._id }, _universe_stat.clone())
-                    .await;
+                pull_expired(STATS_COLLECTION_NAME, doc! { "_id": _universe_stat._id, "universe_id": self.universe_id }, "modifiers").await;
             }
         }
-
-
 
         let mut grouped_modifiers: Vec<Modifier> = vec![];
         let mut applied: Vec<Modifier> = vec![];
@@ -716,5 +724,29 @@ fn time_modifier(stat_id: ObjectId, universe_id: ObjectId, factor: f64) -> Modif
         end_timestamp: None,
         source: universe_id,
         level: crate::database::modifiers::ModifierLevel::Universe,
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    use crate::test_support::block_on;
+
+    /// U7 (audit n°3) : seuls les modificateurs expirés sont retirés ; le reste de la fiche (ici
+    /// le nom, changé par ailleurs) n'est jamais réécrit.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn expired_modifiers_are_pulled_without_rewriting_the_sheet() {
+        block_on(async {
+            let (id, u, stat) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+            let m = |end: Option<i64>| doc! {"stat_id": stat, "value": {"F64": 1.0}, "modifier_type": "Base", "end_timestamp": end, "source": stat};
+            let coll = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(CHARACTERS_COLLECTION_NAME);
+            coll.insert_one(doc! {"_id": id, "universe_id": u, "name": "Nouveau nom", "stats": [{"modifiers": [m(Some(1)), m(None), m(Some(i64::MAX))]}]}).await.unwrap();
+            pull_expired(CHARACTERS_COLLECTION_NAME, doc! {"_id": id, "universe_id": u}, "stats.$[].modifiers").await;
+            let d = coll.find_one(doc! {"_id": id}).await.unwrap().unwrap();
+            assert_eq!(d.get_str("name").unwrap(), "Nouveau nom");
+            assert_eq!(d.get_array("stats").unwrap()[0].as_document().unwrap().get_array("modifiers").unwrap().len(), 2);
+            coll.delete_one(doc! {"_id": id}).await.unwrap();
+        });
     }
 }

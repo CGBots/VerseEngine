@@ -49,6 +49,12 @@ pub fn valid_recipe_name(name: &str) -> bool {
     !n.is_empty() && n == name && n.chars().count() <= MAX_RECIPE_NAME && !n.chars().any(char::is_control)
 }
 
+/// Nom accepté par `/recipe create` : la règle de l'activité, sans « : » (l'approbation relit le
+/// nom après le dernier « : » du titre de la proposition ; audit n°3, C5).
+pub fn proposable_recipe_name(name: &str) -> bool {
+    valid_recipe_name(name) && !name.contains(':')
+}
+
 /// Texte de recette (syntaxe de `/recipe create`) : `< nom quantité` pour un ingrédient,
 /// `> nom quantité` pour un résultat, `- nom` pour un outil. La quantité est toujours écrite :
 /// un nom qui finit par un nombre (« Potion 2 ») n'est ainsi jamais mal lu.
@@ -241,6 +247,9 @@ mod tests {
     #[test]
     fn recipe_names_are_bounded_and_single_line() {
         assert!(valid_recipe_name("Pain de seigle"));
+        assert!(proposable_recipe_name("Pain de seigle"));
+        assert!(!proposable_recipe_name("Variante : Lingot"), "C5 : le titre serait relu comme « Lingot »");
+        assert!(!proposable_recipe_name("a:b"));
         assert!(!valid_recipe_name(""));
         assert!(!valid_recipe_name("  "));
         assert!(!valid_recipe_name(" Pain"), "espaces autour refusés : le nom sert de clé");
@@ -315,12 +324,12 @@ mod tests {
             // Objet : modifié (nom inchangé), puis supprimé ; la recette qui l'utilise est signalée.
             let fields = ItemFields { usage: ItemUsage::Usable, description: Some("Du chêne".into()), secret: None, image: None, inventory_size: 3, effects_raw: String::new(), value: 0 };
             update_item(&http, universe_id, wood._id, fields, WikiAction::Keep, "fr").await.unwrap();
-            let stored = get_item_by_id(wood._id).await.unwrap().unwrap();
+            let stored = get_item_by_id(universe_id, wood._id).await.unwrap().unwrap();
             assert_eq!((stored.item_name.as_str(), stored.description.as_deref(), stored.inventory_size), ("Bois", Some("Du chêne"), 3));
             assert!(matches!(stored.item_usage, ItemUsage::Usable));
             let deleted = delete_item(&http, universe_id, "Bois", "fr").await.unwrap();
             assert_eq!(deleted.affected_recipes, vec!["Autre".to_string()]);
-            assert!(get_item_by_id(wood._id).await.unwrap().is_none());
+            assert!(get_item_by_id(universe_id, wood._id).await.unwrap().is_none());
 
             // Nettoyage.
             delete_recipe(&http, universe_id, other._id.unwrap()).await.unwrap();

@@ -244,9 +244,15 @@ pub struct PlaceListDto {
 }
 
 /// Propriétés d'un lieu (fiche du lieu, en lecture) : nom, propriétaire, prix.
+/// Seulement pour un lieu de la carte du joueur (découvert sous brouillard), comme sa fiche
+/// (`get_lore`) : sinon la même réponse qu'un lieu inexistant (audit n°3, A8).
 async fn get_place(Authed(s): Authed, Path(place_id): Path<String>) -> ApiResult<Json<PlaceListDto>> {
     let place_id = parse_snowflake(&place_id)?;
     let universe_id = s.universe()?;
+    let map = crate::activity::http::player_map(&s).await?;
+    if !crate::activity::place_admin::lore_visible(&map, &place_id.to_string()) {
+        return Err(ApiError::not_found("activity__place_not_found"));
+    }
     let names = place_names(universe_id).await?;
     let mut cache = HashMap::new();
     let mut list = Vec::new();
@@ -404,7 +410,8 @@ async fn trade_properties(
     let ids = body.property_ids.iter().map(|p| parse_object_id(p)).collect::<ApiResult<Vec<_>>>()?;
     let universe_id = s.universe()?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
-    crate::trade::service::set_property_offer(universe_id, s.user_id, id, ids, body.version, now_secs()).await.map_err(err)?;
+    let trade = crate::trade::service::set_property_offer(universe_id, s.user_id, id, ids, body.version, now_secs()).await.map_err(err)?;
+    crate::activity::trade_api::tell_partner(&state, &s, &trade, "trade__offer_updated");
     crate::activity::trade_api::trade_state(&s).await
 }
 
@@ -441,8 +448,8 @@ async fn admin_dto(universe_id: ObjectId) -> ApiResult<AdminViewDto> {
     places.sort_by_key(|p| p.name.to_lowercase());
     let names: HashMap<u64, String> = places.iter().map(|p| (p.category_id, p.name.clone())).collect();
     let all = properties::of_universe(universe_id).await?;
-    let presence = properties::all_presence(Some(universe_id)).await?;
-    let intrusions = properties::all_intrusions(Some(universe_id)).await?;
+    let presence = properties::all_presence(universe_id).await?;
+    let intrusions = properties::all_intrusions(universe_id).await?;
     let mut cache = HashMap::new();
     let mut out = Vec::with_capacity(all.len());
     for p in &all {

@@ -313,6 +313,9 @@ fn refine(
     ideal: &dyn Fn(usize) -> f64,
 ) {
     for _pass in 0..50 {
+        if crate::activity::heavy::over_budget() {
+            return;
+        }
         let mut centroid: BTreeMap<usize, (f64, f64, f64)> = BTreeMap::new();
         for &u in scope {
             let c = centroid.entry(labels[u]).or_insert((0.0, 0.0, 0.0));
@@ -420,6 +423,10 @@ fn carve(g: &Graph, scope: &[usize], sources: &[usize], lo: usize, hi: usize, ta
     // 1. Croissance depuis le lieu le plus excentré (ou depuis `sources`).
     let order = if sources.is_empty() { g.order(&mask, &[start]) } else { g.order(&mask, sources) };
     for m in lo..=hi {
+        // Budget de l'import dépassé (audit n°3, M2) : abandon, le résultat sera jeté.
+        if crate::activity::heavy::over_budget() {
+            return None;
+        }
         let mut labels = vec![UNSET; n];
         for &u in scope {
             labels[u] = 1;
@@ -611,7 +618,7 @@ fn pack(input: &PartitionInput, g: &Graph, region_cap: usize, caps: &[usize], sh
         // Composante avec des lieux fixés : les régions grandissent depuis ces lieux.
         let mut r = comp.len().div_ceil(region_cap).max(pins.len());
         loop {
-            if r > comp.len() {
+            if r > comp.len() || crate::activity::heavy::over_budget() {
                 return None;
             }
             if let Some(parts) = grow_pinned(g, input, comp, r - pins.len(), region_cap, caps) {
@@ -651,6 +658,9 @@ fn pack(input: &PartitionInput, g: &Graph, region_cap: usize, caps: &[usize], sh
     }
 
     while !items.is_empty() {
+        if crate::activity::heavy::over_budget() {
+            return None;
+        }
         // La plus grande d'abord.
         let i = (0..items.len()).max_by(|&a, &b| items[a].len().cmp(&items[b].len()).then(items[b][0].cmp(&items[a][0])))?;
         let item = items.swap_remove(i);
@@ -917,6 +927,9 @@ pub fn partition(input: &PartitionInput) -> Result<Partition, PartitionError> {
     let mut caps: Vec<usize> = pinned_count.iter().map(|&c| region_cap.max(c).min(max)).collect();
     // Un serveur dont les salons ou les rôles débordent reçoit moins de lieux, et on recommence.
     for _attempt in 0..(4 * max + 16) {
+        if crate::activity::heavy::over_budget() {
+            break;
+        }
         let Some(server_of) = assign(input, &g, region_cap, &caps) else {
             if region_cap == 1 {
                 break;

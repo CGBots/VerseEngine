@@ -45,28 +45,36 @@ async fn process_due_loots() -> Option<u64> {
         finished
     };
 
+    let mut later = vec![];
     for loot in completed {
-        if let Err(e) = finalize_loot(loot, false).await {
-            eprintln!("[loot] cannot finalize a loot: {e:?}");
+        match finalize_loot(loot.clone(), false).await {
+            Ok(Some(l)) => later.push(l),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[loot] cannot finalize a loot: {e:?}");
+                // Erreur de la base (passagère) : remis en file un peu plus tard, sans retarder les
+                // autres. Les autres refus (déjà livré, recette disparue) ne se répètent pas.
+                if e.downcast_ref::<mongodb::error::Error>().is_some() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(timer::RETRY_SECS)).await;
+                        LOOTS.lock().await.push(loot);
+                        LOOT_TIMER.schedule(0, loot_job());
+                    });
+                }
+            }
         }
     }
 
-    let loots = LOOTS.lock().await;
+    let mut loots = LOOTS.lock().await;
+    loots.extend(later);
     next_loot_delay(&loots, now_secs())
 }
 
-async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate::discord::poise_structs::Error> {
+/// Finalise un farm échu. `Some` : une règle de fin est en panne, la récolte est gardée et
+/// reportée (à remettre dans la file).
+async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<Option<PlayerLoot>, crate::discord::poise_structs::Error> {
     let character = crate::database::characters::get_character_by_user_id(loot.universe_id, loot.user_id).await?
         .ok_or("loot_table__character_not_found")?;
-
-    let item_counts: std::collections::HashMap<String, u64> = {
-        let mut counts = std::collections::HashMap::new();
-        for item_name in &loot.items {
-            *counts.entry(item_name.clone()).or_insert(0) += 1;
-        }
-        counts
-    };
-
     let mut inventory_ids = Vec::new();
     let mut given: Vec<(String, u64)> = Vec::new();
     // Même butin avec les identifiants, pour le journal.
@@ -78,8 +86,8 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
 
     let result: Result<(), crate::discord::poise_structs::Error> = async {
         // Production des items
-        for (item_name, &quantity) in &item_counts {
-            if let Ok(Some(item)) = get_item_by_name(loot.universe_id, item_name).await {
+        for (item_name, quantity) in crate::loot::service::count_items(loot.items.iter().cloned()) {
+            if let Some(item) = get_item_by_name(loot.universe_id, &item_name).await? {
                 let inv_id = Inventory::add_item_to_inventory_with_session(
                     &mut session,
                     loot.universe_id,
@@ -123,17 +131,14 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
 
     // Notifier l'utilisateur (sauf s'il a l'activité ouverte : elle l'affiche déjà)
     if crate::activity::online::is_online(loot.universe_id, loot.user_id) {
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(http) = HTTP_CLIENT.lock().await.as_ref() {
-        let universe_res = get_universe_by_id(loot.universe_id).await;
-        let universe = match universe_res {
-            Ok(Some(u)) => u,
-            _ => return Ok(()), // Should not happen but safety first
-        };
-
+    // Message privé en tâche de fond : les farms suivants n'attendent pas Discord.
+    let Some(http) = HTTP_CLIENT.lock().await.clone() else { return Ok(None) };
+    tokio::spawn(async move {
+        let Ok(Some(universe)) = get_universe_by_id(loot.universe_id).await else { return };
         let locale = "fr"; // Default to fr for DMs for now, or we could try to get it from somewhere
-        let (embed, components) = create_loot_finished_page(
+        let Ok((embed, components)) = create_loot_finished_page(
             0,
             &inventory_ids,
             &universe.name,
@@ -141,12 +146,12 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<(), crate:
             is_late,
             locale,
             Some(loot.universe_id)
-        ).await?;
+        ).await else { return };
 
-        let _ = UserId::new(loot.user_id).direct_message(http, CreateMessage::new().embed(embed).components(components)).await;
-    }
+        let _ = UserId::new(loot.user_id).direct_message(&http, CreateMessage::new().embed(embed).components(components)).await;
+    });
 
-    Ok(())
+    Ok(None)
 }
 
 pub async fn create_loot_finished_page(
@@ -263,24 +268,18 @@ pub async fn handle_loot_carousel_interaction(
     Ok(())
 }
 
-pub async fn add_loot(http: Arc<Http>, player_loot: PlayerLoot) -> Result<(), crate::discord::poise_structs::Error> {
+/// Met en file une fouille **déjà enregistrée** en base (dans la transaction du tirage).
+pub async fn queue_loot(http: Arc<Http>, player_loot: PlayerLoot) {
     {
         let mut http_client = HTTP_CLIENT.lock().await;
         if http_client.is_none() {
             *http_client = Some(http);
         }
     }
-
-    let _ = player_loot.clone().upsert().await;
-
-    let mut loots = LOOTS.lock().await;
-    loots.push(player_loot.clone());
-
+    LOOTS.lock().await.push(player_loot.clone());
     // Ne repousse jamais un réveil plus proche déjà prévu pour un autre loot.
     LOOT_TIMER.schedule(player_loot.end_timestamp.saturating_sub(now_secs()), loot_job());
     crate::activity::events::notify_player(crate::activity::events::EventKind::FarmUpdated, player_loot.universe_id, player_loot.user_id);
-
-    Ok(())
 }
 
 pub async fn stop_loot(universe_id: mongodb::bson::oid::ObjectId, user_id: u64) -> Result<Option<PlayerLoot>, crate::discord::poise_structs::Error> {
@@ -303,7 +302,7 @@ pub async fn stop_loot(universe_id: mongodb::bson::oid::ObjectId, user_id: u64) 
     if let Some(loot) = &removed_loot {
         crate::activity::events::notify_player(crate::activity::events::EventKind::FarmUpdated, universe_id, user_id);
         // Le butin tiré est perdu : seul son volume est noté.
-        crate::audit::Audit::new(universe_id, "farm.stop").by(user_id).at_position_of(user_id).detail_n("lost_items", loot.items.len() as u64).record();
+        crate::audit::Audit::new(universe_id, "farm.stop").by(user_id).at_position_of(user_id).detail_n("lost_items", loot.items.iter().map(|(_, n)| n).sum::<u64>()).record();
     }
 
     Ok(removed_loot)
@@ -318,32 +317,22 @@ pub async fn setup() {
     // Gardé jusqu'au remplacement de la file : un loot lancé pendant la relecture n'est pas perdu.
     let mut loots = LOOTS.lock().await;
 
-    let universes = match crate::database::universe::Universe::get_all_universes().await {
-        Ok(u) => u,
+    let all = match PlayerLoot::get_all_active().await {
+        Ok(all) => all,
         Err(e) => {
-            // Avant : panic. On garde la file en mémoire et on continue.
-            eprintln!("Impossible d'initialiser la file de loot : erreur lors de la récupération des univers : {:?}", e);
+            eprintln!("Impossible d'initialiser la file de loot : {:?}", e);
+            // On reprend la file en mémoire telle quelle plutôt que de tout arrêter.
             LOOT_TIMER.restart(next_loot_delay(&loots, now_secs()), loot_job());
             return;
         }
     };
 
-    let mut all_active_loots = Vec::new();
-    for universe in universes {
-        match PlayerLoot::get_active_loots(universe.universe_id).await {
-            Ok(active_loots) => all_active_loots.extend(active_loots),
-            Err(e) => {
-                eprintln!("Impossible d'initialiser la file de loot : erreur lors de la récupération des loots pour l'univers {:?} : {:?}", universe.universe_id, e);
-                LOOT_TIMER.restart(next_loot_delay(&loots, now_secs()), loot_job());
-                return;
-            }
-        }
-    }
-
-    let (finished, pending) = split_finished_loots(all_active_loots, now_secs());
+    let (finished, mut pending) = split_finished_loots(all, now_secs());
     for loot in finished {
-        if let Err(e) = finalize_loot(loot, true).await {
-            eprintln!("[loot] cannot finalize a recovered loot: {e:?}");
+        match finalize_loot(loot, true).await {
+            Ok(Some(l)) => pending.push(l),
+            Ok(None) => {}
+            Err(e) => eprintln!("[loot] cannot finalize a recovered loot: {e:?}"),
         }
     }
 

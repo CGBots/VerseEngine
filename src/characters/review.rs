@@ -189,8 +189,7 @@ pub async fn accept(http: &Http, universe_id: ObjectId, id: ObjectId, values: &H
         members: vec![user_id],
         ..Default::default()
     };
-    let _ = group.remove().await;
-    group.upsert().await?;
+    group.insert_alone().await?;
 
     if let Some(message) = sheet_message(http, &r).await {
         let embed = message.embeds.first().cloned().map(CreateEmbed::from).unwrap_or_default();

@@ -17,13 +17,18 @@ use crate::database::road::get_road_by_channel_id;
 /// Retourne une erreur si le serveur, le personnage ou le lieu/route n'est pas trouvé,
 /// ou si le salon actuel ne correspond pas à la position du personnage.
 pub async fn validate_channel(ctx: &Context<'_>, author_id: u64) -> Result<(), Error> {
-    let server = get_server_by_id(ctx.guild_id().unwrap().get()).await?
+    validate_channel_in(ctx, ctx.guild_id().ok_or("travel__server_not_found")?.get(), ctx.channel_id(), author_id).await
+}
+
+/// Même vérification pour un bouton ou un menu (`channel_id` : salon du clic).
+pub async fn validate_channel_in(http: impl serenity::all::CacheHttp, guild_id: u64, channel_id: serenity::all::ChannelId, author_id: u64) -> Result<(), Error> {
+    let server = get_server_by_id(guild_id).await?
         .ok_or("travel__server_not_found")?;
 
     let player_move = server.clone().get_player_move(author_id).await?
         .ok_or("travel__character_not_found")?;
 
-    let current_channel = ctx.channel_id().to_channel(ctx).await?.guild()
+    let current_channel = channel_id.to_channel(http).await?.guild()
         .ok_or("travel__invalid_channel")?;
 
     match player_move.actual_space_type {

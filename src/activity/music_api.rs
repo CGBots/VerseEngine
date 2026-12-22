@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -27,31 +27,40 @@ use crate::activity::session::Session;
 use crate::database::music::{self, MusicTrack, Spot, TrackOrigin};
 use crate::database::server::get_server_by_id;
 use crate::database::travel::{get_group_of_user, SpaceType};
-use crate::music::audio::{check_audio, MAX_FILE_BYTES};
+use crate::music::audio::{check_audio_shared, MAX_FILE_BYTES};
 
 /// Univers dont un envoi de fichier est en cours : un seul à la fois par univers (quota,
 /// décodage coûteux).
 #[derive(Default)]
 pub struct MusicUploads {
-    busy: Mutex<HashSet<ObjectId>>,
+    busy: Mutex<HashSet<Uploader>>,
 }
 
-/// Réserve l'univers le temps d'un envoi ; libéré à la fin, même en cas d'erreur.
-pub struct UploadSlot(Arc<MusicUploads>, ObjectId);
+/// Un contrôle à la fois par univers et par compte.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Uploader {
+    Universe(ObjectId),
+    User(u64),
+}
+
+/// Réserve l'univers et le compte le temps d'un envoi ; libérés à la fin, même en cas d'erreur.
+pub struct UploadSlot(Arc<MusicUploads>, [Uploader; 2]);
 
 impl MusicUploads {
-    pub fn reserve(self: &Arc<Self>, universe_id: ObjectId) -> ApiResult<UploadSlot> {
+    pub fn reserve(self: &Arc<Self>, universe_id: ObjectId, user_id: u64) -> ApiResult<UploadSlot> {
+        let who = [Uploader::Universe(universe_id), Uploader::User(user_id)];
         let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
-        if !busy.insert(universe_id) {
+        if who.iter().any(|w| busy.contains(w)) {
             return Err(ApiError::new(StatusCode::CONFLICT, "activity__music_upload_in_progress"));
         }
-        Ok(UploadSlot(self.clone(), universe_id))
+        busy.extend(who);
+        Ok(UploadSlot(self.clone(), who))
     }
 }
 
 impl Drop for UploadSlot {
     fn drop(&mut self) {
-        self.0.busy.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+        self.0.busy.lock().unwrap_or_else(|p| p.into_inner()).retain(|w| !self.1.contains(w));
     }
 }
 
@@ -164,6 +173,14 @@ enum TicketSource {
 struct StreamTicket {
     source: TicketSource,
     expires: u64,
+    /// Univers et joueur : un billet ne sert plus si son joueur est banni entre-temps.
+    holder: (ObjectId, u64),
+}
+
+/// Billet encore valable, et dont le joueur n'est pas banni.
+fn valid_ticket(token: &str, now: u64) -> Option<StreamTicket> {
+    let ticket = tickets().lock().unwrap_or_else(|p| p.into_inner()).get(token).filter(|t| t.expires > now).cloned()?;
+    crate::characters::ban::active(ticket.holder.0, ticket.holder.1).is_none().then_some(ticket)
 }
 
 fn tickets() -> &'static Mutex<std::collections::HashMap<String, StreamTicket>> {
@@ -171,7 +188,7 @@ fn tickets() -> &'static Mutex<std::collections::HashMap<String, StreamTicket>> 
     T.get_or_init(Default::default)
 }
 
-fn new_ticket(source: TicketSource, now: u64) -> String {
+fn new_ticket(source: TicketSource, holder: (ObjectId, u64), now: u64) -> String {
     use rand::Rng;
     let mut raw = [0u8; 24];
     rand::rng().fill_bytes(&mut raw);
@@ -183,7 +200,7 @@ fn new_ticket(source: TicketSource, now: u64) -> String {
             map.remove(&oldest);
         }
     }
-    map.insert(token.clone(), StreamTicket { source, expires: now + STREAM_TICKET_SECS });
+    map.insert(token.clone(), StreamTicket { source, expires: now + STREAM_TICKET_SECS, holder });
     token
 }
 
@@ -224,19 +241,33 @@ async fn stream_ticket(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<J
         if !crate::music::soundcloud::enabled() {
             return Err(ApiError::not_found("activity__music_soundcloud_disabled"));
         }
-        let token = new_ticket(TicketSource::Soundcloud { urn: urn.clone() }, now);
+        let token = new_ticket(TicketSource::Soundcloud { urn: urn.clone() }, (track.universe_id, s.user_id), now);
         return Ok(Json(serde_json::json!({ "url": format!("/api/music/sc/{token}") })));
     }
     let file_id = track.file_id.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let mime = served_mime(&track.mime).ok_or_else(ApiError::internal)?;
-    let token = new_ticket(TicketSource::File { file_id, mime }, now);
+    let token = new_ticket(TicketSource::File { file_id, mime }, (track.universe_id, s.user_id), now);
     Ok(Json(serde_json::json!({ "url": format!("/api/music/stream/{token}") })))
 }
 
-async fn stream_file(Path(token): Path<String>, headers: axum::http::HeaderMap) -> ApiResult<Response> {
-    let now = crate::activity::http::now_secs();
-    let ticket = tickets().lock().unwrap_or_else(|p| p.into_inner()).get(&token).filter(|t| t.expires > now).cloned();
-    let ticket = ticket.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+/// Lectures en continu par joueur : large pour l'écoute et les sauts, borné (audit n°5, A7).
+fn stream_limiter() -> &'static crate::activity::ratelimit::RateLimiter {
+    static L: std::sync::LazyLock<crate::activity::ratelimit::RateLimiter> = std::sync::LazyLock::new(|| crate::activity::ratelimit::RateLimiter::new(60, 5.0));
+    &L
+}
+
+/// Billet encore utilisable : son joueur a toujours une session ouverte dans cet univers, et ne
+/// lit pas trop vite.
+fn usable_ticket(state: &AppState, token: &str) -> ApiResult<StreamTicket> {
+    let ticket = valid_ticket(token, crate::activity::http::now_secs())
+        .filter(|t| state.sessions.is_open(t.holder.1, t.holder.0))
+        .ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+    stream_limiter().check(&ticket.holder.1.to_string()).map_err(ApiError::too_many)?;
+    Ok(ticket)
+}
+
+async fn stream_file(State(state): State<AppState>, Path(token): Path<String>, headers: axum::http::HeaderMap) -> ApiResult<Response> {
+    let ticket = usable_ticket(&state, &token)?;
     let TicketSource::File { file_id, mime } = ticket.source else { return Err(ApiError::not_found("activity__music_not_found")) };
     let (len, chunk) = music::track_file_layout(file_id).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let asked = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -265,9 +296,22 @@ async fn track_file(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Resp
     // Un morceau SoundCloud n'a pas de fichier : il se lit par `/music/sc/{jeton}`.
     let file_id = track.file_id.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
     let mime = served_mime(&track.mime).ok_or_else(ApiError::internal)?;
-    let bytes = music::read_track_file(file_id).await?;
-    let mut res = bytes.into_response();
+    // Lu morceau par morceau (`STREAM_CHUNK_BYTES`) pendant l'envoi : un fichier de 200 Mio
+    // n'est plus chargé en entier pour chaque demande.
+    let (len, chunk) = music::track_file_layout(file_id).await?.ok_or_else(|| ApiError::not_found("activity__music_not_found"))?;
+    let parts = futures::stream::unfold(0u64, move |start| async move {
+        if start >= len {
+            return None;
+        }
+        let end = (start + STREAM_CHUNK_BYTES).min(len) - 1;
+        match music::read_track_range(file_id, chunk, start, end).await {
+            Ok(bytes) => Some((Ok::<_, std::io::Error>(Bytes::from(bytes)), end + 1)),
+            Err(e) => Some((Err(std::io::Error::other(e.to_string())), len)),
+        }
+    });
+    let mut res = Response::new(axum::body::Body::from_stream(parts));
     let h = res.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400, immutable"));
@@ -412,18 +456,37 @@ pub struct UploadQuery {
     rights: bool,
 }
 
+/// Contrôles audio en même temps pour tout le bot : les autres attendent leur tour (audit n°5, A2).
+static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Attente maximale de ce tour.
+const CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Fait un contrôle audio sur un fil bloquant, à son tour. La place est gardée jusqu'à sa fin.
+async fn checked<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    let busy = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "activity__music_server_busy");
+    let permit = tokio::time::timeout(CHECK_WAIT, CHECKS.acquire()).await.map_err(|_| busy())?.map_err(|_| busy())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| ApiError::internal())
+}
+
 /// Contrôle un fichier (hors de l'exécuteur async : le décodage est coûteux) et l'enregistre.
-pub async fn store_checked(universe_id: ObjectId, title: String, origin: TrackOrigin, bytes: Vec<u8>, created_by: u64) -> ApiResult<MusicTrack> {
-    let (info, bytes) = tokio::task::spawn_blocking(move || (check_audio(&bytes), bytes)).await.map_err(|_| ApiError::internal())?;
+/// Le fichier n'est pas copié : le contrôle lit les mêmes octets.
+pub async fn store_checked(universe_id: ObjectId, title: String, origin: TrackOrigin, bytes: Bytes, created_by: u64) -> ApiResult<MusicTrack> {
+    let shared = bytes.clone();
+    let info = checked(move || check_audio_shared(shared)).await?;
     let info = info.map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.key()))?;
     music::insert_track(music::NewTrack { universe_id, title, origin, bytes: &bytes, info, created_by, rights_confirmed: true })
         .await
         .map_err(|e| crate::activity::http::service_error(&e))
 }
 
-async fn upload(State(state): State<AppState>, Authed(s): Authed, Query(q): Query<UploadQuery>, body: Bytes) -> ApiResult<Json<AdminTrackDto>> {
+async fn upload(State(state): State<AppState>, Extension(gate): Extension<MusicGate>, Query(q): Query<UploadQuery>, body: Bytes) -> ApiResult<Json<AdminTrackDto>> {
+    let MusicGate { session: s, universe_id } = gate;
     check_write(&state, &s)?;
-    let universe_id = require_music_admin(&state, &s).await?;
     if !q.rights {
         return Err(ApiError::bad_request("activity__music_rights_required"));
     }
@@ -431,8 +494,8 @@ async fn upload(State(state): State<AppState>, Authed(s): Authed, Query(q): Quer
     if body.len() > MAX_FILE_BYTES {
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "activity__payload_too_large"));
     }
-    let _slot = state.music_uploads.reserve(universe_id)?;
-    let track = store_checked(universe_id, title, TrackOrigin::File, body.to_vec(), s.user_id).await?;
+    let _slot = state.music_uploads.reserve(universe_id, s.user_id)?;
+    let track = store_checked(universe_id, title, TrackOrigin::File, body, s.user_id).await?;
     audit("music.add", &track, s.user_id).detail_n("bytes", track.bytes).record();
     publish(&state, universe_id);
     Ok(Json(AdminTrackDto::from(&track)))
@@ -446,15 +509,118 @@ async fn upload(State(state): State<AppState>, Authed(s): Authed, Query(q): Quer
 
 /// Taille d'une partie (bien sous la limite du proxy de Discord).
 pub const UPLOAD_PART_BYTES: usize = 16 * 1024 * 1024;
-/// Un envoi sans nouvelle partie depuis ce délai est abandonné (mémoire libérée).
+/// Un envoi plus ancien est abandonné (mémoire libérée), même s'il reçoit encore des parties.
 const PARTIAL_TTL_SECS: u64 = 30 * 60;
+/// Un envoi sans nouvelle partie depuis ce délai est abandonné.
+const PARTIAL_IDLE_SECS: u64 = 5 * 60;
 
 struct PartialUpload {
     universe: ObjectId,
     user: u64,
     total: usize,
     data: Vec<u8>,
+    started: u64,
     touched: u64,
+    /// Octets reçus, comptés dans le plafond commun.
+    lease: MemoryLease,
+}
+
+impl PartialUpload {
+    fn alive(&self, now: u64) -> bool {
+        now.saturating_sub(self.started) < PARTIAL_TTL_SECS && now.saturating_sub(self.touched) < PARTIAL_IDLE_SECS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plafond commun (audit n°3, M5) : les envois de musique gardés en mémoire (parties reçues,
+// fichier en cours de contrôle, corps en cours de lecture) ne dépassent pas `MAX_BUFFERED_BYTES`
+// pour tout le bot. Sans lui, une vingtaine d'univers laissés à 199 Mio remplissaient les 4 Gio
+// du conteneur. Au-delà, un nouvel envoi est refusé (« réessayez plus tard »).
+// ---------------------------------------------------------------------------
+
+/// Octets d'envois de musique gardés en mémoire, au plus, tous univers confondus.
+pub const MAX_BUFFERED_BYTES: usize = 1024 * 1024 * 1024;
+
+fn buffered() -> &'static std::sync::atomic::AtomicUsize {
+    static B: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    &B
+}
+
+/// Part du plafond commun, rendue quand elle tombe.
+#[derive(Debug)]
+pub struct MemoryLease(usize);
+
+impl MemoryLease {
+    /// Réserve `bytes` de plus dans le plafond `max`, ou refuse (503).
+    fn grow_within(&mut self, bytes: usize, max: usize) -> ApiResult<()> {
+        use std::sync::atomic::Ordering;
+        buffered()
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(bytes).filter(|n| *n <= max))
+            .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "activity__music_server_busy"))?;
+        self.0 += bytes;
+        Ok(())
+    }
+
+    fn grow(&mut self, bytes: usize) -> ApiResult<()> {
+        self.grow_within(bytes, MAX_BUFFERED_BYTES)
+    }
+}
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        buffered().fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Corps d'envoi en cours de lecture ou de contrôle : la place suit les octets reçus, et chaque
+/// compte ou serveur n'en a qu'une part (audit n°5, A3).
+fn bodies() -> &'static crate::activity::uploads::Pool {
+    static P: std::sync::LazyLock<crate::activity::uploads::Pool> =
+        std::sync::LazyLock::new(|| crate::activity::uploads::Pool::new(MAX_BUFFERED_BYTES / 2, MAX_UPLOAD_BODY, "activity__music_server_busy"));
+    &P
+}
+
+/// Efface les envois abandonnés, même si plus personne n'envoie rien.
+pub async fn sweep_abandoned() {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        every.tick().await;
+        let now = crate::activity::http::now_secs();
+        partials().lock().unwrap_or_else(|p| p.into_inner()).retain(|_, p| p.alive(now));
+    }
+}
+
+/// Droits vérifiés par [`upload_gate`], avant la lecture du corps.
+#[derive(Clone)]
+pub struct MusicGate {
+    session: Session,
+    universe_id: ObjectId,
+}
+
+/// Intergiciel des routes d'envoi (audit n°3, A3) : session, droits d'administrateur revérifiés
+/// auprès de Discord **avant** que le corps ne soit lu, puis lecture sous plafond. Avant, un
+/// simple joueur faisait lire jusqu'à 200 Mio au serveur, refusés seulement ensuite.
+pub async fn upload_gate(State(state): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::extract::FromRequestParts;
+    let (mut parts, body) = req.into_parts();
+    let max = if parts.uri.path().ends_with("/part") { UPLOAD_PART_BYTES } else { MAX_FILE_BYTES };
+    if crate::activity::http::too_large(&body, max + 1024) {
+        return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "activity__payload_too_large").into_response();
+    }
+    let checked = async {
+        let Authed(session) = Authed::from_request_parts(&mut parts, &state).await?;
+        let universe_id = require_music_admin(&state, &session).await?;
+        let (bytes, lease) = bodies().read(body, crate::activity::uploads::announced(&parts.headers), max + 1024, session.user_id, session.guild_id).await?;
+        ApiResult::Ok((MusicGate { session, universe_id }, bytes, lease))
+    };
+    match checked.await {
+        // La place est rendue à la fin du traitement.
+        Ok((gate, bytes, _lease)) => {
+            parts.extensions.insert(gate);
+            next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 fn partials() -> &'static Mutex<std::collections::HashMap<String, PartialUpload>> {
@@ -472,18 +638,19 @@ pub struct PartQuery {
 }
 
 /// Une partie du fichier, à sa place (`offset`) ; la première ouvre l'envoi.
-async fn upload_part(State(state): State<AppState>, Authed(s): Authed, Query(q): Query<PartQuery>, body: Bytes) -> ApiResult<Json<serde_json::Value>> {
+async fn upload_part(Extension(gate): Extension<MusicGate>, Query(q): Query<PartQuery>, body: Bytes) -> ApiResult<Json<serde_json::Value>> {
+    // Droits déjà vérifiés auprès de Discord (`upload_gate`), avant la lecture du corps.
+    let MusicGate { session: s, universe_id: universe } = gate;
     if body.is_empty() || body.len() > UPLOAD_PART_BYTES {
         return Err(ApiError::bad_request("activity__invalid_request"));
     }
     let now = crate::activity::http::now_secs();
     let upload_id = match q.upload_id {
         None => {
-            // Première partie : droits vérifiés auprès de Discord, taille annoncée bornée.
+            // Première partie : taille annoncée bornée.
             if q.offset != 0 {
                 return Err(ApiError::bad_request("activity__invalid_request"));
             }
-            let universe = require_music_admin(&state, &s).await?;
             if q.total == 0 || q.total > MAX_FILE_BYTES {
                 return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "activity__payload_too_large"));
             }
@@ -492,21 +659,26 @@ async fn upload_part(State(state): State<AppState>, Authed(s): Authed, Query(q):
             rand::rng().fill_bytes(&mut raw);
             let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let mut map = partials().lock().unwrap_or_else(|p| p.into_inner());
-            // Un seul envoi en cours par univers ; les envois abandonnés sont oubliés.
-            map.retain(|_, p| p.universe != universe && now.saturating_sub(p.touched) < PARTIAL_TTL_SECS);
-            map.insert(id.clone(), PartialUpload { universe, user: s.user_id, total: q.total, data: Vec::with_capacity(q.total), touched: now });
+            // Un seul envoi en cours par univers et par compte ; les envois abandonnés sont oubliés.
+            // Rien n'est réservé d'avance : la mémoire suit les octets reçus.
+            map.retain(|_, p| p.universe != universe && p.user != s.user_id && p.alive(now));
+            map.insert(id.clone(), PartialUpload { universe, user: s.user_id, total: q.total, data: Vec::new(), started: now, touched: now, lease: MemoryLease(0) });
             id
         }
         Some(id) => id,
     };
     let mut map = partials().lock().unwrap_or_else(|p| p.into_inner());
+    // Envois abandonnés : oubliés (et leur mémoire rendue) à chaque partie reçue.
+    map.retain(|_, p| p.alive(now));
     let p = map.get_mut(&upload_id).ok_or_else(|| ApiError::not_found("activity__music_upload_expired"))?;
-    if p.user != s.user_id || Some(p.universe) != s.universe_id {
+    if p.user != s.user_id || p.universe != universe {
         return Err(ApiError::forbidden("activity__music_forbidden"));
     }
-    if q.offset != p.data.len() || q.total != p.total || p.data.len() + body.len() > p.total {
+    if q.offset != p.data.len() || q.total != p.total || p.data.len().checked_add(body.len()).is_none_or(|n| n > p.total) {
         return Err(ApiError::new(StatusCode::CONFLICT, "activity__music_upload_out_of_order"));
     }
+    p.lease.grow(body.len())?;
+    p.data.reserve_exact(body.len());
     p.data.extend_from_slice(&body);
     p.touched = now;
     Ok(Json(serde_json::json!({ "upload_id": upload_id, "received": p.data.len() })))
@@ -549,8 +721,9 @@ async fn upload_finish(State(state): State<AppState>, Authed(s): Authed, Query(q
             None => return Err(ApiError::not_found("activity__music_upload_expired")),
         }
     };
-    let data = partial.map(|p| p.data).ok_or_else(ApiError::internal)?;
-    let slot = state.music_uploads.reserve(universe_id)?;
+    // Le fichier garde sa place dans le plafond commun jusqu'à la fin du contrôle.
+    let (data, lease) = partial.map(|p| (Bytes::from(p.data), p.lease)).ok_or_else(ApiError::internal)?;
+    let slot = state.music_uploads.reserve(universe_id, s.user_id)?;
     let now = crate::activity::http::now_secs();
     {
         let mut map = finishing().lock().unwrap_or_else(|p| p.into_inner());
@@ -559,7 +732,7 @@ async fn upload_finish(State(state): State<AppState>, Authed(s): Authed, Query(q
     }
     let (id, user) = (q.upload_id.clone(), s.user_id);
     tokio::spawn(async move {
-        let _slot = slot;
+        let (_slot, _lease) = (slot, lease);
         let outcome = match store_checked(universe_id, title, TrackOrigin::File, data, user).await {
             Ok(track) => {
                 audit("music.add", &track, user).detail_n("bytes", track.bytes).record();
@@ -699,24 +872,57 @@ fn soundcloud_streams() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     S.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SOUNDCLOUD_STREAMS)))
 }
 
+/// Lectures SoundCloud d'un même joueur, au plus (deux pendant un fondu, une de marge).
+const MAX_SOUNDCLOUD_PER_PLAYER: usize = 3;
+
+struct PlayerStream(u64);
+
+impl PlayerStream {
+    fn open() -> &'static Mutex<std::collections::HashMap<u64, usize>> {
+        static O: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, usize>>> = std::sync::LazyLock::new(Default::default);
+        &O
+    }
+
+    fn take(user_id: u64) -> Option<Self> {
+        let mut open = Self::open().lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(user_id).or_default();
+        if *n >= MAX_SOUNDCLOUD_PER_PLAYER {
+            return None;
+        }
+        *n += 1;
+        Some(Self(user_id))
+    }
+}
+
+impl Drop for PlayerStream {
+    fn drop(&mut self) {
+        let mut open = Self::open().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = open.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// Flux d'un morceau SoundCloud : les segments de sa liste HLS enchaînés en un seul flux audio,
 /// que le lecteur de l'activité lit comme un fichier (Discord bloquerait les serveurs de
 /// SoundCloud). Une adresse de segment expirée fait relire la liste, une fois par segment.
-async fn stream_soundcloud(Path(token): Path<String>) -> ApiResult<Response> {
+async fn stream_soundcloud(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Response> {
     use crate::music::soundcloud::{playlist, segment, Segment};
-    let now = crate::activity::http::now_secs();
-    let ticket = tickets().lock().unwrap_or_else(|p| p.into_inner()).get(&token).filter(|t| t.expires > now).cloned();
-    let Some(StreamTicket { source: TicketSource::Soundcloud { urn }, .. }) = ticket else {
+    let StreamTicket { source: TicketSource::Soundcloud { urn }, holder, .. } = usable_ticket(&state, &token)? else {
         return Err(ApiError::not_found("activity__music_not_found"));
     };
     if !crate::music::soundcloud::enabled() {
         return Err(ApiError::not_found("activity__music_soundcloud_disabled"));
     }
+    let share = PlayerStream::take(holder.1).ok_or_else(|| ApiError::too_many(std::time::Duration::from_secs(10)))?;
     let permit = soundcloud_streams().clone().try_acquire_owned().map_err(|_| ApiError::too_many(std::time::Duration::from_secs(10)))?;
     let list = playlist(&urn).await.map_err(|k| ApiError::new(StatusCode::BAD_GATEWAY, k))?;
     let mime = list.mime;
     // État : liste courante, prochain segment (0 : initialisation si elle existe), relue ou non.
-    let stream = futures::stream::unfold((list, 0usize, false, Some(permit)), move |(mut list, i, mut refreshed, permit)| {
+    let stream = futures::stream::unfold((list, 0usize, false, Some((permit, share))), move |(mut list, i, mut refreshed, permit)| {
         let urn = urn.clone();
         async move {
             permit.as_ref()?;
@@ -766,15 +972,18 @@ pub fn routes() -> (Router<AppState>, Router<AppState>) {
         .route("/admin/music/{id}", put(update).delete(remove))
         .route("/admin/music/soundcloud", post(soundcloud_add))
         .route("/music/sc/{token}", get(stream_soundcloud));
+    // Limite de taille propre à chaque route : une partie ne dépasse pas 16 Mio. Droits vérifiés
+    // avant la lecture du corps : `upload_gate`, posé par le routeur (`http::router`).
     let upload = Router::new()
-        .route("/admin/music/upload", post(upload))
-        .route("/admin/music/upload/part", post(upload_part))
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY));
+        .route("/admin/music/upload", post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)))
+        .route("/admin/music/upload/part", post(upload_part).layer(DefaultBodyLimit::max(MAX_PART_BODY)));
     (standard, upload)
 }
 
 /// Taille max d'une requête d'envoi (fichier + marge).
 pub const MAX_UPLOAD_BODY: usize = MAX_FILE_BYTES + 1024;
+/// Taille max d'une partie d'envoi (partie + marge).
+pub const MAX_PART_BODY: usize = UPLOAD_PART_BYTES + 1024;
 
 #[cfg(test)]
 mod tests {
@@ -813,11 +1022,28 @@ mod tests {
     fn one_upload_at_a_time_per_universe() {
         let uploads = Arc::new(MusicUploads::default());
         let (a, b) = (ObjectId::new(), ObjectId::new());
-        let slot = uploads.reserve(a).unwrap();
-        assert!(uploads.reserve(a).is_err());
-        assert!(uploads.reserve(b).is_ok(), "other universes are not blocked");
+        let slot = uploads.reserve(a, 1).unwrap();
+        assert!(uploads.reserve(a, 2).is_err());
+        assert!(uploads.reserve(b, 1).is_err(), "one account, one check");
+        assert!(uploads.reserve(b, 2).is_ok(), "other universes are not blocked");
         drop(slot);
-        assert!(uploads.reserve(a).is_ok(), "released at the end");
+        assert!(uploads.reserve(a, 1).is_ok(), "released at the end");
+    }
+
+    /// Audit n°3, M5 : le plafond commun refuse au-delà, et se libère quand l'envoi tombe.
+    #[test]
+    fn buffered_uploads_share_one_ceiling() {
+        let base = buffered().load(std::sync::atomic::Ordering::SeqCst);
+        let max = base + 100;
+        let (mut a, mut b) = (MemoryLease(0), MemoryLease(0));
+        a.grow_within(60, max).unwrap();
+        assert!(b.grow_within(41, max).is_err(), "over the shared ceiling");
+        b.grow_within(40, max).unwrap();
+        assert_eq!(a.grow_within(1, max).unwrap_err().key, "activity__music_server_busy");
+        drop(b);
+        a.grow_within(40, max).unwrap();
+        drop(a);
+        assert_eq!(buffered().load(std::sync::atomic::Ordering::SeqCst), base, "everything given back");
     }
 
     #[test]
@@ -883,6 +1109,52 @@ mod tests {
 
         fn json(b: &[u8]) -> serde_json::Value {
             serde_json::from_slice(b).unwrap_or(serde_json::Value::Null)
+        }
+
+        /// Audit n°3, A3 : un joueur sans droits est refusé avant que le corps ne soit lu ; un
+        /// administrateur (témoin) envoie une partie ; une partie trop grosse est refusée.
+        #[test]
+        #[ignore = "integration test: needs MongoDB"]
+        fn rights_are_checked_before_the_body_is_read() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            block_on(async {
+                let _ = crate::database::db_client::get_db_client().await;
+                let (universe_id, guild) = (ObjectId::new(), random_id());
+                let server = crate::database::server::Server { universe_id, server_id: guild, ..Default::default() };
+                server.insert_server().await.unwrap();
+                let state = AppState::new(Arc::new(Fake), std::time::Duration::from_secs(600));
+                let session = |user: u64| Session { user_id: user, guild_id: guild, universe_id: Some(universe_id), access: AccessLevel::Admin, ..test_session(user) };
+                let (admin, player) = (state.sessions.create(session(1)), state.sessions.create(session(2)));
+                let app = crate::activity::http::router(state.clone());
+                // Corps de 190 Mio produit à la demande : on compte ce que le serveur en lit.
+                let streamed = |mib: usize| {
+                    let read = Arc::new(AtomicUsize::new(0));
+                    let r = read.clone();
+                    let chunk = Bytes::from(vec![0u8; 1 << 20]);
+                    let body = Body::from_stream(futures::stream::iter((0..mib).map(move |_| {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, std::io::Error>(chunk.clone())
+                    })));
+                    (body, read)
+                };
+                for uri in ["/api/admin/music/upload/part?offset=0&total=1000", "/api/admin/music/upload?title=T&rights=true"] {
+                    let (body, read) = streamed(190);
+                    let (st, _, b) = call(&app, req("POST", uri, &player, body, false)).await;
+                    assert_eq!((st, json(&b)["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__music_forbidden")), "{uri}");
+                    assert!(read.load(Ordering::SeqCst) <= 1, "{uri}: {} MiB read before the refusal", read.load(Ordering::SeqCst));
+                }
+                // Témoin : l'administrateur envoie une première partie de 1 Mio.
+                let (body, _) = streamed(1);
+                let (st, _, b) = call(&app, req("POST", "/api/admin/music/upload/part?offset=0&total=4194304", &admin, body, false)).await;
+                assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+                assert_eq!(json(&b)["received"], 1 << 20);
+                // Une partie au-delà de 16 Mio est refusée, même pour un administrateur.
+                let (body, read) = streamed(40);
+                let (st, _, _) = call(&app, req("POST", "/api/admin/music/upload/part?offset=0&total=100000000", &admin, body, false)).await;
+                assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+                assert!(read.load(Ordering::SeqCst) <= 18, "stopped at the part limit");
+                crate::database::db_client::get_db_client().await.database(crate::database::db_namespace::VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(crate::database::db_namespace::SERVERS_COLLECTION_NAME).delete_one(mongodb::bson::doc! {"server_id": guild.to_string()}).await.unwrap();
+            });
         }
 
         #[test]

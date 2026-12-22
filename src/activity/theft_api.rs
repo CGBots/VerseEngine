@@ -247,7 +247,7 @@ async fn loot(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Json<LootD
     let universe_id = s.universe()?;
     let lines = service::loot(universe_id, s.user_id, id, now_secs()).await.map_err(|e| theft_error(&e))?;
     let as_trade: Vec<_> = lines.iter().map(|(item_id, amount)| crate::database::trades::TradeLine { item_id: *item_id, amount: *amount }).collect();
-    let views = crate::trade::service::describe(&as_trade).await.map_err(|e| theft_error(&e))?;
+    let views = crate::trade::service::describe(universe_id, &as_trade).await.map_err(|e| theft_error(&e))?;
     Ok(Json(LootDto {
         items: views.into_iter().map(|v| LootItemDto { item_id: v.item_id.to_hex(), name: v.name, amount: v.amount, image_url: v.image_url }).collect(),
     }))

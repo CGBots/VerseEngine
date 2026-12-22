@@ -32,8 +32,12 @@ pub async fn create(
     if !is_admin && !has_player_role {
         return Err("recipe__no_permission".into());
     }
+    if !crate::recipe::service::proposable_recipe_name(&name) {
+        return Err("recipe__invalid_name".into());
+    }
 
     let existing_recipe = Recipe::get_by_name(server.universe_id, &name).await?;
+    let replaces = existing_recipe.is_some();
     let default_content = existing_recipe.map(|r| r.raw_text).unwrap_or_default();
 
     let modal_result = match ctx {
@@ -63,7 +67,7 @@ pub async fn create(
             }
         } else {
             // Pour les joueurs, on envoie aux logs de l'univers
-            submit_recipe_for_approval(ctx, name, delay.unwrap_or(0), modal_data.content, server, into_wiki.unwrap_or(false)).await?;
+            submit_recipe_for_approval(ctx, name, delay.unwrap_or(0), modal_data.content, server, into_wiki.unwrap_or(false), replaces).await?;
         }
     }
 
@@ -81,6 +85,7 @@ async fn submit_recipe_for_approval(
     content: String,
     server: Server,
     into_wiki: bool,
+    replaces: bool,
 ) -> Result<(), Error> {
     use serenity::all::{CreateActionRow, CreateButton, ButtonStyle, CreateEmbed, CreateEmbedFooter, CreateMessage, Color};
     use crate::database::universe::get_servers_from_universe;
@@ -97,7 +102,7 @@ async fn submit_recipe_for_approval(
         ])
     ];
 
-    let embed = CreateEmbed::new()
+    let mut embed = CreateEmbed::new()
         .title(format!("{} : {}", tr_locale!(locale, "recipe__validation_title"), name))
         .description(format!("```\n{}\n```", content))
         .field(tr_locale!(locale, "recipe__delay_field"), delay.to_string(), true)
@@ -105,6 +110,10 @@ async fn submit_recipe_for_approval(
         .field(tr_locale!(locale, "recipe__into_wiki_field"), if into_wiki { "Oui/Yes" } else { "Non/No" }, true)
         .footer(CreateEmbedFooter::new(ctx.author().id.to_string()))
         .color(Color::from_rgb(255, 165, 0)); // Orange pour en attente
+    // Le modérateur doit savoir qu'il remplace une recette existante.
+    if replaces {
+        embed = embed.field(tr_locale!(locale, "recipe__replaces_field"), name.clone(), false);
+    }
 
     let notification_text = tr_locale!(locale, "recipe__submit_notification");
     
@@ -146,6 +155,11 @@ pub async fn approve_recipe(ctx: SerenityContext, component_interaction: Compone
 
     let embed = component_interaction.message.embeds.first().ok_or("recipe__no_embed")?;
     let recipe_name = embed.title.as_ref().and_then(|t| t.split(" : ").last()).ok_or("recipe__invalid_embed")?.to_string();
+    // Proposition d'avant le contrôle du nom : un titre ambigu (« Variante : Lingot ») est refusé
+    // plutôt que de remplacer une autre recette.
+    if !crate::recipe::service::proposable_recipe_name(&recipe_name) || embed.title.as_ref().is_some_and(|t| t.matches(" : ").count() != 1) {
+        return Err("recipe__invalid_name".into());
+    }
     let content = embed.description.as_ref().ok_or("recipe__no_content")?
         .trim_start_matches("```\n").trim_start_matches("```")
         .trim_end_matches("\n```").trim_end_matches("```")

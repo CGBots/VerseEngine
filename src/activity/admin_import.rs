@@ -41,8 +41,10 @@ use crate::universe::setup::setup_sub_command::SetupType;
 pub const MAX_MAP_BYTES: usize = 32 * 1024 * 1024;
 /// Durée de vie d'une carte envoyée et pas encore importée.
 pub const DRAFT_TTL: Duration = Duration::from_secs(3600);
-/// Cartes en attente, tous admins confondus (mémoire bornée).
-pub const MAX_DRAFTS: usize = 16;
+/// Mémoire des cartes en attente, tous admins confondus (estimée, octets). Une carte honnête
+/// pèse quelques Mo : des centaines tiennent. Au-delà, les **plus grosses** partent d'abord
+/// (audit n°3, A5 : quelques comptes ne peuvent plus évincer les cartes des autres).
+pub const MAX_DRAFT_BYTES: usize = 512 * 1024 * 1024;
 /// Serveurs du bot examinés pour la liste des serveurs utilisables.
 pub const MAX_GUILDS_LISTED: usize = 50;
 
@@ -64,6 +66,20 @@ pub struct Draft {
     /// Fichier d'univers (`docs/activity/EXPORT_SPEC.md`) : le monde à recréer avec la carte.
     pub world: Option<Arc<crate::activity::universe_file::UniverseFile>>,
     pub created: Instant,
+    /// Mémoire occupée, estimée (octets) : voir [`MAX_DRAFT_BYTES`].
+    pub bytes: usize,
+}
+
+/// Mémoire d'une carte lue, estimée (octets).
+pub fn map_bytes(m: &AzgaarMap) -> usize {
+    let burgs: usize = m.burgs.iter().map(|b| 80 + b.name.len()).sum();
+    let routes: usize = m.routes.iter().map(|r| 64 + r.points.len() * std::mem::size_of::<crate::activity::map::azgaar::RoutePoint>()).sum();
+    let style = m.style.as_ref().map_or(0, |s| {
+        let pack = s.pack.as_ref().map_or(0, |p| p.points.len() + p.biome.len() + p.state.len() + p.water.len() + p.relief.len());
+        let rivers: usize = s.rivers.iter().map(|r| 32 + r.points.len() * 16).sum();
+        s.surface.len() + s.states.len() + rivers + s.burgs.len() * 160 + pack
+    });
+    burgs + routes + style + m.cells.len() * std::mem::size_of::<(f64, f64, u8)>()
 }
 
 /// Ce que l'aperçu et l'exécution reprennent d'une carte en attente.
@@ -88,14 +104,18 @@ pub struct ImportDrafts {
 }
 
 impl ImportDrafts {
+    /// Garde la carte de `user_id` : une seule par utilisateur (celle d'un autre serveur est
+    /// remplacée). Si la mémoire des cartes dépasse [`MAX_DRAFT_BYTES`], les plus grosses des
+    /// autres partent d'abord.
     pub fn put(&self, guild_id: u64, user_id: u64, draft: Draft) {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
-        map.retain(|_, d| now.duration_since(d.created) < DRAFT_TTL);
-        if map.len() >= MAX_DRAFTS && !map.contains_key(&(guild_id, user_id)) {
-            if let Some(oldest) = map.iter().min_by_key(|(_, d)| d.created).map(|(k, _)| *k) {
-                map.remove(&oldest);
-            }
+        map.retain(|&(_, u), d| u != user_id && now.duration_since(d.created) < DRAFT_TTL);
+        let mut total: usize = map.values().map(|d| d.bytes).sum::<usize>() + draft.bytes;
+        while total > MAX_DRAFT_BYTES {
+            let Some((key, bytes)) = map.iter().max_by_key(|(k, d)| (d.bytes, std::cmp::Reverse(d.created), **k)).map(|(k, d)| (*k, d.bytes)) else { break };
+            map.remove(&key);
+            total -= bytes;
         }
         map.insert((guild_id, user_id), draft);
     }
@@ -251,24 +271,30 @@ struct Suggestion {
     burgs: Vec<u64>,
 }
 
-/// Rattachements proposés (« Créer en plus », I16), d'après les noms.
-async fn suggestions(ctx: &ImportContext, map: &AzgaarMap) -> ApiResult<Vec<Suggestion>> {
-    let mut suggestions = vec![];
-    if let Some(u) = &ctx.universe {
-        let places: Vec<crate::database::places::Place> = crate::database::places::get_places_by_universe_id(u.universe_id).await?.try_collect().await?;
-        let names: Vec<(u64, String)> = places.iter().map(|p| (p.category_id, p.name.clone())).collect();
-        for (place_id, status) in match_places(&names, &map.burgs) {
-            let place_name = names.iter().find(|(id, _)| *id == place_id).map(|(_, n)| n.clone()).unwrap_or_default();
+/// Lieux de l'univers (catégorie, nom), pour les rattachements proposés.
+async fn place_names(ctx: &ImportContext) -> ApiResult<Vec<(u64, String)>> {
+    let Some(u) = &ctx.universe else { return Ok(vec![]) };
+    let places: Vec<crate::database::places::Place> = crate::database::places::get_places_by_universe_id(u.universe_id).await?.try_collect().await?;
+    Ok(places.into_iter().map(|p| (p.category_id, p.name)).collect())
+}
+
+/// Rattachements proposés (« Créer en plus », I16), d'après les noms (`match_places`, calculé
+/// avec la lecture de la carte, hors de l'exécuteur).
+fn suggestions(names: &[(u64, String)], matches: Vec<(u64, MatchStatus)>) -> Vec<Suggestion> {
+    let name_of: HashMap<u64, &str> = names.iter().map(|(id, n)| (*id, n.as_str())).collect();
+    matches
+        .into_iter()
+        .map(|(place_id, status)| {
+            let place_name = name_of.get(&place_id).map(|n| n.to_string()).unwrap_or_default();
             let (status, burgs) = match status {
                 MatchStatus::Exact(b) => ("exact", vec![b]),
                 MatchStatus::Ambiguous(v) => ("ambiguous", v),
                 MatchStatus::Partial(v) => ("partial", v),
                 MatchStatus::None => ("none", vec![]),
             };
-            suggestions.push(Suggestion { place_id, place_name, status, burgs });
-        }
-    }
-    Ok(suggestions)
+            Suggestion { place_id, place_name, status, burgs }
+        })
+        .collect()
 }
 
 async fn upload_map(State(state): State<AppState>, Authed(s): Authed, body: Bytes) -> ApiResult<Json<serde_json::Value>> {
@@ -277,18 +303,19 @@ async fn upload_map(State(state): State<AppState>, Authed(s): Authed, body: Byte
     if body.is_empty() {
         return Err(ApiError::bad_request("activity__azgaar_invalid_json"));
     }
+    let names = place_names(&ctx).await?;
     let source = body.clone();
-    let parsed = tokio::task::spawn_blocking(move || {
+    // Lecture, relief et noms : un calcul lourd, dans la file des imports (audit n°3).
+    let parsed = crate::activity::heavy::run(s.user_id, crate::activity::heavy::READ_BUDGET, move || {
         crate::activity::map::azgaar_file::parse_map_file(&body).map(|f| {
             let terrain = resample_terrain(&f.map, crate::activity::map::azgaar::MAX_TERRAIN_SIDE);
-            (f, terrain)
+            let matches = match_places(&names, &f.map.burgs);
+            (f, terrain, matches, names)
         })
     })
-    .await
-    .map_err(|_| ApiError::internal())?;
-    let (file, terrain) = parsed.map_err(|e| ApiError::bad_request(e.key()))?;
-
-    let suggestions = suggestions(&ctx, &file.map).await?;
+    .await?;
+    let (file, terrain, matches, names) = parsed.map_err(|e| ApiError::bad_request(e.key()))?;
+    let suggestions = suggestions(&names, matches);
 
     let map = &file.map;
     let response = serde_json::json!({
@@ -303,7 +330,8 @@ async fn upload_map(State(state): State<AppState>, Authed(s): Authed, body: Byte
         "suggestions": suggestions,
         "has_universe": ctx.universe.is_some(),
     });
-    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(file.map), explicit_roads: None, source: Some(source), world: None, created: Instant::now() });
+    let bytes = source.len() + map_bytes(&file.map);
+    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(file.map), explicit_roads: None, source: Some(source), world: None, created: Instant::now(), bytes });
     Ok(Json(response))
 }
 
@@ -329,7 +357,7 @@ async fn generate_map(State(state): State<AppState>, Authed(s): Authed, Json(req
         return Err(ApiError::bad_request("activity__generate_bad_count"));
     }
     let seed = req.seed.unwrap_or_else(rand::random::<u32>);
-    let map = tokio::task::spawn_blocking(move || generate(seed as u64, req.count)).await.map_err(|_| ApiError::internal())?;
+    let map = crate::activity::heavy::run(s.user_id, crate::activity::heavy::PLAN_BUDGET, move || generate(seed as u64, req.count)).await?;
     Ok(Json(map))
 }
 
@@ -341,8 +369,13 @@ async fn use_generated(State(state): State<AppState>, Authed(s): Authed, Json(ma
         return Err(ApiError::bad_request("activity__invalid_request"));
     }
     map.validate().map_err(ApiError::bad_request)?;
-    let azgaar = map.to_azgaar();
-    let roads = map.road_candidates();
+    let names = place_names(&ctx).await?;
+    let (azgaar, roads, matches, names) = crate::activity::heavy::run(s.user_id, crate::activity::heavy::PLAN_BUDGET, move || {
+        let azgaar = map.to_azgaar();
+        let matches = match_places(&names, &azgaar.burgs);
+        (azgaar, map.road_candidates(), matches, names)
+    })
+    .await?;
     let response = serde_json::json!({
         "name": serde_json::Value::Null,
         "version": "generated",
@@ -352,11 +385,12 @@ async fn use_generated(State(state): State<AppState>, Authed(s): Authed, Json(ma
         "route_count": roads.len(),
         "burgs": azgaar.burgs.iter().map(|b| BurgDto { id: b.id, name: b.name.clone(), x: b.x, y: b.y, capital: b.capital }).collect::<Vec<_>>(),
         "terrain": serde_json::Value::Null,
-        "suggestions": suggestions(&ctx, &azgaar).await?,
+        "suggestions": suggestions(&names, matches),
         "has_universe": ctx.universe.is_some(),
         "generated": true,
     });
-    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(azgaar), explicit_roads: Some(Arc::new(roads)), source: None, world: None, created: Instant::now() });
+    let bytes = map_bytes(&azgaar) + roads.iter().map(|r| 64 + r.path.len() * 16).sum::<usize>();
+    state.import_drafts.put(s.guild_id, s.user_id, Draft { map: Arc::new(azgaar), explicit_roads: Some(Arc::new(roads)), source: None, world: None, created: Instant::now(), bytes });
     Ok(Json(response))
 }
 
@@ -522,7 +556,7 @@ pub async fn plan_inputs(state: &AppState, s: &Session, ctx: &ImportContext, req
     // nouveau lasso est permis), comparés à la sauvegarde gardée.
     let mut edit = None;
     if let (ImportMode::Edit, Some(uid)) = (options.mode, universe_id) {
-        let e = crate::activity::map_edit::edit_context(uid, &draft).await?;
+        let e = crate::activity::map_edit::edit_context(s.user_id, uid, &draft).await?;
         // Bourgs créés dans Azgaar pour des lieux faits à la main (M16) : rattachés à ces lieux.
         let placed = draft.source.as_ref().map(|b| crate::activity::map::azgaar_file::placed_burgs(b)).unwrap_or_default();
         crate::activity::map_edit::link_placed(&mut existing_places, &placed);
@@ -532,6 +566,48 @@ pub async fn plan_inputs(state: &AppState, s: &Session, ctx: &ImportContext, req
         edit = Some(Arc::new(e));
     }
     Ok(PlanInputs { map, generated: draft.generated(), options, existing_places, existing_roads, world: draft.world.clone(), edit })
+}
+
+/// Serveurs dont le plan supprime ou modifie un lieu ou une route existants, sans doublon. Un
+/// « Remplacer » ou un « Réimporter » efface les lieux de tous les serveurs de l'univers, même
+/// ceux que l'admin n'a pas choisis (U3).
+pub fn touched_guilds(plan: &ImportPlan, places: &[ExistingPlace], roads: &[ExistingRoad]) -> Vec<u64> {
+    use crate::activity::map::import_plan::{PlaceAction, RoadAction};
+    let place_ids = plan.remove_places.iter().copied().chain(plan.places.iter().filter_map(|p| match p.action {
+        PlaceAction::Attach { category_id } => Some(category_id),
+        PlaceAction::Keep { category_id } if p.renamed_from.is_some() => Some(category_id),
+        _ => None,
+    }));
+    let road_ids = plan.remove_roads.iter().copied().chain(plan.roads.iter().filter_map(|r| match r.action {
+        RoadAction::Update { channel_id } => Some(channel_id),
+        _ => None,
+    }));
+    let place_guilds = place_ids.filter_map(|id| places.iter().find(|p| p.category_id == id).map(|p| p.server_id)).collect::<Vec<_>>();
+    let road_guilds = road_ids.filter_map(|id| roads.iter().find(|r| r.channel_id == id).map(|r| r.server_id)).collect::<Vec<_>>();
+    let mut out: Vec<u64> = vec![];
+    for g in place_guilds.into_iter().chain(road_guilds) {
+        if !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// Administrateur exigé sur chaque serveur que le plan touche, en plus des serveurs choisis
+/// (déjà vérifiés par [`check_target`]).
+pub async fn check_touched(state: &AppState, user_id: u64, inputs: &PlanInputs, plan: &ImportPlan) -> ApiResult<()> {
+    for g in touched_guilds(plan, &inputs.existing_places, &inputs.existing_roads) {
+        if inputs.options.servers.iter().any(|s| s.guild_id == g) {
+            continue;
+        }
+        let server = get_server_by_id(g).await?;
+        match access_on(state.discord.as_ref(), g, user_id, server.as_ref()).await? {
+            Some(AccessLevel::Admin) => {}
+            Some(_) => return Err(ApiError::forbidden("activity__import_not_admin_of_server")),
+            None => return Err(ApiError::forbidden("activity__import_not_a_member_of_server")),
+        }
+    }
+    Ok(())
 }
 
 /// Serveurs qui portent déjà des lieux ou des routes de l'univers, dans l'ordre (sans doublon).
@@ -545,11 +621,10 @@ pub fn edit_guilds(places: &[ExistingPlace], roads: &[ExistingRoad]) -> Vec<u64>
     out
 }
 
-pub async fn compute_plan(inputs: &PlanInputs) -> ApiResult<ImportPlan> {
+pub async fn compute_plan(user_id: u64, inputs: &PlanInputs) -> ApiResult<ImportPlan> {
     let (map, options, places, roads) = (inputs.map.clone(), inputs.options.clone(), inputs.existing_places.clone(), inputs.existing_roads.clone());
-    tokio::task::spawn_blocking(move || build_plan(&map, &options, &places, &roads))
-        .await
-        .map_err(|_| ApiError::internal())?
+    crate::activity::heavy::run(user_id, crate::activity::heavy::PLAN_BUDGET, move || build_plan(&map, &options, &places, &roads))
+        .await?
         .map_err(|e| ApiError::bad_request(e.key()))
 }
 
@@ -557,7 +632,8 @@ async fn plan(State(state): State<AppState>, Authed(s): Authed, Json(req): Json<
     check_write(&state, &s)?;
     let ctx = require_importer(&state, &s).await?;
     let inputs = plan_inputs(&state, &s, &ctx, &req).await?;
-    let plan = compute_plan(&inputs).await?;
+    let plan = compute_plan(s.user_id, &inputs).await?;
+    check_touched(&state, s.user_id, &inputs, &plan).await?;
     // Ce que la suppression toucherait : joueurs à déplacer, objets posés (I15, Q2).
     let removal = match (&ctx.universe, crate::activity::import_exec::removes_something(&plan)) {
         (Some(u), true) => Some(crate::activity::import_removal::load_removal(u.universe_id, req.mode, &plan).await?.info),
@@ -667,6 +743,19 @@ mod tests {
         assert_eq!(edit_guilds(&[place(1, 7), place(2, 9), place(3, 7)], &[road(5, 9), road(6, 11)]), vec![7, 9, 11]);
     }
 
+    /// Un « Remplacer » qui efface un lieu d'un serveur non choisi exige d'en être admin (U3).
+    #[test]
+    fn the_servers_of_removed_places_and_roads_are_checked() {
+        let place = |c: u64, g: u64| ExistingPlace { category_id: c, name: String::new(), server_id: g, burg_id: None };
+        let road = |c: u64, g: u64| ExistingRoad { channel_id: c, place_a: 1, place_b: 2, distance: 1, secret: false, server_id: g };
+        let plan = ImportPlan { places: vec![], roads: vec![], remove_places: vec![1, 3], remove_roads: vec![6], servers: vec![], cut_roads: 0, isolated: vec![] };
+        let places = [place(1, 7), place(2, 9), place(3, 7)];
+        let roads = [road(5, 9), road(6, 11)];
+        assert_eq!(touched_guilds(&plan, &places, &roads), vec![7, 11], "server 9 keeps everything");
+        let nothing = ImportPlan { remove_places: vec![], remove_roads: vec![], ..plan };
+        assert!(touched_guilds(&nothing, &places, &roads).is_empty());
+    }
+
     #[test]
     fn the_current_server_comes_first_once() {
         let r = request(r#"{"mode":"replace","servers":["5","1","5"]}"#).unwrap();
@@ -676,18 +765,37 @@ mod tests {
     #[test]
     fn drafts_expire_and_are_bounded() {
         let d = ImportDrafts::default();
-        let map = || Draft { map: Arc::new(crate::activity::map::azgaar::parse(r#"{"pack":{"burgs":[{},{"i":1,"name":"A","x":1,"y":1}]}}"#).unwrap()), explicit_roads: None, source: None, world: None, created: Instant::now() };
-        for i in 0..(MAX_DRAFTS as u64 + 3) {
-            d.put(1, i, map());
-        }
-        assert_eq!(d.inner.lock().unwrap().len(), MAX_DRAFTS);
-        assert!(d.get(1, MAX_DRAFTS as u64 + 2).is_some(), "the newest is kept");
-        let mut old = map();
+        let map = |bytes: usize| Draft { map: Arc::new(crate::activity::map::azgaar::parse(r#"{"pack":{"burgs":[{},{"i":1,"name":"A","x":1,"y":1}]}}"#).unwrap()), explicit_roads: None, source: None, world: None, created: Instant::now(), bytes };
+        let mut old = map(10);
         old.created = Instant::now() - DRAFT_TTL - Duration::from_secs(1);
         d.put(2, 2, old);
         assert!(d.get(2, 2).is_none(), "an expired draft is not returned");
-        d.remove(1, MAX_DRAFTS as u64 + 2);
-        assert!(d.get(1, MAX_DRAFTS as u64 + 2).is_none());
+        d.put(1, 7, map(10));
+        d.remove(1, 7);
+        assert!(d.get(1, 7).is_none());
+    }
+
+    /// Audit n°3 (activite A5) : des comptes qui envoient de grosses cartes n'évincent pas les
+    /// petites cartes des autres ; un compte n'a qu'une carte en attente.
+    #[test]
+    fn big_drafts_go_first_and_one_draft_per_user() {
+        let d = ImportDrafts::default();
+        let map = |bytes: usize| Draft { map: Arc::new(crate::activity::map::azgaar::parse(r#"{"pack":{"burgs":[{},{"i":1,"name":"A","x":1,"y":1}]}}"#).unwrap()), explicit_roads: None, source: None, world: None, created: Instant::now(), bytes };
+        // Cent créateurs honnêtes, 1 Mo chacun.
+        for u in 0..100u64 {
+            d.put(1000 + u, u, map(1 << 20));
+        }
+        // Des comptes de l'attaquant envoient chacun 32 Mo, bien plus que la place restante.
+        for a in 0..40u64 {
+            d.put(5000 + a, 10_000 + a, map(32 << 20));
+        }
+        assert!((0..100u64).all(|u| d.get(1000 + u, u).is_some()), "honest drafts are kept");
+        let total: usize = d.inner.lock().unwrap().values().map(|x| x.bytes).sum();
+        assert!(total <= MAX_DRAFT_BYTES);
+        assert!(d.get(5039, 10_039).is_some(), "the newest draft is kept");
+        // Une seule carte par compte : celle d'un autre serveur est remplacée.
+        d.put(1, 3, map(10));
+        assert!(d.get(1003, 3).is_none() && d.get(1, 3).is_some());
     }
 
     /// Réponses `map` et `plan` calculées sur une vraie carte (`AZGAAR_MAP_FILE`), écrites dans

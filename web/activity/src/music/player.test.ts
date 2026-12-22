@@ -105,6 +105,30 @@ describe('MusicPlayer', () => {
     expect(revoked).toContain('blob:a');
   });
 
+  it('does not cut to the new music when the same place is sent again during the fade-out', async () => {
+    const { audio, player } = setup();
+    player.setPlaylist({ spot: 'place:1', tracks: [{ id: 'a', title: 'A', kind: 'file' as const }] });
+    await flush();
+    vi.advanceTimersByTime(FADE_MS);
+    const road = { spot: 'road:9', tracks: [{ id: 'r', title: 'Route', kind: 'file' as const }, { id: 's', title: 'Route 2', kind: 'file' as const }] };
+    player.setPlaylist(road);
+    vi.advanceTimersByTime(FADE_MS / 4);
+    // Départ en voyage : l'activité redemande la musique, même route.
+    player.setPlaylist(road);
+    await flush();
+    expect(audio.src).toBe('blob:a');
+    // La fin du morceau pendant le fondu n'avance pas non plus vers la nouvelle musique.
+    audio.emit('ended');
+    await flush();
+    expect(audio.src).toBe('blob:a');
+    vi.advanceTimersByTime(FADE_MS);
+    await flush();
+    expect(['blob:r', 'blob:s']).toContain(audio.src);
+    expect(audio.volume).toBe(0);
+    vi.advanceTimersByTime(FADE_MS);
+    expect(audio.volume).toBe(1);
+  });
+
   it('goes silent where there is no music', async () => {
     const { audio, player, states } = setup();
     player.setPlaylist({ spot: 'place:1', tracks: [{ id: 'a', title: 'A', kind: 'file' as const }] });

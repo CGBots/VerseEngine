@@ -114,6 +114,10 @@ pub async fn erase_again(universe_id: ObjectId, user_id: u64) -> Result<(), Erro
     for name in player_collections() {
         db.collection::<Document>(name).delete_many(mine.clone()).await?;
     }
+    // Craft et fouille en cours au moment de la sauvegarde.
+    for name in [CRAFTS_COLLECTION_NAME, LOOTS_COLLECTION_NAME] {
+        db.collection::<Document>(name).delete_many(mine.clone()).await?;
+    }
     db.collection::<Document>(TRADES_COLLECTION_NAME).delete_many(doc! {"universe_id": universe_id, "participants": user_id.to_string(), "active": false}).await?;
     Ok(())
 }

@@ -58,6 +58,7 @@ pub async fn execute_recipe_modal(
     ctx.has_sent_initial_response.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let response = serenity::collector::ModalInteractionCollector::new(ctx.serenity_context)
+        .author_id(ctx.interaction.user.id)
         .filter(move |m| m.data.custom_id == custom_id)
         .timeout(std::time::Duration::from_secs(600))
         .await;

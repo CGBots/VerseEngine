@@ -14,10 +14,13 @@
 use std::collections::HashMap;
 
 use mongodb::bson::oid::ObjectId;
+use mongodb::bson::{doc, Document};
 use mongodb::ClientSession;
 use serenity::all::ChannelType;
 
-use crate::database::areas::{get_area_by_channel_id, Area};
+use crate::database::areas::Area;
+use crate::database::db_client::get_db_client;
+use crate::database::db_namespace::{AREAS_COLLECTION_NAME, PLACES_COLLECTION_NAME, ROADS_COLLECTION_NAME, VERSEENGINE_DB_NAME};
 use crate::database::modifiers::{Modifier, ModifierLevel};
 use crate::database::places::Place;
 use crate::database::road::Road;
@@ -68,6 +71,15 @@ pub async fn salons_of(place: &Place) -> Result<Vec<Salon>, Error> {
     Ok(list.into_iter().map(|c| Salon { id: c.id.get(), name: c.name.clone() }).collect())
 }
 
+/// Ce qui reçoit un effet.
+#[derive(Clone, Copy)]
+enum Holder {
+    Road(ObjectId),
+    Place(ObjectId),
+    /// Salon : sa zone est créée au premier effet.
+    Salon(u64),
+}
+
 /// Position du joueur et effets en attente d'écriture (route, lieux, salons).
 pub struct Position {
     pub universe_id: ObjectId,
@@ -79,9 +91,8 @@ pub struct Position {
     /// Lieux chargés (celui du joueur, ceux visés à distance), par catégorie.
     places: HashMap<u64, Place>,
     salons: HashMap<u64, Vec<Salon>>,
-    areas: HashMap<u64, Area>,
-    road_touched: bool,
-    places_touched: Vec<u64>,
+    /// Effets à ajouter, écrits par [`Position::save`].
+    pending: Vec<(Holder, Modifier)>,
 }
 
 /// Nom de lieu comparé sans majuscules ni espaces en trop.
@@ -105,7 +116,7 @@ impl Position {
                 }
             }
         }
-        Ok(Self { universe_id, user_id, spot, road, here, places, salons: HashMap::new(), areas: HashMap::new(), road_touched: false, places_touched: vec![] })
+        Ok(Self { universe_id, user_id, spot, road, here, places, salons: HashMap::new(), pending: vec![] })
     }
 
     /// Lieu où se trouve le joueur.
@@ -175,12 +186,9 @@ impl Position {
     }
 
     fn push_place(&mut self, category: u64, mut m: Modifier) -> bool {
-        let Some(p) = self.places.get_mut(&category) else { return false };
+        let Some(id) = self.places.get(&category).map(|p| p._id) else { return false };
         m.level = ModifierLevel::Place;
-        p.modifiers.push(m);
-        if !self.places_touched.contains(&category) {
-            self.places_touched.push(category);
-        }
+        self.pending.push((Holder::Place(id), m));
         true
     }
 
@@ -191,10 +199,9 @@ impl Position {
         // En voyage, `lieu`, `local` et `salon` (sans lieu précis) désignent la route.
         let generic = matches!(level, ModifierLevel::Place | ModifierLevel::Area | ModifierLevel::Salon { place: None, .. });
         if generic {
-            if let Some(r) = self.road.as_mut() {
+            if let Some(r) = &self.road {
                 m.level = ModifierLevel::Place;
-                r.modifiers.push(m);
-                self.road_touched = true;
+                self.pending.push((Holder::Road(r._id), m));
                 return Ok(true);
             }
         }
@@ -219,31 +226,30 @@ impl Position {
         };
         let Some(channel) = channel else { return Ok(false) };
         m.level = ModifierLevel::Area;
-        if !self.areas.contains_key(&channel) {
-            let area = match get_area_by_channel_id(self.universe_id, channel).await? {
-                Some(a) => a,
-                None => Area::new(self.universe_id, channel).await,
-            };
-            self.areas.insert(channel, area);
-        }
-        if let Some(a) = self.areas.get_mut(&channel) {
-            a.modifiers.push(m);
-        }
+        self.pending.push((Holder::Salon(channel), m));
         Ok(true)
     }
 
-    /// Écrit ce que `push` a modifié, dans la transaction de l'appelant.
+    /// Ajoute les effets de `push`, dans la transaction de l'appelant : rien d'autre du lieu, du
+    /// salon ou de la route n'est réécrit (audit n°5, E11).
     pub async fn save(&self, session: &mut ClientSession) -> Result<(), Error> {
-        if let (true, Some(r)) = (self.road_touched, &self.road) {
-            r.clone().update_with_optional_session(Some(&mut *session)).await?;
-        }
-        for c in &self.places_touched {
-            if let Some(p) = self.places.get(c) {
-                p.update_with_optional_session(Some(&mut *session)).await?;
+        let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+        for (holder, m) in &self.pending {
+            let push = doc! {"modifiers": mongodb::bson::to_bson(m)?};
+            match *holder {
+                Holder::Road(id) => {
+                    db.collection::<Document>(ROADS_COLLECTION_NAME).update_one(doc! {"_id": id}, doc! {"$push": push}).session(&mut *session).await?;
+                }
+                Holder::Place(id) => {
+                    db.collection::<Document>(PLACES_COLLECTION_NAME).update_one(doc! {"_id": id}, doc! {"$push": push}).session(&mut *session).await?;
+                }
+                Holder::Salon(channel) => {
+                    let mut area = mongodb::bson::to_document(&Area::new(self.universe_id, channel).await)?;
+                    area.remove("modifiers");
+                    let key = doc! {"universe_id": area.remove("universe_id"), "channel_id": area.remove("channel_id")};
+                    db.collection::<Document>(AREAS_COLLECTION_NAME).update_one(key, doc! {"$push": push, "$setOnInsert": area}).upsert(true).session(&mut *session).await?;
+                }
             }
-        }
-        for a in self.areas.values() {
-            a.update_with_session(session).await?;
         }
         Ok(())
     }

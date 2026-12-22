@@ -27,6 +27,15 @@ pub struct VectorSource {
     pub points: Vec<(f64, f64)>,
     pub pack: PackCells,
     pub relief: Vec<ReliefIcon>,
+    /// Contours de toute la carte, tracés une fois par version (audit n°3, M4).
+    full: OnceLock<VectorDto>,
+}
+
+impl VectorSource {
+    /// Contours de toutes les cellules : tracés au premier appel, puis repris de la mémoire.
+    pub fn full_dto(&self) -> VectorDto {
+        self.full.get_or_init(|| vector_dto(self, |_| true)).clone()
+    }
 }
 
 impl std::fmt::Debug for VectorSource {
@@ -35,7 +44,11 @@ impl std::fmt::Debug for VectorSource {
     }
 }
 
-type Cache = Mutex<HashMap<(ObjectId, u64), Arc<VectorSource>>>;
+/// Cartes calculées ; `None` : contours trop longs à calculer, la carte s'affiche sans eux.
+type Cache = Mutex<HashMap<(ObjectId, u64), Option<Arc<VectorSource>>>>;
+
+/// Temps accordé aux contours d'une carte (une carte honnête en demande une fraction de seconde).
+const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
@@ -49,12 +62,14 @@ pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc
     }
     let key = (map_id, updated_at);
     if let Some(s) = cache().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return Some(s.clone());
+        return s.clone();
     }
     let points = pack.points();
-    let d = triangulate(&points);
-    let cells = voronoi_cells(&points, &d, pack.real as usize);
-    let src = Arc::new(VectorSource { cells, points, relief: relief::decode(&pack.relief), pack: pack.clone() });
+    let cells = crate::activity::heavy::with_budget(SOURCE_BUDGET, || voronoi_cells(&points, &triangulate(&points), pack.real as usize));
+    if cells.is_err() {
+        tracing::warn!(%map_id, cells = pack.real, "carte : contours trop longs à calculer, affichée sans eux");
+    }
+    let src = cells.ok().map(|cells| Arc::new(VectorSource { cells, points, relief: relief::decode(&pack.relief), pack: pack.clone(), full: OnceLock::new() }));
     let mut map = cache().lock().unwrap_or_else(|p| p.into_inner());
     // Une autre version de la même carte ne sert plus.
     map.retain(|k, _| k.0 != map_id);
@@ -64,7 +79,7 @@ pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc
         }
     }
     map.insert(key, src.clone());
-    Some(src)
+    src
 }
 
 /// Contours envoyés au client (chemins SVG, coordonnées de la carte).

@@ -77,6 +77,12 @@ pub async fn cooldowns_of(universe_id: ObjectId, user_id: u64) -> mongodb::error
     cooldowns().await.find(doc! {"universe_id": universe_id, "user_id": user_id.to_string()}).await?.try_collect().await
 }
 
+/// Comme [`cooldown_until`], dans une transaction : deux usages simultanés écrivent la même recharge,
+/// un seul aboutit.
+pub async fn cooldown_until_with_session(session: &mut ClientSession, universe_id: ObjectId, user_id: u64, item_id: ObjectId) -> mongodb::error::Result<Option<u64>> {
+    Ok(cooldowns().await.find_one(doc! {"universe_id": universe_id, "user_id": user_id.to_string(), "item_id": item_id}).session(session).await?.map(|c| c.until))
+}
+
 pub async fn set_cooldown_with_session(session: &mut ClientSession, universe_id: ObjectId, user_id: u64, item_id: ObjectId, until: u64) -> mongodb::error::Result<()> {
     cooldowns()
         .await

@@ -124,10 +124,14 @@ pub async fn ensure_group_can_travel(universe_id: ObjectId, actor: u64, members:
 const STRIPES: usize = 64;
 static LOCKS: Lazy<Vec<tokio::sync::Mutex<()>>> = Lazy::new(|| (0..STRIPES).map(|_| tokio::sync::Mutex::new(())).collect());
 
+/// Mélange les 12 octets de l'univers et le joueur (FNV-1a). Les octets 4 à 8 d'un identifiant
+/// sont fixes pour un processus : seuls, ils mettraient trop de joueurs dans la même case.
 fn stripe(universe_id: ObjectId, user_id: u64) -> usize {
-    let bytes = universe_id.bytes();
-    let u = u64::from_le_bytes(bytes[4..12].try_into().unwrap_or_default());
-    ((u ^ user_id.rotate_left(17)) % STRIPES as u64) as usize
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for b in universe_id.bytes().into_iter().chain(user_id.to_le_bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    (h % STRIPES as u64) as usize
 }
 
 /// Sérialise les débuts d'action d'un même joueur dans ce processus : sans lui, un craft lancé
@@ -253,6 +257,13 @@ mod tests {
             drop(guards);
             assert!(LOCKS[stripe(u, a)].try_lock().is_ok());
         }
+    }
+
+    /// Audit n°3 : des joueurs voisins d'univers du même processus se répartissent sur les cases.
+    #[test]
+    fn players_spread_over_the_locks() {
+        let used: std::collections::HashSet<usize> = (0..256u64).map(|i| stripe(ObjectId::new(), 1_000_000_000_000_000 + (i << 22))).collect();
+        assert!(used.len() > 48, "{} cases", used.len());
     }
 
     #[test]

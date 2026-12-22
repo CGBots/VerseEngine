@@ -119,7 +119,11 @@ pub async fn travel_from_handler(ctx: serenity::Context, interaction: ComponentI
 
     let locale = interaction.locale.as_str();
     let actor = Actor { user_id: interaction.user.id.get(), fallback_name: &interaction.user.name, locale };
-    let result = service::start(&ctx.http, guild_id, actor, dest_id, Announce::In(interaction.channel_id)).await;
+    // Comme `/travel start` : depuis le salon de sa position.
+    let result = match crate::travel::utils::validate_channel_in(&ctx, guild_id, interaction.channel_id, actor.user_id).await {
+        Ok(()) => service::start(&ctx.http, guild_id, actor, dest_id, Announce::In(interaction.channel_id)).await,
+        Err(e) => Err(e),
+    };
 
     let content = match &result {
         Ok(key) => crate::tr_locale!(locale, key),

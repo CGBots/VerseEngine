@@ -26,7 +26,7 @@ async fn post(http: &Http, trade: &Trade, users: &[u64], text: &str) {
     let mentions: Vec<String> = users.iter().map(|u| format!("<@{u}>")).collect();
     if let Some((channel, _)) = place_channel(http, trade).await {
         let content = format!("{} {text}", mentions.join(" "));
-        match channel.send_message(http, CreateMessage::new().content(content)).await {
+        match channel.send_message(http, CreateMessage::new().allowed_mentions(crate::utility::people_only()).content(content)).await {
             Ok(_) => return,
             Err(e) => eprintln!("[trade] cannot send the notice in {channel}: {e:?}"),
         }
@@ -34,7 +34,7 @@ async fn post(http: &Http, trade: &Trade, users: &[u64], text: &str) {
     // Les joueurs qui ont l'activité ouverte y voient l'échange : pas de message privé.
     for user in users.iter().filter(|u| !crate::activity::online::is_online(trade.universe_id, **u)) {
         let sent = match UserId::new(*user).create_dm_channel(http).await {
-            Ok(dm) => dm.id.send_message(http, CreateMessage::new().content(text)).await.map(|_| ()),
+            Ok(dm) => dm.id.send_message(http, CreateMessage::new().allowed_mentions(crate::utility::people_only()).content(text)).await.map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = sent {

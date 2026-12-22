@@ -177,15 +177,16 @@ pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, admin: u64
     };
 
     // Base : le joueur et, s'il a quitté un groupe, le reste du groupe, dans une transaction.
-    let mut groups = vec![&plan.moved];
-    groups.extend(plan.rest.as_ref());
+    // Le reste d'abord : un joueur n'est jamais dans deux groupes (index unique).
+    let mut groups: Vec<&TravelGroup> = plan.rest.iter().collect();
+    groups.push(&plan.moved);
     write_groups(&groups).await?;
     // Navette : le groupe téléporté (ou le joueur seul) n'est plus à bord.
     crate::shuttle::service::forget_group(universe_id, plan.moved._id).await;
 
     // File des voyages : le groupe quitte la file ; s'il reste des voyageurs, ils y reviennent.
     if plan.was_moving {
-        remove_move(user_id).await;
+        remove_move(universe_id, user_id).await;
         if let Some(rest) = plan.rest.filter(|r| r.is_in_move) {
             add_move(rest).await;
         }
@@ -297,7 +298,7 @@ async fn announce(http: &Http, universe_id: ObjectId, members: &[u64], dest: &Pl
         });
     }
     let msg = crate::tr_locale!(locale.as_str(), "teleport__arrived", users: names.join(", "), count: names.len() as i64);
-    if let Err(e) = ChannelId::new(channel).send_message(http, CreateMessage::new().content(msg)).await {
+    if let Err(e) = ChannelId::new(channel).send_message(http, CreateMessage::new().allowed_mentions(crate::utility::people_only()).content(msg)).await {
         eprintln!("[teleport] cannot announce in {channel}: {e:?}");
     }
 }

@@ -64,6 +64,27 @@ DISCORD_CLIENT_SECRET=...         # portail → OAuth2 → Client Secret
 docker compose up -d --build
 ```
 
+### Compte MongoDB du bot
+
+Sans autre réglage, le bot se connecte avec le compte root de MongoDB. Pour lui donner un compte limité à sa base :
+
+1. Base neuve : renseignez `MONGO_ROOT_USER` et `MONGO_ROOT_PASSWORD` dans `.env` avant le premier démarrage. Base existante : son compte root ne change pas, mettez dans `MONGO_ROOT_*` les valeurs actuelles de `MONGODB_*`.
+2. Démarrez MongoDB seul : `docker compose up -d --wait mongo`.
+3. Créez le compte. `mongosh` demande les deux mots de passe, rien ne reste dans l'historique :
+
+   ```bash
+   docker compose exec mongo mongosh -u VOTRE_COMPTE_ROOT --authenticationDatabase admin
+   ```
+
+   ```js
+   db.getSiblingDB("admin").createUser({ user: "verseengine", pwd: passwordPrompt(), roles: [
+     { role: "readWrite", db: "VerseEngine" }, { role: "dbAdmin", db: "VerseEngine" }, { role: "backup", db: "admin" } ] })
+   ```
+
+4. Mettez ce compte dans `MONGODB_USER` et `MONGODB_PASSWORD`, puis `docker compose up -d`.
+
+Le rôle `backup` sert aux sauvegardes à chaud (§ 8). Une restauration se fait avec le compte root.
+
 ## 4. Reverse proxy Caddy
 
 Caddy obtient et renouvelle seul le certificat HTTPS, et redirige HTTP vers HTTPS. Il relaie les WebSockets sans configuration particulière : `reverse_proxy` gère la mise à niveau HTTP et le tunnel bidirectionnel.

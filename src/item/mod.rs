@@ -10,6 +10,8 @@ pub mod delete_subcommand;
 pub mod protect_subcommand;
 pub mod service;
 pub mod spot;
+#[cfg(test)]
+pub(crate) mod eco_test_support;
 
 use crate::item::create_item_subcommand::create;
 use crate::item::lookup_subcommand::lookup_subcommand;
@@ -72,6 +74,7 @@ pub async fn execute_item_effect_modal(
     ctx.has_sent_initial_response.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let response = serenity::collector::ModalInteractionCollector::new(ctx.serenity_context)
+        .author_id(ctx.interaction.user.id)
         .filter(move |m| m.data.custom_id == custom_id)
         .timeout(std::time::Duration::from_secs(600))
         .await;

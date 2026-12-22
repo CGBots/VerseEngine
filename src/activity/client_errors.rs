@@ -25,9 +25,11 @@ pub struct ClientError {
     component_stack: Option<String>,
 }
 
-/// Texte tronqué, sans caractères de contrôle autres que les retours à la ligne.
+/// Texte tronqué, sur une seule ligne : les retours à la ligne deviennent `\n` (une pile reste
+/// lisible, et le client ne peut pas fabriquer de fausses lignes dans le journal), les autres
+/// caractères de contrôle sont retirés.
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| *c == '\n' || !c.is_control()).take(MAX_TEXT).collect()
+    s.chars().filter(|c| *c == '\n' || !c.is_control()).take(MAX_TEXT).collect::<String>().replace('\n', "\\n")
 }
 
 async fn report(State(state): State<AppState>, Authed(s): Authed, body: Result<Json<ClientError>, axum::extract::rejection::JsonRejection>) -> ApiResult<Json<serde_json::Value>> {
@@ -53,7 +55,8 @@ mod tests {
 
     #[test]
     fn texts_are_bounded_and_printable() {
-        assert_eq!(clean("a\u{7}b\nc"), "ab\nc");
+        assert_eq!(clean("a\u{7}b\nc"), "ab\\nc", "one line in the log");
+        assert_eq!(clean("x\r\nINFO faux"), "x\\nINFO faux", "no forged log line");
         assert_eq!(clean(&"x".repeat(MAX_TEXT + 10)).len(), MAX_TEXT);
     }
 }

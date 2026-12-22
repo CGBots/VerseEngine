@@ -17,8 +17,22 @@ use mongodb::bson::oid::ObjectId;
 use crate::activity::map::azgaar::AzgaarError;
 use crate::database::map_sources;
 
-/// Une modification de la sauvegarde à la fois (lecture, modification, remplacement).
-static PATCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Une modification de la sauvegarde à la fois **par univers** (lecture, modification,
+/// remplacement) : la grosse sauvegarde d'un univers ne retarde plus celles des autres (audit
+/// n°3, M7). Les verrous libres sont retirés au passage.
+static PATCHING: std::sync::Mutex<Vec<(ObjectId, std::sync::Arc<tokio::sync::Mutex<()>>)>> = std::sync::Mutex::new(Vec::new());
+
+fn universe_lock(universe_id: ObjectId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = PATCHING.lock().unwrap_or_else(|p| p.into_inner());
+    // Personne d'autre ne tient un verrou dont seule la liste garde une copie.
+    locks.retain(|(_, l)| std::sync::Arc::strong_count(l) > 1);
+    if let Some((_, l)) = locks.iter().find(|(id, _)| *id == universe_id) {
+        return l.clone();
+    }
+    let l = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.push((universe_id, l.clone()));
+    l
+}
 
 /// Bourg → nom actuel du lieu rattaché.
 async fn linked_names(universe_id: ObjectId) -> mongodb::error::Result<HashMap<u64, String>> {
@@ -30,7 +44,8 @@ async fn linked_names(universe_id: ObjectId) -> mongodb::error::Result<HashMap<u
 
 /// Applique `change` à la dernière sauvegarde gardée et la remplace si elle a changé.
 async fn patch_latest(universe_id: ObjectId, what: &'static str, change: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>, AzgaarError> + Send + 'static) {
-    let _guard = PATCHING.lock().await;
+    let lock = universe_lock(universe_id);
+    let _guard = lock.lock().await;
     let result: Result<bool, String> = async {
         let Some(latest) = map_sources::list(universe_id).await.map_err(|e| e.to_string())?.into_iter().next() else { return Ok(false) };
         let bytes = map_sources::read(latest.file_id).await.map_err(|e| e.to_string())?;
@@ -83,4 +98,19 @@ pub async fn with_current_names(universe_id: ObjectId, bytes: Vec<u8>) -> Vec<u8
     })
     .await
     .unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit n°3 (carte M7) : le verrou d'un univers ne bloque pas un autre univers.
+    #[tokio::test]
+    async fn each_universe_has_its_own_lock() {
+        let (a, b) = (ObjectId::new(), ObjectId::new());
+        let la = universe_lock(a);
+        let _held = la.lock().await;
+        assert!(universe_lock(b).try_lock().is_ok(), "another universe is free");
+        assert!(universe_lock(a).try_lock().is_err(), "the same universe waits");
+    }
 }
