@@ -715,6 +715,28 @@ fn map_permits() -> &'static Arc<tokio::sync::Semaphore> {
     S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).max(2))))
 }
 
+/// Premier calcul des contours d'une carte : une file à part. Des cartes piégées, longues à calculer,
+/// n'y retardent que d'autres premiers calculs, jamais les cartes déjà prêtes (audit n°5, C1).
+fn contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get() / 4).max(1))))
+}
+
+/// Prépare les contours de `map` s'ils ne le sont pas encore, puis rend la carte.
+async fn with_contours(universe_id: mongodb::bson::oid::ObjectId, map: crate::database::universe_maps::UniverseMap) -> ApiResult<crate::database::universe_maps::UniverseMap> {
+    use crate::activity::map::vector;
+    if map.style.as_ref().is_none_or(|s| s.pack.is_none()) || vector::is_ready(map.id, map.updated_at) {
+        return Ok(map);
+    }
+    work_in(contour_permits(), universe_id, move || {
+        if let Some(pack) = map.style.as_ref().and_then(|s| s.pack.as_ref()) {
+            vector::source(map.id, map.updated_at, pack);
+        }
+        map
+    })
+    .await
+}
+
 /// Un seul calcul de carte à la fois par univers.
 fn universe_map_lock(universe_id: mongodb::bson::oid::ObjectId) -> Arc<tokio::sync::Mutex<()>> {
     static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<mongodb::bson::oid::ObjectId, Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
@@ -729,9 +751,13 @@ fn universe_map_lock(universe_id: mongodb::bson::oid::ObjectId) -> Arc<tokio::sy
 /// sous deux plafonds : un calcul à la fois par univers, et au plus la moitié des cœurs pour tous.
 /// Un univers ne peut donc pas occuper tous les fils, ni ceux de l'exécuteur (audit n°3, M1).
 pub(crate) async fn map_work<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    work_in(map_permits(), universe_id, f).await
+}
+
+async fn work_in<T: Send + 'static>(places: &Arc<tokio::sync::Semaphore>, universe_id: mongodb::bson::oid::ObjectId, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
     let lock = universe_map_lock(universe_id);
     let universe = lock.lock_owned().await;
-    let permit = map_permits().clone().acquire_owned().await.map_err(|_| ApiError::internal())?;
+    let permit = places.clone().acquire_owned().await.map_err(|_| ApiError::internal())?;
     // Places gardées jusqu'à la fin du calcul, même si le joueur est parti (audit n°5, C1).
     tokio::task::spawn_blocking(move || {
         let _places = (universe, permit);
@@ -764,6 +790,7 @@ pub(crate) async fn map(Authed(s): Authed, axum::extract::Query(q): axum::extrac
             computed
         }
     };
+    let universe_map = with_contours(universe_id, universe_map).await?;
 
     // Spectateur : toute la carte, sauf les routes secrètes ; pas de brouillard.
     if spectator_view(&s, &q).await? {
@@ -2126,6 +2153,22 @@ mod tests {
         let t = std::time::Instant::now();
         map_work(busy, || ()).await.unwrap();
         assert!(t.elapsed() >= Duration::from_millis(1000), "queued behind its own universe");
+        for h in slow {
+            h.await.unwrap().unwrap();
+        }
+    }
+
+    /// Audit n°5, C1 : des premiers calculs de contours interminables n'occupent pas les places des
+    /// cartes déjà prêtes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_contours_do_not_hold_ready_maps() {
+        let slow: Vec<_> = (0..12)
+            .map(|_| tokio::spawn(work_in(contour_permits(), mongodb::bson::oid::ObjectId::new(), || std::thread::sleep(Duration::from_millis(500)))))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        map_work(mongodb::bson::oid::ObjectId::new(), || ()).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(400), "a ready map waited {:?}", t.elapsed());
         for h in slow {
             h.await.unwrap().unwrap();
         }

@@ -48,7 +48,12 @@ impl std::fmt::Debug for VectorSource {
 type Cache = Mutex<HashMap<(ObjectId, u64), Option<Arc<VectorSource>>>>;
 
 /// Temps accordé aux contours d'une carte (une carte honnête en demande une fraction de seconde).
-const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Les contours de cette version de la carte sont-ils déjà calculés (ou abandonnés) ?
+pub fn is_ready(map_id: ObjectId, updated_at: u64) -> bool {
+    cache().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&(map_id, updated_at))
+}
 
 fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
