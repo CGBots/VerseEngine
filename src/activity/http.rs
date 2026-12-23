@@ -211,6 +211,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::activity::property_api::routes())
         .merge(crate::activity::stats_api::routes())
         .merge(crate::activity::client_errors::routes())
+        // Droits d'administration vérifiés avant de lire le corps (audit n°10, H1).
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::activity::admin_gate::gate))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(finish_writes))
         // Grands envois : droits vérifiés avant la lecture du corps (audit n°3, A3).
@@ -284,7 +286,7 @@ pub fn valid_instance_id(id: &str) -> bool {
 
 pub struct Authed(pub Session);
 
-fn bearer(parts: &Parts) -> Option<&str> {
+pub(crate) fn bearer(parts: &Parts) -> Option<&str> {
     parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
 
