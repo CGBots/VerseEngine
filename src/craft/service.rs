@@ -104,31 +104,34 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, recipe: Recipe
     // Construit une seule fois : la base et la file en mémoire partagent le même horaire.
     let player_craft = new_player_craft(universe_id, user_id, server.server_id, recipe_id, recipe.delay, quantity, recipe.ingredients.clone(), now_secs());
 
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
-    let result: Result<(), Error> = async {
-        for (qty, item_id) in &needed {
-            let removed = Inventory::remove_item_from_holder_with_session(&mut session, universe_id, character._id, HolderType::Character, *item_id, *qty).await?;
-            if !removed {
-                return Err("recipe__error_during_consumption".into());
+    crate::database::db_client::retrying(|| async {
+        let db_client = crate::database::db_client::get_db_client().await;
+        let mut session = db_client.start_session().await?;
+        session.start_transaction().await?;
+        let result: Result<(), Error> = async {
+            for (qty, item_id) in &needed {
+                let removed = Inventory::remove_item_from_holder_with_session(&mut session, universe_id, character._id, HolderType::Character, *item_id, *qty).await?;
+                if !removed {
+                    return Err("recipe__error_during_consumption".into());
+                }
             }
-        }
-        if recipe.delay > 0 {
-            player_craft.upsert_with_session(&mut session).await?;
-        } else {
-            for (qty, item_id) in scaled(&recipe.result, quantity) {
-                Inventory::add_item_to_inventory_with_session(&mut session, universe_id, character._id, HolderType::Character, item_id, qty).await?;
+            if recipe.delay > 0 {
+                player_craft.upsert_with_session(&mut session).await?;
+            } else {
+                for (qty, item_id) in scaled(&recipe.result, quantity) {
+                    Inventory::add_item_to_inventory_with_session(&mut session, universe_id, character._id, HolderType::Character, item_id, qty).await?;
+                }
             }
+            Ok(())
         }
-        Ok(())
-    }
-    .await;
-    if let Err(e) = result {
-        let _ = session.abort_transaction().await;
-        return Err(e);
-    }
-    session.commit_transaction().await?;
+        .await;
+        if let Err(e) = result {
+            let _ = session.abort_transaction().await;
+            return Err(e);
+        }
+        Ok(session.commit_transaction().await?)
+    })
+    .await?;
 
     // Journal : départ (ingrédients consommés) ; recette instantanée : livrée tout de suite.
     let entry = crate::audit::Audit::new(universe_id, if recipe.delay > 0 { "craft.start" } else { "craft.done" })

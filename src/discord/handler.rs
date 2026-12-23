@@ -158,6 +158,20 @@ impl EventHandler for Handler {
     #[cfg(not(test))]
     async fn ready(&self, ctx: Context, ready: Ready) {
         println!("{} is connected!", ready.user.name);
+        // Discord envoie `ready` à chaque nouvelle identification. Le démarrage ne se fait qu'une
+        // fois : refait plus tard, il déferait un import en cours (audit n°6, V7) et arrêterait les
+        // voyages (V4).
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Files des voyages, crafts, farms, navettes et phases du jour : sans attendre Discord.
+        use crate::utility::timer::until_ready;
+        until_ready(crate::travel::logic::setup);
+        until_ready(crate::craft::logic::setup);
+        until_ready(crate::loot::logic::setup);
+        until_ready(crate::shuttle::runner::setup);
+        until_ready(crate::universe::time::setup_universal_time);
         // Tâches de création interrompues par un arrêt (import de carte) : tout est défait (I13).
         if let Err(e) = crate::provisioning::rollback_interrupted_jobs(&ctx.http).await {
             eprintln!("[provisioning] cannot roll back interrupted jobs: {e:?}");
@@ -166,11 +180,10 @@ impl EventHandler for Handler {
         if let Err(e) = crate::roads::migration::migrate_road_roles(&ctx.http).await {
             eprintln!("[road migration] failed: {e:?}");
         }
-        let _ = crate::travel::logic::setup().await;
-        let _ = crate::craft::logic::setup().await;
-        let _ = crate::loot::logic::setup().await;
-        crate::shuttle::runner::setup().await;
-        let _ = crate::universe::time::setup_universal_time().await;
+        // Joueurs laissés sans position par l'ancien défaut de `/travel_join` (audit n°6, V2).
+        if let Err(e) = crate::travel::repair::place_lost_players(&ctx.http, ready.user.id.get()).await {
+            eprintln!("[travel repair] failed: {e:?}");
+        }
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {

@@ -136,6 +136,13 @@ fn redact_entry(mut entry: Document, u: &str, known: &HashMap<ObjectId, Vec<(Str
             *details = std::mem::take(details).into_iter().filter(|(k, _)| shown.contains(&k.as_str())).collect();
         }
     }
+    // Un vol reste anonyme, même pour qui y a répondu : la victime qui « ferme les yeux » est
+    // l'auteur de l'entrée, mais elle ne sait pas qui la vole (audit n°6, N1).
+    if entry.get_str("kind").is_ok_and(|k| k.starts_with("theft.")) {
+        if let Ok(details) = entry.get_document_mut("details") {
+            details.remove("thief");
+        }
+    }
     Some(entry)
 }
 
@@ -272,6 +279,9 @@ mod tests {
         };
         let theft = entry("theft.open", None, doc! {"thief": "8", "theft_id": "t", "reason": "no_delay"}).unwrap();
         assert_eq!(theft.get_document("details").unwrap(), &doc! {"theft_id": "t"});
+        // Audit n°6, N1 : la victime qui « ferme les yeux » écrit elle-même l'entrée.
+        let consent = entry("theft.consent", Some("7"), doc! {"thief": "8", "theft_id": "t"}).unwrap();
+        assert_eq!(consent.get_document("details").unwrap(), &doc! {"theft_id": "t"});
         let intrusion = entry("property.intrude_stop", None, doc! {"intruder": "8"}).unwrap();
         assert!(intrusion.get_document("details").unwrap().is_empty());
         let value = |stat: &str| doc! {"stat": stat, "value": {"before": "0", "after": "-4242"}};

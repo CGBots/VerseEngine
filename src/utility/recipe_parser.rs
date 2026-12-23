@@ -49,6 +49,12 @@ impl RecipeParser {
             }
         }
 
+        // Même borne que l'activité, quelle que soit la voie (audit n°6, E6).
+        let bounds = 1..=crate::recipe::service::MAX_LINE_QUANTITY;
+        if ingredients.iter().chain(&result_items).any(|(qty, _)| !bounds.contains(qty)) {
+            return Err("recipe__invalid_quantity".to_string());
+        }
+
         if ingredients.is_empty() && result_items.is_empty() {
              return Err("recipe__empty_recipe".to_string());
         }
@@ -75,5 +81,28 @@ impl RecipeParser {
         }
 
         Ok((parts.join(" "), 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::eco_test_support as eco;
+
+    /// Audit n°6, E6 : mêmes bornes que l'activité pour une recette écrite dans Discord.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn quantities_are_bounded() {
+        crate::test_support::block_on(async {
+            let (u, _) = eco::universe().await;
+            eco::item(u, "Bois").await;
+            eco::item(u, "Planche").await;
+            let parse = async |from: u64, to: u64| RecipeParser::parse(&format!("< Bois {from}\n> Planche {to}"), u).await.map(|_| ());
+            assert_eq!(parse(2, 1).await, Ok(()));
+            assert_eq!(parse(10_000, 10_000).await, Ok(()));
+            for (from, to) in [(10_001, 1), (1, 1 << 62), (0, 1)] {
+                assert_eq!(parse(from, to).await, Err("recipe__invalid_quantity".to_string()), "{from} {to}");
+            }
+        });
     }
 }

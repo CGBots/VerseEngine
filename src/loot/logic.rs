@@ -36,19 +36,38 @@ fn loot_job() -> timer::Job {
     timer::job(process_due_loots)
 }
 
-/// Finalise les loots échus et retourne le délai avant le prochain.
-async fn process_due_loots() -> Option<u64> {
-    let completed = {
-        let mut loots = LOOTS.lock().await;
-        let (finished, pending) = split_finished_loots(std::mem::take(&mut *loots), now_secs());
-        *loots = pending;
-        finished
-    };
+/// Un univers finalise ses loots un par un, sans jamais retarder ceux des autres (audit n°6, V6).
+static TURNS: crate::utility::keyed::Locks<mongodb::bson::oid::ObjectId> = crate::utility::keyed::Locks::new();
 
-    let mut later = vec![];
-    for loot in completed {
-        match finalize_loot(loot.clone(), false).await {
-            Ok(Some(l)) => later.push(l),
+/// Confie les loots échus à une tâche par univers et retourne le délai avant le prochain.
+async fn process_due_loots() -> Option<u64> {
+    let mut loots = LOOTS.lock().await;
+    let (finished, pending) = split_finished_loots(std::mem::take(&mut *loots), now_secs());
+    *loots = pending;
+    let mut by_universe: std::collections::HashMap<_, Vec<PlayerLoot>> = Default::default();
+    for loot in finished {
+        by_universe.entry(loot.universe_id).or_default().push(loot);
+    }
+    for (universe_id, due) in by_universe {
+        tokio::spawn(async move {
+            let _turn = TURNS.lock(universe_id).await;
+            finalize_all(due).await;
+        });
+    }
+    next_loot_delay(&loots, now_secs())
+}
+
+async fn requeue(loot: PlayerLoot) {
+    let delay = loot.end_timestamp.saturating_sub(now_secs());
+    LOOTS.lock().await.push(loot);
+    LOOT_TIMER.schedule(delay, loot_job());
+}
+
+async fn finalize_all(due: Vec<PlayerLoot>) {
+    for loot in due {
+        match finalize_loot(loot.clone()).await {
+            // Règle de fin en panne : remis dans la file.
+            Ok(Some(later)) => requeue(later).await,
             Ok(None) => {}
             Err(e) => {
                 eprintln!("[loot] cannot finalize a loot: {e:?}");
@@ -57,22 +76,18 @@ async fn process_due_loots() -> Option<u64> {
                 if e.downcast_ref::<mongodb::error::Error>().is_some() {
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(timer::RETRY_SECS)).await;
-                        LOOTS.lock().await.push(loot);
-                        LOOT_TIMER.schedule(0, loot_job());
+                        requeue(loot).await;
                     });
                 }
             }
         }
     }
-
-    let mut loots = LOOTS.lock().await;
-    loots.extend(later);
-    next_loot_delay(&loots, now_secs())
 }
 
-/// Finalise un farm échu. `Some` : une règle de fin est en panne, la récolte est gardée et
+/// Finalise un farm échu. `Some` : la livraison est remise à plus tard, la récolte est gardée et
 /// reportée (à remettre dans la file).
-async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<Option<PlayerLoot>, crate::discord::poise_structs::Error> {
+async fn finalize_loot(mut loot: PlayerLoot) -> Result<Option<PlayerLoot>, crate::discord::poise_structs::Error> {
+    let is_late = timer::is_late(loot.end_timestamp, now_secs());
     let character = crate::database::characters::get_character_by_user_id(loot.universe_id, loot.user_id).await?
         .ok_or("loot_table__character_not_found")?;
     let mut inventory_ids = Vec::new();
@@ -87,7 +102,13 @@ async fn finalize_loot(mut loot: PlayerLoot, is_late: bool) -> Result<Option<Pla
     let result: Result<(), crate::discord::poise_structs::Error> = async {
         // Production des items
         for (item_name, quantity) in crate::loot::service::count_items(loot.items.iter().cloned()) {
-            if let Some(item) = get_item_by_name(loot.universe_id, &item_name).await? {
+            let known = loot.item_ids.iter().find(|(name, _)| *name == item_name).map(|(_, id)| *id);
+            let item = match known {
+                Some(id) => crate::database::items::get_item_by_id(loot.universe_id, id).await?,
+                None => get_item_by_name(loot.universe_id, &item_name).await?,
+            };
+            if let Some(item) = item {
+                let item_name = item.item_name.clone();
                 let inv_id = Inventory::add_item_to_inventory_with_session(
                     &mut session,
                     loot.universe_id,
@@ -311,7 +332,7 @@ pub async fn stop_loot(universe_id: mongodb::bson::oid::ObjectId, user_id: u64) 
 /// Recharge la file des loots depuis la base. Appelé à chaque `ready` Discord, donc aussi après
 /// une reconnexion : l'ancien minuteur est arrêté, le traitement éventuellement en cours se termine
 /// d'abord, et chaque loot n'est finalisé qu'une fois.
-pub async fn setup() {
+pub async fn setup() -> bool {
     LOOT_TIMER.stop();
     let _exclusive = LOOT_TIMER.exclusive().await;
     // Gardé jusqu'au remplacement de la file : un loot lancé pendant la relecture n'est pas perdu.
@@ -323,22 +344,16 @@ pub async fn setup() {
             eprintln!("Impossible d'initialiser la file de loot : {:?}", e);
             // On reprend la file en mémoire telle quelle plutôt que de tout arrêter.
             LOOT_TIMER.restart(next_loot_delay(&loots, now_secs()), loot_job());
-            return;
+            return false;
         }
     };
 
-    let (finished, mut pending) = split_finished_loots(all, now_secs());
-    for loot in finished {
-        match finalize_loot(loot, true).await {
-            Ok(Some(l)) => pending.push(l),
-            Ok(None) => {}
-            Err(e) => eprintln!("[loot] cannot finalize a recovered loot: {e:?}"),
-        }
-    }
-
-    *loots = pending;
+    // Ceux terminés pendant que le bot était éteint sont échus : le minuteur les finalise tout de
+    // suite, univers par univers, comme les autres.
+    *loots = all;
     LOOT_TIMER.restart(next_loot_delay(&loots, now_secs()), loot_job());
     println!("File de loot initialisée ({} loot(s) en attente).", loots.len());
+    true
 }
 
 #[cfg(test)]
@@ -352,7 +367,7 @@ mod tests {
             universe_id: ObjectId::new(),
             user_id: end,
             server_id: 1,
-            items: vec![],
+            items: vec![], item_ids: vec![],
             start_timestamp: 0,
             end_timestamp: end,
             is_finished: false,

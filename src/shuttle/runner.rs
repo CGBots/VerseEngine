@@ -482,20 +482,16 @@ async fn process() -> Option<u64> {
 }
 
 /// Démarrage (et reconnexion) du bot : replace chaque groupe à bord, puis arme le minuteur.
-pub async fn setup() {
+pub async fn setup() -> bool {
     TIMER.stop();
     let _exclusive = TIMER.exclusive().await;
     let now = now();
-    let (lines, synced) = match resync(now).await {
-        Ok(counts) => counts,
-        Err(e) => {
-            eprintln!("Shuttle setup failed: {e:?}");
-            (0, 0)
-        }
-    };
+    let counts = resync(now).await.inspect_err(|e| eprintln!("Shuttle setup failed: {e:?}")).ok();
+    let (lines, synced) = counts.unwrap_or_default();
     *CURSOR.lock().await = Some(now);
     TIMER.restart(Some(0), job());
     println!("Shuttle system initialized: {lines} lines, {synced} groups aboard");
+    counts.is_some()
 }
 
 async fn resync(now: i64) -> Result<(usize, usize), crate::discord::poise_structs::Error> {

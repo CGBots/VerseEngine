@@ -722,19 +722,54 @@ fn contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
     S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get() / 4).max(1))))
 }
 
+/// File des cartes longues à calculer : elles ne retardent qu'elles-mêmes (audit n°6, C1n).
+fn long_contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+/// Temps accordé dans la file commune : une carte honnête en demande une fraction.
+const QUICK_CONTOURS: Duration = Duration::from_secs(1);
+/// Durée pendant laquelle un univers dont la carte a dépassé ce temps passe tout de suite par la
+/// file des cartes longues.
+const LONG_CONTOURS_KEPT: Duration = Duration::from_secs(1800);
+
+/// Univers dont une carte vient de dépasser [`QUICK_CONTOURS`].
+fn long_contours() -> std::sync::MutexGuard<'static, std::collections::HashMap<mongodb::bson::oid::ObjectId, std::time::Instant>> {
+    static U: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<mongodb::bson::oid::ObjectId, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+    let mut all = U.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|_, since| since.elapsed() < LONG_CONTOURS_KEPT);
+    all
+}
+
+/// Calcule `f(budget)` dans la file commune, en temps court ; `None` (pas fini) : recommencé avec
+/// `full` dans la file des cartes longues, où cet univers reste un moment.
+async fn quick_then_long<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, full: Duration, f: impl Fn(Duration) -> Option<T> + Clone + Send + 'static) -> ApiResult<Option<T>> {
+    let known_long = long_contours().contains_key(&universe_id);
+    if !known_long {
+        let quick = f.clone();
+        if let Some(done) = work_in(contour_permits(), universe_id, move || quick(QUICK_CONTOURS)).await? {
+            return Ok(Some(done));
+        }
+        long_contours().insert(universe_id, std::time::Instant::now());
+    }
+    work_in(long_contour_permits(), universe_id, move || f(full)).await
+}
+
 /// Prépare les contours de `map` s'ils ne le sont pas encore, puis rend la carte.
 async fn with_contours(universe_id: mongodb::bson::oid::ObjectId, map: crate::database::universe_maps::UniverseMap) -> ApiResult<crate::database::universe_maps::UniverseMap> {
     use crate::activity::map::vector;
     if map.style.as_ref().is_none_or(|s| s.pack.is_none()) || vector::is_ready(map.id, map.updated_at) {
         return Ok(map);
     }
-    work_in(contour_permits(), universe_id, move || {
-        if let Some(pack) = map.style.as_ref().and_then(|s| s.pack.as_ref()) {
-            vector::source(map.id, map.updated_at, pack);
-        }
-        map
+    let map = Arc::new(map);
+    let shared = map.clone();
+    quick_then_long(universe_id, vector::SOURCE_BUDGET, move |budget| match shared.style.as_ref().and_then(|s| s.pack.as_ref()) {
+        Some(pack) => vector::prepare(shared.id, shared.updated_at, pack, budget).then_some(()),
+        None => Some(()),
     })
-    .await
+    .await?;
+    Ok(Arc::unwrap_or_clone(map))
 }
 
 /// Un seul calcul de carte à la fois par univers.
@@ -1195,6 +1230,19 @@ pub struct StartRequest {
     destination_id: String,
 }
 
+/// Fait une action de voyage dans une tâche à part : si le joueur ferme la connexion, l'action va
+/// quand même au bout (audit n°6, V5). `guard` : une seule action à la fois, jusqu'à sa vraie fin.
+async fn travel_action<F>(guard: ActionGuard, action: F) -> ApiResult<&'static str>
+where
+    F: std::future::Future<Output = Result<&'static str, crate::discord::poise_structs::Error>> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        action.await
+    });
+    task.await.map_err(|_| ApiError::internal())?.map_err(|e| service_error(&e))
+}
+
 async fn travel_start(
     State(state): State<AppState>,
     Authed(s): Authed,
@@ -1202,17 +1250,16 @@ async fn travel_start(
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
     let destination_id = parse_snowflake(&req.destination_id)?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
-    let key = crate::travel::service::start(&http, s.guild_id, actor(&s), destination_id, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::start(&http, who.guild_id, actor(&who), destination_id, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
 async fn travel_stop(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
-    let key = crate::travel::service::stop(s.guild_id, s.user_id).await.map_err(|e| service_error(&e))?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
+    let key = travel_action(guard, crate::travel::service::stop(s.guild_id, s.user_id)).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1229,12 +1276,11 @@ async fn travel_join(
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
     let target_id = parse_snowflake(&req.target_user_id)?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     let fallback = format!("<@{target_id}>");
-    let key = crate::travel::service::join(&http, s.guild_id, actor(&s), target_id, &fallback, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::join(&http, who.guild_id, actor(&who), target_id, &fallback, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1293,15 +1339,14 @@ async fn travel_invite_accept(
     let req = json_body(body)?;
     let from = parse_snowflake(&req.from_user_id)?;
     let universe_id = s.universe()?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     if !crate::activity::group_invites::take(universe_id, from, s.user_id, now_secs()) {
         return Err(ApiError::not_found("activity__group_invite_not_found"));
     }
     let http = bot_http(&state)?;
     let fallback = format!("<@{from}>");
-    let key = crate::travel::service::join(&http, s.guild_id, actor(&s), from, &fallback, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::join(&http, who.guild_id, actor(&who), from, &fallback, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1317,9 +1362,10 @@ async fn travel_invite_decline(
 }
 
 async fn travel_leave(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
-    let key = crate::travel::service::leave(&http, s.guild_id, actor(&s), Announce::AtPosition).await.map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::leave(&http, who.guild_id, actor(&who), Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -2172,6 +2218,32 @@ mod tests {
         for h in slow {
             h.await.unwrap().unwrap();
         }
+    }
+
+    /// Audit n°6, C1n : une carte trop longue passe dans une autre file ; elle ne retarde ni les
+    /// premiers calculs des autres univers, ni deux fois les siens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_contours_move_to_their_own_queue() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (quick_tries, trapped) = (Arc::new(AtomicU32::new(0)), mongodb::bson::oid::ObjectId::new());
+        let tries = quick_tries.clone();
+        let long = move |budget: Duration| {
+            if budget < Duration::from_secs(5) {
+                tries.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            Some(())
+        };
+        let full = Duration::from_secs(5);
+        let first = tokio::spawn(quick_then_long(trapped, full, long.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let t = std::time::Instant::now();
+        assert_eq!(quick_then_long(mongodb::bson::oid::ObjectId::new(), full, |_| Some(1)).await.unwrap(), Some(1));
+        assert!(t.elapsed() < Duration::from_millis(400), "another first map waited {:?}", t.elapsed());
+        assert_eq!(first.await.unwrap().unwrap(), Some(()));
+        assert_eq!(quick_then_long(trapped, full, long).await.unwrap(), Some(()));
+        assert_eq!(quick_tries.load(Ordering::SeqCst), 1, "known as long: straight to its queue");
     }
 
     // ---- routes de voyage et carte ----

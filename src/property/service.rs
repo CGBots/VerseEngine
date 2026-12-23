@@ -800,7 +800,7 @@ pub async fn state(universe_id: ObjectId, user_id: u64) -> Result<PlayerState, E
 /// (annulées) ; présences devenues sans objet (joueur parti, clé retirée) ; et, si
 /// `check_owners`, propriétés dont le propriétaire n'a plus de personnage (reprises par
 /// l'univers). Tout est en base : un délai en cours reprend après un redémarrage.
-/// Un univers lent (règles de mods, Discord) ou un document illisible ne retient que lui : une
+/// Un univers lent (Discord) ou un document illisible ne retient que lui : une
 /// tâche par univers, jamais deux à la fois pour le même.
 pub async fn sweep(now: u64, check_owners: bool) -> Result<(), Error> {
     for universe_id in properties::universes_to_sweep(check_owners).await? {

@@ -134,6 +134,11 @@ static ADVANCING: Busy<ObjectId> = Busy::new();
 static WORKERS: Lazy<tokio::sync::RwLock<()>> = Lazy::new(Default::default);
 /// Suites Discord des arrivées (rôles, accès aux routes) : dans l'ordre, univers par univers.
 static ARRIVALS: Locks<ObjectId> = Locks::new();
+/// Un groupe à la fois change d'étape, de membres ou de voyage : la base et la file changent
+/// ensemble (audit n°6, V1). Se prend avant [`MOVES`], jamais pendant un appel à Discord.
+pub static GROUPS: Locks<ObjectId> = Locks::new();
+/// Nouvel essai d'une étape après une écriture en conflit.
+const CONFLICT_RETRY_SECS: u64 = 2;
 /// Délai maximal des changements Discord d'un voyageur arrivé.
 const DISCORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -168,14 +173,11 @@ async fn process_due_move() -> Option<u64> {
 
 /// Fait avancer, un par un, les groupes échus d'un univers.
 async fn advance_universe(universe_id: ObjectId, turn: Taken<ObjectId>) {
-    {
-        let _worker = WORKERS.read().await;
-        loop {
-            let now = Utc::now().timestamp() as u64;
-            let due = MOVES.lock().await.iter().find(|m| m.universe_id == universe_id && is_due(m, now)).cloned();
-            let Some(due) = due else { break };
-            advance_group(due).await;
-        }
+    loop {
+        let now = Utc::now().timestamp() as u64;
+        let due = MOVES.lock().await.iter().find(|m| m.universe_id == universe_id && is_due(m, now)).cloned();
+        let Some(due) = due else { break };
+        advance_group(due).await;
     }
     // Univers rendu avant de regarder la file : un groupe échu entre-temps est repris au réveil.
     drop(turn);
@@ -184,27 +186,112 @@ async fn advance_universe(universe_id: ObjectId, turn: Taken<ObjectId>) {
     }
 }
 
+/// Place de `due` dans la file, s'il y est encore tel quel (ni arrêt, ni demi-tour, ni retrait).
+fn position_of(moves: &[TravelGroup], due: &TravelGroup) -> Option<usize> {
+    moves.iter().position(|m| m._id == due._id && m.step_end_timestamp == due.step_end_timestamp && m.is_end == due.is_end && m.members == due.members)
+}
+
 /// Fait passer un groupe échu à son étape suivante : il est remis dans la file, ou en sort s'il
 /// est arrivé ou arrêté.
 async fn advance_group(due: TravelGroup) {
-    let mut moves = MOVES.lock().await;
-    // Le groupe a pu changer pendant ce temps (arrêt, demi-tour, retrait) : il est repris tel qu'il
-    // est au tour suivant.
-    let Some(i) = moves.iter().position(|m| m._id == due._id && m.step_end_timestamp == due.step_end_timestamp && m.is_end == due.is_end && m.members == due.members) else {
+    let _worker = WORKERS.read().await;
+    let group_turn = GROUPS.lock(due._id).await;
+    // Le groupe a pu changer pendant ce temps : il est repris tel qu'il est au tour suivant.
+    if position_of(&MOVES.lock().await, &due).is_none() {
         return;
-    };
-    let current_move = moves.remove(i);
-    match next_step_logic(&current_move).await {
-        Ok(updated_move) => {
-            if updated_move.is_in_move {
-                insert_move(&mut moves, updated_move);
-            } else if current_move.is_end {
-                drop(moves);
-                arrived(current_move).await;
+    }
+    let stepped = next_step_logic(&due).await;
+    let mut moves = MOVES.lock().await;
+    // Retiré de la file pendant l'écriture (univers effacé, import) : il n'y revient pas.
+    let queued = position_of(&moves, &due);
+    if let Some(i) = queued {
+        moves.remove(i);
+    }
+    match stepped {
+        Ok(updated) => {
+            let arrived_now = due.is_end && !updated.is_in_move;
+            // Membres de la base : ceux qui ont rejoint ou quitté le groupe en route comptent.
+            let trip = TravelGroup { members: updated.members.clone(), ..due };
+            if updated.is_in_move && queued.is_some() {
+                insert_move(&mut moves, updated);
+            }
+            drop(moves);
+            drop(group_turn);
+            if arrived_now {
+                arrived(trip).await;
             }
         }
-        // On pourrait décider de le remettre ou non, ici on l'abandonne pour éviter les boucles infinies d'erreurs
-        Err(e) => eprintln!("Error in next_step for group {}: {:?}", current_move._id, e),
+        Err(e) => {
+            eprintln!("Error in next_step for group {}: {:?}", due._id, e);
+            drop(moves);
+            if queued.is_some() {
+                requeue_after_error(due, &e).await;
+            }
+        }
+    }
+}
+
+/// Remet en file, un peu plus tard, un groupe dont l'étape a échoué : une erreur passagère de la
+/// base ne fait pas perdre un voyage (audit n°6, V3). La base fait foi : un groupe disparu ou
+/// arrêté sort de la file.
+async fn requeue_after_error(due: TravelGroup, error: &anyhow::Error) {
+    let delay = if error.downcast_ref::<Superseded>().is_some() {
+        0
+    } else if error.downcast_ref::<mongodb::error::Error>().is_some() {
+        CONFLICT_RETRY_SECS
+    } else {
+        crate::utility::timer::RETRY_SECS
+    };
+    let mut again = match crate::database::travel::get_group_by_id(due.universe_id, due._id).await {
+        Ok(Some(g)) if g.is_in_move => g,
+        Ok(_) => return,
+        Err(_) => due,
+    };
+    let retry_at = Utc::now().timestamp() as u64 + delay;
+    again.step_end_timestamp = Some(again.step_end_timestamp.unwrap_or(0).max(retry_at));
+    insert_move(&mut *MOVES.lock().await, again);
+}
+
+/// Le groupe a disparu de la base, ou n'est plus en route sur cette route : l'étape calculée ne
+/// vaut plus.
+#[derive(Debug)]
+struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("travel__group_changed")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+/// Recalcule l'étape d'un groupe en route depuis la base (membre arrivé ou parti, vitesse
+/// changée) et le remet dans la file. À appeler en tenant son tour dans [`GROUPS`]. `None` : il
+/// n'est pas en route. En cas d'erreur, il garde sa place dans la file, ou en reprend une.
+pub async fn restep(universe_id: ObjectId, group_id: ObjectId) -> Result<Option<TravelGroup>, anyhow::Error> {
+    let Some(group) = crate::database::travel::get_group_by_id(universe_id, group_id).await?.filter(|g| g.is_in_move) else { return Ok(None) };
+    // Une arrivée déjà programmée n'est pas touchée : le groupe est au bout de la route.
+    if group.is_end && group.step_start_timestamp.is_none() {
+        add_move(group.clone()).await;
+        return Ok(Some(group));
+    }
+    let now = Utc::now().timestamp() as u64;
+    let mut frozen = group.clone();
+    frozen.distance_traveled = calculate_distance_at(&group, now);
+    frozen.step_start_timestamp = Some(now);
+    frozen.step_end_timestamp = Some(now);
+    frozen.modified_speed = 0.0;
+    frozen.is_end = false;
+    match next_step_logic(&frozen).await {
+        Ok(next) => {
+            add_move(next.clone()).await;
+            Ok(Some(next))
+        }
+        Err(e) => {
+            // Le groupe reprend son étape d'avant : il ne doit pas rester hors de la file.
+            add_move(group).await;
+            Err(e)
+        }
     }
 }
 
@@ -308,6 +395,11 @@ pub async fn forget_universe(universe_id: ObjectId) {
     MOVES.lock().await.retain(|m| m.universe_id != universe_id);
 }
 
+/// Retire un groupe de la file.
+pub async fn forget_group(group_id: ObjectId) {
+    MOVES.lock().await.retain(|m| m._id != group_id);
+}
+
 /// Retire un utilisateur (et son groupe) de la liste des déplacements actifs.
 pub async fn remove_move(universe_id: ObjectId, user_id: u64){
     let mut moves = MOVES.lock().await;
@@ -365,11 +457,8 @@ pub async fn add_move(player_move: TravelGroup){
 ///
 /// Cette segmentation permet de gérer dynamiquement les changements de vitesse en cours de route.
 pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, anyhow::Error> {
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
-
-    let result: Result<TravelGroup, anyhow::Error> = async {
+    // Une seule écriture, sur un seul document, et sans les membres : pas de transaction.
+    async {
         let mut new_move = actual_move.clone();
 
         // Si le move est déjà marqué comme terminé, on applique la logique d'arrivée
@@ -378,8 +467,7 @@ pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, a
             apply_arrival(&mut new_move);
 
             // Sauvegarde en base de données pour la persistance de l'arrivée
-            new_move.upsert_with_session(&mut session).await
-                .map_err(|e| anyhow::anyhow!("Failed to update travel group {} in DB at arrival: {:?}", new_move._id, e))?;
+            let mut new_move = saved(&new_move).await?;
 
             // Nettoyage des informations de trajet APRES l'upsert pour que le minuteur puisse encore les lire
             // mais l'objet retourné sera propre pour les prochaines étapes si besoin.
@@ -387,6 +475,10 @@ pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, a
 
             return Ok(new_move);
         }
+
+        // Membres d'après la base : la copie en mémoire peut dater d'avant une arrivée ou un départ.
+        let Some(stored) = crate::database::travel::get_group_by_id(new_move.universe_id, new_move._id).await? else { return Err(Superseded.into()) };
+        new_move.members = stored.members;
 
         // Récupère le stat speed
         let stat_opt = get_stat_by_name(actual_move.universe_id, SPEED_STAT).await?;
@@ -459,32 +551,23 @@ pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, a
         new_move.step_end_timestamp = Some(now + time_to_wait_secs);
         new_move.modified_speed = final_speed_kmh;
 
-        // Sauvegarde en base de données pour la persistance
-        new_move.upsert_with_session(&mut session).await
-            .map_err(|e| anyhow::anyhow!("Failed to update travel group {} in DB: {:?}", new_move._id, e))?;
+        saved(&new_move).await
+    }.await
+}
 
-        Ok(new_move)
-    }.await;
-
-    match result {
-        Ok(val) => {
-            session.commit_transaction().await?;
-            Ok(val)
-        }
-        Err(e) => {
-            session.abort_transaction().await?;
-            Err(e)
-        }
-    }
+/// Enregistre une étape ; rend le groupe tel qu'il est en base, membres compris.
+async fn saved(group: &TravelGroup) -> Result<TravelGroup, anyhow::Error> {
+    group.save_step().await?.ok_or_else(|| Superseded.into())
 }
 
 /// Initialise le système de voyage au démarrage du bot.
 /// 
 /// Recharge tous les voyages actifs depuis la base de données et relance les processus.
 ///
-/// Appelé à chaque `ready` Discord, donc aussi après une reconnexion : l'ancien minuteur est
-/// arrêté, un traitement en cours se termine d'abord, et la file est remplacée par la base.
-pub async fn setup(){
+/// Appelé au premier `ready` Discord. L'ancien minuteur est arrêté, l'écriture en cours se termine
+/// d'abord, et la file est remplacée par la base. Faux si un univers n'a pas pu être lu : sa file en
+/// mémoire est gardée, et l'appelant recommence.
+pub async fn setup() -> bool {
     MOVE_TIMER.stop();
     let _exclusive = MOVE_TIMER.exclusive().await;
     let _workers = WORKERS.write().await;
@@ -496,15 +579,17 @@ pub async fn setup(){
         Err(e) => {
             eprintln!("Failed to get universes for travel setup: {:?}", e);
             MOVE_TIMER.restart(first_move_delay(&moves, Utc::now().timestamp() as u64), move_job());
-            return;
+            return false;
         }
     };
 
     let mut all_moves = Vec::new();
+    let mut complete = true;
     for universe in universes {
         match crate::database::travel::TravelGroup::get_active_moves(universe.universe_id).await {
             Ok(moves) => all_moves.extend(moves),
             Err(e) => {
+                complete = false;
                 eprintln!("Failed to get active moves for universe {}: {:?}", universe.universe_id, e);
                 all_moves.extend(moves.iter().filter(|m| m.universe_id == universe.universe_id).cloned());
             }
@@ -519,6 +604,7 @@ pub async fn setup(){
     let delay = first_move_delay(&moves, Utc::now().timestamp() as u64);
     MOVE_TIMER.restart(delay, move_job());
     println!("Travel system initialized: {} active moves, next in {:?}s", moves.len(), delay);
+    complete
 }
 
 /// Ajoute ou retire un rôle Discord à un utilisateur. Un joueur banni de l'univers ne reçoit aucun
@@ -632,67 +718,65 @@ pub async fn revoke_road_access(http: &Http, road_channel_id: u64, user_id: u64)
 ///    - Crée ou récupère une invitation permanente.
 ///    - Envoie l'invitation en DM à chaque membre du groupe.
 /// 5. **Mise en file :** Appelle `add_move` pour insérer le voyage dans le moteur asynchrone.
-pub async fn add_travel(http: Arc<Http>, guild_id: u64, mut player_move: TravelGroup) -> Result<(), anyhow::Error> {
-    let is_starting_from_place = player_move.actual_space_type == crate::database::travel::SpaceType::Place;
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
+///
+/// Tout se passe dans une tâche à part : une requête coupée (connexion fermée) n'arrête pas un
+/// départ à mi-chemin (audit n°6, V5). Le groupe est dans la file avant tout appel à Discord.
+pub async fn add_travel(http: Arc<Http>, guild_id: u64, player_move: TravelGroup) -> Result<(), anyhow::Error> {
+    tokio::spawn(depart(http, guild_id, player_move)).await?
+}
 
-    let result: Result<TravelGroup, anyhow::Error> = async {
-        // Vérifier si un craft est en cours pour l'un des membres
-        for &user_id in &player_move.members {
-            if let Ok(Some(_)) = crate::database::craft::PlayerCraft::get_by_user_id(player_move.universe_id, user_id).await {
-                return Err(anyhow::anyhow!("travel__cannot_move_while_crafting"));
-            }
+async fn depart(http: Arc<Http>, guild_id: u64, mut player_move: TravelGroup) -> Result<(), anyhow::Error> {
+    let is_starting_from_place = player_move.distance_traveled == 0.0 && player_move.source_id.is_some() && {
+        // Position en base : l'appelant a déjà placé sa copie sur la route.
+        let now_at = crate::database::travel::get_group_by_id(player_move.universe_id, player_move._id).await?;
+        now_at.is_some_and(|g| g.actual_space_type == SpaceType::Place)
+    };
+    let turn = GROUPS.lock(player_move._id).await;
+    // Vérifier si un craft est en cours pour l'un des membres
+    for &user_id in &player_move.members {
+        if let Ok(Some(_)) = crate::database::craft::PlayerCraft::get_by_user_id(player_move.universe_id, user_id).await {
+            return Err(anyhow::anyhow!("travel__cannot_move_while_crafting"));
         }
+    }
 
-        // Initialise les flags de base
-        player_move.is_in_move = true;
-        player_move.is_end = false;
+    // Étape de départ, finie à 'now' : la vraie vitesse est calculée juste après.
+    let now = Utc::now().timestamp() as u64;
+    player_move.is_in_move = true;
+    player_move.is_end = false;
+    player_move.step_start_timestamp = Some(now);
+    player_move.step_end_timestamp = Some(now);
+    player_move.modified_speed = 0.0;
 
-        // On s'assure que l'ID est valide
-        if player_move._id.to_hex() == "000000000000000000000000" {
-            player_move._id = mongodb::bson::oid::ObjectId::new();
+    // Déterminer le serveur cible au cas où la route commence sur un autre serveur
+    player_move.server_id = guild_id;
+    if let Some(road_id) = player_move.road_id {
+        if let Ok(Some(road)) = get_road_by_channel_id(player_move.universe_id, road_id).await {
+            player_move.server_id = road.server_id;
         }
-
-        // On initialise les timestamps pour le calcul initial (step fictif fini à 'now')
-        // seulement si ce n'est pas déjà un voyage en cours (ex: demi-tour)
-        let now = Utc::now().timestamp() as u64;
-        if player_move.step_start_timestamp.is_none() || player_move.distance_traveled == 0.0 {
-            player_move.step_start_timestamp = Some(now);
-            player_move.step_end_timestamp = Some(now);
-            player_move.modified_speed = 0.0;
-        }
-
-        // Déterminer le serveur cible au cas où la route commence sur un autre serveur
-        let mut start_guild_id = guild_id;
-        if let Some(road_id) = player_move.road_id {
-            if let Ok(Some(road)) = crate::database::road::get_road_by_channel_id(player_move.universe_id, road_id).await {
-                 start_guild_id = road.server_id;
-            }
-        }
-
-        // On upsert en base pour que l'appel à upsert() dans next_step_logic fonctionne
-        player_move.server_id = start_guild_id;
-        if player_move.road_server_id.is_none() {
-            player_move.road_server_id = Some(start_guild_id);
-        }
-        player_move.upsert_with_session(&mut session).await?;
-
-        Ok(player_move)
-    }.await;
-
-    let player_move = match result {
-        Ok(pm) => {
-            session.commit_transaction().await?;
-            pm
-        }
+    }
+    if player_move.road_server_id.is_none() {
+        player_move.road_server_id = Some(player_move.server_id);
+    }
+    // Parti, arrivé ou déplacé entre-temps : rien n'est écrit.
+    let player_move = player_move.save_departure().await?.ok_or(Superseded)?;
+    // Première étape réelle (vitesse des membres), puis la file. Si elle échoue, le voyage est
+    // commencé quand même : l'étape est retentée, comme les suivantes.
+    let first_step = match restep(player_move.universe_id, player_move._id).await {
+        Ok(Some(g)) => g,
+        Ok(None) => return Err(Superseded.into()),
         Err(e) => {
-            session.abort_transaction().await?;
-            return Err(e);
+            tracing::warn!(group = %player_move._id, error = %e, "travel : première étape retentée");
+            player_move.clone()
         }
     };
+    drop(turn);
+    departure_on_discord(http, guild_id, player_move, first_step, is_starting_from_place).await;
+    Ok(())
+}
 
+/// Rôles, invitations, accès à la route et annonces d'un groupe qui part (ou qu'un joueur vient de
+/// rejoindre en route).
+async fn departure_on_discord(http: Arc<Http>, guild_id: u64, player_move: TravelGroup, first_step: TravelGroup, is_starting_from_place: bool) {
     let start_guild_id = player_move.server_id;
 
     // Gestion des rôles au début du voyage pour tous les membres
@@ -820,11 +904,13 @@ pub async fn add_travel(http: Arc<Http>, guild_id: u64, mut player_move: TravelG
     if let Some(road_id) = player_move.road_id {
         for user_id in crate::characters::ban::not_banned(player_move.universe_id, &player_move.members) {
             grant_road_access(&http, road_id, user_id).await;
+            // Trajet instantané : déjà arrivé ailleurs, l'accès est repris.
+            let still_there = crate::database::travel::get_group_of_user(player_move.universe_id, user_id).await;
+            if still_there.is_ok_and(|g| g.is_some_and(|g| (g.actual_space_type != SpaceType::Road) || g.actual_space_id != road_id)) {
+                revoke_road_access(&http, road_id, user_id).await;
+            }
         }
     }
-
-    // Calcule la première étape réelle (avec la vraie vitesse et le premier modifier)
-    let first_step = next_step_logic(&player_move).await?;
 
         // Envoi du message de début de voyage ou reprise de route
         if let Some(_road_id) = first_step.road_id {
@@ -897,9 +983,12 @@ pub async fn add_travel(http: Arc<Http>, guild_id: u64, mut player_move: TravelG
             }
         }
 
-    // Ajoute à la file active (et lance/met à jour le sleeper si nécessaire)
-    add_move(first_step).await;
-    Ok(())
+}
+
+/// Un groupe en route vient d'accueillir des joueurs : vitesse recalculée avec eux, puis rôles,
+/// accès et annonces. À appeler sans tenir son tour dans [`GROUPS`].
+pub async fn welcome_on_the_road(http: Arc<Http>, guild_id: u64, group: TravelGroup) {
+    departure_on_discord(http, guild_id, group.clone(), group, false).await;
 }
 
 /// Retire un voyage de la file active pour un utilisateur donné.
@@ -1053,46 +1142,24 @@ fn clear_route(group: &mut TravelGroup) {
 }
 
 /// Arrête immédiatement le voyage d'un groupe et met à jour sa position finale.
+///
+/// La base fait foi : un groupe en route sorti de la file s'arrête aussi.
 pub async fn stop_travel(universe_id: ObjectId, user_id: u64) -> Result<TravelGroup, anyhow::Error> {
-    let db_client = crate::database::db_client::get_db_client().await;
-    let mut session = db_client.start_session().await?;
-    session.start_transaction().await?;
-
-    let result: Result<TravelGroup, anyhow::Error> = async {
-        let moves_lock = MOVES.lock().await;
-        let index = moves_lock.iter().position(|m| is_group_of(m, universe_id, user_id));
-
-        let mut player_move = if let Some(idx) = index {
-            moves_lock[idx].clone()
-        } else {
-            return Err(anyhow::anyhow!("No active move found for user {}", user_id));
-        };
-
-        // Calculer la distance actuelle avant de l'arrêter
-        player_move.distance_traveled = calculate_current_distance(&player_move);
-        player_move.is_in_move = false;
-        player_move.step_start_timestamp = None;
-        player_move.step_end_timestamp = None;
-
-        // Sauvegarder en DB
-        player_move.upsert_with_session(&mut session).await
-            .map_err(|e| anyhow::anyhow!("DB error: {:?}", e))?;
-
-        Ok(player_move)
-    }.await;
-
-    let player_move = match result {
-        Ok(pm) => {
-            session.commit_transaction().await?;
-            pm
-        }
-        Err(e) => {
-            session.abort_transaction().await?;
-            return Err(e);
-        }
-    };
-
-    remove_move(universe_id, user_id).await;
+    let not_moving = || anyhow::anyhow!("No active move found for user {}", user_id);
+    let found = crate::database::travel::get_group_of_user(universe_id, user_id).await?.ok_or_else(not_moving)?;
+    let turn = GROUPS.lock(found._id).await;
+    let mut stopped = crate::database::travel::get_group_by_id(universe_id, found._id).await?
+        .filter(|g| g.is_in_move && g.members.contains(&user_id))
+        .ok_or_else(not_moving)?;
+    // Calculer la distance actuelle avant de l'arrêter
+    stopped.distance_traveled = calculate_current_distance(&stopped);
+    stopped.is_in_move = false;
+    stopped.is_end = false;
+    stopped.step_start_timestamp = None;
+    stopped.step_end_timestamp = None;
+    let player_move = saved(&stopped).await?;
+    forget_group(player_move._id).await;
+    drop(turn);
 
     // Envoi du message d'interruption dans le salon de la route pour chaque membre
     if let Some(road_id) = player_move.road_id {
@@ -1416,36 +1483,9 @@ mod travel_pure_tests {
 /// l'étape suivante est recalculée avec la vitesse actuelle du membre le plus lent, comme à
 /// l'expiration d'un modificateur. Sans effet si le joueur ne voyage pas.
 pub async fn refresh_moving_group(universe_id: ObjectId, user_id: u64) -> Result<(), anyhow::Error> {
-    let group = {
-        let mut moves = MOVES.lock().await;
-        let Some(i) = moves.iter().position(|m| is_group_of(m, universe_id, user_id)) else { return Ok(()) };
-        // Une arrivée déjà programmée n'est pas touchée : le groupe est au bout de la route.
-        if moves[i].is_end && moves[i].step_start_timestamp.is_none() {
-            return Ok(());
-        }
-        moves.remove(i)
-    };
-    let now = Utc::now().timestamp() as u64;
-    let mut frozen = group.clone();
-    frozen.distance_traveled = calculate_distance_at(&group, now);
-    frozen.step_start_timestamp = Some(now);
-    frozen.step_end_timestamp = Some(now);
-    frozen.modified_speed = 0.0;
-    frozen.is_end = false;
-    match next_step_logic(&frozen).await {
-        Ok(mut next) => {
-            if next.step_end_timestamp.is_none() {
-                next.step_end_timestamp = Some(now);
-            }
-            add_move(next).await;
-            Ok(())
-        }
-        Err(e) => {
-            // Le groupe reprend son étape d'avant : il ne doit pas rester hors de la file.
-            add_move(group).await;
-            Err(e)
-        }
-    }
+    let Some(group) = crate::database::travel::get_group_of_user(universe_id, user_id).await?.filter(|g| g.is_in_move) else { return Ok(()) };
+    let _turn = GROUPS.lock(group._id).await;
+    restep(universe_id, group._id).await.map(|_| ())
 }
 
 /// Recalcule l'étape de tous les groupes en voyage de l'univers (vitesse du temps modifiée).
@@ -1501,10 +1541,9 @@ mod audit3_tests {
             // Même groupe : un joueur n'en a qu'un par univers.
             let gb = TravelGroup { _id: gb._id, ..group(b, &[x], 7_200) };
             add(&gb).await;
-            remove_move(b, x).await;
+            remove_travel(b, x).await;
             assert!(queued(&ga).await && !queued(&gb).await);
-            remove_move(a, x).await;
-            remove_move(b, x).await;
+            forget_group(ga._id).await;
         });
     }
 }

@@ -81,9 +81,31 @@ pub fn is_transient(e: &crate::discord::poise_structs::Error) -> bool {
     e.downcast_ref::<mongodb::error::Error>().is_some_and(|e| e.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR))
 }
 
-/// Courte attente avant de recommencer une transaction.
+/// Fait `once` (une transaction entière, relectures comprises) et la recommence sur un conflit
+/// d'écriture ou de clé : le joueur ne voit pas une erreur brute parce qu'un autre agissait au même
+/// instant (audit n°6, E4).
+pub async fn retrying<T, F, Fut>(mut once: F) -> Result<T, crate::discord::poise_structs::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::discord::poise_structs::Error>>,
+{
+    let mut attempt = 1;
+    loop {
+        match once().await {
+            Err(e) if attempt < crate::trade::service::TRANSACTION_ATTEMPTS as u32 && (is_transient(&e) || e.downcast_ref::<mongodb::error::Error>().is_some_and(crate::database::trades::is_duplicate_key)) => {
+                before_retry(attempt).await;
+                attempt += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Courte attente avant de recommencer une transaction : de plus en plus longue, et tirée au hasard
+/// pour que deux rivales ne se retrouvent pas au même instant.
 pub async fn before_retry(attempt: u32) {
-    tokio::time::sleep(std::time::Duration::from_millis(20 * u64::from(attempt))).await;
+    let base = 20_u64 << attempt.saturating_sub(1).min(4);
+    tokio::time::sleep(std::time::Duration::from_millis(base + rand::random::<u64>() % base)).await;
 }
 
 /// Creates the unique indexes the data model relies on.

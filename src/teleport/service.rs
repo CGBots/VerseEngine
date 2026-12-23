@@ -22,7 +22,7 @@ use crate::database::places::{get_place_by_category_id, get_places_by_universe_i
 use crate::database::travel::{get_group_of_user, get_groups_at_place, SpaceType, TravelGroup};
 use crate::discord::poise_structs::Error;
 use crate::place::create_place_sub_command::guild_locale;
-use crate::travel::logic::{add_move, manage_roles, remove_move, revoke_road_access};
+use crate::travel::logic::{manage_roles, revoke_road_access};
 
 // ---------------------------------------------------------------------------
 // Lieux
@@ -135,27 +135,19 @@ pub fn plan_player_move(universe_id: ObjectId, user_id: u64, group: Option<&Trav
     }
 }
 
-/// Écrit des groupes dans une transaction (tout ou rien).
-async fn write_groups(groups: &[&TravelGroup]) -> Result<(), Error> {
-    let client = crate::database::db_client::get_db_client().await;
-    let mut session = client.start_session().await.map_err(|_| "teleport__database_error")?;
-    session.start_transaction().await.map_err(|_| "teleport__database_error")?;
-    let written: mongodb::error::Result<()> = async {
-        for g in groups {
-            g.upsert_with_session(&mut session).await?;
-        }
-        Ok(())
-    }
-    .await;
-    match written {
-        Ok(()) => session.commit_transaction().await.map_err(|_| "teleport__database_error")?,
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            eprintln!("[teleport] database error: {e:?}");
-            return Err("teleport__database_error".into());
-        }
-    }
-    Ok(())
+/// Écrit une téléportation : le groupe posé à destination, retiré d'abord de `from` s'il laisse
+/// des compagnons (un joueur n'est jamais dans deux groupes). Les membres restés ne sont pas
+/// réécrits : une arrivée ou un départ simultané est gardé.
+async fn write_move(plan: &PlayerMove, from: Option<&TravelGroup>, user_id: u64) -> Result<(), Error> {
+    use crate::travel::service::{write_group_change, GroupChange};
+    let written = match (from, &plan.rest) {
+        (Some(group), Some(_)) => write_group_change(GroupChange::Leave { group, new_group: &plan.moved, user_id }).await,
+        _ => plan.moved.upsert().await.map(|_| ()).map_err(Error::from),
+    };
+    written.map_err(|e| {
+        eprintln!("[teleport] database error: {e:?}");
+        "teleport__database_error".into()
+    })
 }
 
 /// Téléporte un joueur vers `dest`, où qu'il soit (lieu, route, voyage en cours, ou lieu
@@ -166,31 +158,38 @@ async fn write_groups(groups: &[&TravelGroup]) -> Result<(), Error> {
 /// (journal).
 pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, admin: u64, user_id: u64, dest: &Place, announce_arrival: bool) -> Result<String, Error> {
     let group = get_group_of_user(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
-    let plan = plan_player_move(universe_id, user_id, group.as_ref(), dest)?;
+    plan_player_move(universe_id, user_id, group.as_ref(), dest)?;
     // Un échange suppose les deux joueurs au même lieu : il est annulé avant le déplacement.
     crate::trade::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
     // Le voleur téléporté quitte le lieu : son vol est annulé.
     crate::theft::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
+    // Une étape du même voyage ne s'écrit pas en même temps ; le groupe est relu pendant son tour.
+    let turn = match &group {
+        Some(g) => Some(crate::travel::logic::GROUPS.lock(g._id).await),
+        None => None,
+    };
+    let group = get_group_of_user(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
+    let plan = plan_player_move(universe_id, user_id, group.as_ref(), dest)?;
     let previous = match &group {
         Some(g) => previous_access(g).await?,
         None => PreviousAccess::Nothing,
     };
-
-    // Base : le joueur et, s'il a quitté un groupe, le reste du groupe, dans une transaction.
-    // Le reste d'abord : un joueur n'est jamais dans deux groupes (index unique).
-    let mut groups: Vec<&TravelGroup> = plan.rest.iter().collect();
-    groups.push(&plan.moved);
-    write_groups(&groups).await?;
+    write_move(&plan, group.as_ref(), user_id).await?;
     // Navette : le groupe téléporté (ou le joueur seul) n'est plus à bord.
     crate::shuttle::service::forget_group(universe_id, plan.moved._id).await;
 
-    // File des voyages : le groupe quitte la file ; s'il reste des voyageurs, ils y reviennent.
+    // File des voyages : le groupe quitte la file ; s'il reste des voyageurs, ils continuent.
     if plan.was_moving {
-        remove_move(universe_id, user_id).await;
-        if let Some(rest) = plan.rest.filter(|r| r.is_in_move) {
-            add_move(rest).await;
+        match &plan.rest {
+            None => crate::travel::logic::forget_group(plan.moved._id).await,
+            Some(rest) => {
+                if let Err(e) = crate::travel::logic::restep(universe_id, rest._id).await {
+                    tracing::warn!(error = %e, "téléportation : étape des compagnons non recalculée");
+                }
+            }
         }
     }
+    drop(turn);
 
     audit(universe_id, admin, user_id, group.as_ref(), dest).detail("was_moving", plan.was_moving).record();
     apply_access(http, user_id, &previous, dest).await;
@@ -236,15 +235,27 @@ pub async fn teleport_place(http: &Arc<Http>, universe_id: ObjectId, admin: u64,
         crate::trade::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
         crate::theft::service::cancel_for(universe_id, user_id).await.map_err(|_| "teleport__database_error")?;
     }
-    let moved: Vec<TravelGroup> = groups.iter().map(|g| relocate(g, dest)).collect();
-    write_groups(&moved.iter().collect::<Vec<_>>()).await?;
-    for g in &moved {
-        crate::shuttle::service::forget_group(universe_id, g._id).await;
+    // Un groupe à la fois, s'il est encore là : une arrivée dans un groupe ou un départ simultané
+    // n'est pas effacé. Une erreur n'arrête pas les autres.
+    let mut moved: Vec<TravelGroup> = Vec::with_capacity(groups.len());
+    for g in &groups {
+        let _turn = crate::travel::logic::GROUPS.lock(g._id).await;
+        match relocate(g, dest).save_from_place(from.category_id).await {
+            Ok(Some(stored)) => {
+                crate::shuttle::service::forget_group(universe_id, stored._id).await;
+                moved.push(stored);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[teleport] database error: {e:?}"),
+        }
+    }
+    if moved.is_empty() {
+        return Err("teleport__database_error".into());
     }
 
     let previous = PreviousAccess::PlaceRole { server_id: from.server_id, role_id: from.role };
     let members: Vec<u64> = moved.iter().flat_map(|g| g.members.iter().copied()).collect();
-    for g in &groups {
+    for g in groups.iter().filter(|g| moved.iter().any(|m| m._id == g._id)) {
         for &user_id in &g.members {
             audit(universe_id, admin, user_id, Some(g), dest).detail("whole_place", true).record();
         }

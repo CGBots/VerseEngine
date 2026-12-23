@@ -141,8 +141,8 @@ pub fn check_audio_shared(shared: axum::body::Bytes) -> Result<AudioInfo, AudioE
 
 /// Octets lus au plus sans produire de son (étiquettes, images de pochette, tables d'index) : le
 /// décodeur les garde en mémoire, où de minuscules étiquettes en occupent jusqu'à 25 fois plus
-/// (audit n°5, A1). Une pochette pèse quelques Mio.
-const MAX_SILENT_BYTES: u64 = 16 * 1024 * 1024;
+/// (audit n°5, A1 ; audit n°6, D1n). Laisse passer une pochette de 4 Mio.
+const MAX_SILENT_BYTES: u64 = 4 * 1024 * 1024 + 512 * 1024;
 
 /// Temps de contrôle accordé à un fichier : large pour des heures de son, borné pour un fichier
 /// fait pour durer (audit n°5, A2).

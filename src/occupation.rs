@@ -12,7 +12,6 @@
 //! `loot_table__…`, `travel__…`), pour que le joueur lise le même texte partout.
 
 use mongodb::bson::oid::ObjectId;
-use once_cell::sync::Lazy;
 
 use crate::database::craft::PlayerCraft;
 use crate::database::loot::PlayerLoot;
@@ -120,49 +119,24 @@ pub async fn ensure_group_can_travel(universe_id: ObjectId, actor: u64, members:
     Ok(())
 }
 
-/// Verrous par joueur, répartis sur un nombre fixe de mutex (mémoire bornée).
-const STRIPES: usize = 64;
-static LOCKS: Lazy<Vec<tokio::sync::Mutex<()>>> = Lazy::new(|| (0..STRIPES).map(|_| tokio::sync::Mutex::new(())).collect());
-
-/// Mélange les 12 octets de l'univers et le joueur (FNV-1a). Les octets 4 à 8 d'un identifiant
-/// sont fixes pour un processus : seuls, ils mettraient trop de joueurs dans la même case.
-fn stripe(universe_id: ObjectId, user_id: u64) -> usize {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for b in universe_id.bytes().into_iter().chain(user_id.to_le_bytes()) {
-        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-    }
-    (h % STRIPES as u64) as usize
-}
+/// Un verrou par joueur et par univers : personne n'attend l'action d'un autre joueur (audit n°6, V9).
+static LOCKS: crate::utility::keyed::Locks<(ObjectId, u64)> = crate::utility::keyed::Locks::new();
 
 /// Sérialise les débuts d'action d'un même joueur dans ce processus : sans lui, un craft lancé
 /// par commande slash et un farm lancé depuis l'activité au même instant passeraient tous deux la
 /// vérification. Tenu seulement le temps de vérifier puis d'écrire ; ne jamais le reprendre
 /// pendant qu'on le tient (le mutex n'est pas réentrant).
-pub async fn lock(universe_id: ObjectId, user_id: u64) -> tokio::sync::MutexGuard<'static, ()> {
-    LOCKS[stripe(universe_id, user_id)].lock().await
+pub async fn lock(universe_id: ObjectId, user_id: u64) -> tokio::sync::OwnedMutexGuard<()> {
+    LOCKS.lock((universe_id, user_id)).await
 }
 
-/// Ordre de prise des verrous de deux joueurs : toujours la plus petite bande d'abord (deux
-/// échanges croisés ne s'attendent pas l'un l'autre), et une seule fois si les deux joueurs
-/// tombent sur la même bande (le mutex n'est pas réentrant).
-fn pair_stripes(universe_id: ObjectId, a: u64, b: u64) -> (usize, Option<usize>) {
-    let (x, y) = (stripe(universe_id, a), stripe(universe_id, b));
-    match x.cmp(&y) {
-        std::cmp::Ordering::Equal => (x, None),
-        std::cmp::Ordering::Less => (x, Some(y)),
-        std::cmp::Ordering::Greater => (y, Some(x)),
-    }
-}
-
-/// Verrouille deux joueurs à la fois (proposer ou accepter un échange les engage tous deux).
-/// Même règle que [`lock`] : ne pas reprendre le verrou d'un de ces joueurs en le tenant.
-pub async fn lock_pair(universe_id: ObjectId, a: u64, b: u64) -> (tokio::sync::MutexGuard<'static, ()>, Option<tokio::sync::MutexGuard<'static, ()>>) {
-    let (first, second) = pair_stripes(universe_id, a, b);
-    let first = LOCKS[first].lock().await;
-    let second = match second {
-        Some(i) => Some(LOCKS[i].lock().await),
-        None => None,
-    };
+/// Verrouille deux joueurs à la fois (proposer ou accepter un échange les engage tous deux),
+/// toujours dans le même ordre : deux échanges croisés ne s'attendent pas l'un l'autre. Un seul
+/// verrou si c'est le même joueur. Même règle que [`lock`] : ne pas reprendre le verrou d'un de ces
+/// joueurs en le tenant.
+pub async fn lock_pair(universe_id: ObjectId, a: u64, b: u64) -> (tokio::sync::OwnedMutexGuard<()>, Option<tokio::sync::OwnedMutexGuard<()>>) {
+    let first = lock(universe_id, a.min(b)).await;
+    let second = if a == b { None } else { Some(lock(universe_id, a.max(b)).await) };
     (first, second)
 }
 
@@ -235,50 +209,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_players_are_locked_in_a_fixed_order_and_once_per_stripe() {
-        let u = ObjectId::new();
-        let (first, second) = pair_stripes(u, 1, 2);
-        assert_eq!(pair_stripes(u, 2, 1), (first, second), "same order whoever proposes");
-        if let Some(s) = second {
-            assert!(first < s);
-        }
-        assert_eq!(pair_stripes(u, 5, 5), (stripe(u, 5), None));
-    }
-
     #[tokio::test]
     async fn locking_a_pair_twice_in_opposite_orders_does_not_deadlock() {
         let u = ObjectId::new();
+        let soon = std::time::Duration::from_secs(5);
         for (a, b) in [(1, 2), (3, 3), (10, 77)] {
-            let guards = lock_pair(u, a, b).await;
-            drop(guards);
-            let guards = lock_pair(u, b, a).await;
-            assert!(LOCKS[stripe(u, a)].try_lock().is_err());
-            drop(guards);
-            assert!(LOCKS[stripe(u, a)].try_lock().is_ok());
+            let crossed = async {
+                for _ in 0..50 {
+                    tokio::join!(async { let _g = lock_pair(u, a, b).await; tokio::task::yield_now().await }, async { let _g = lock_pair(u, b, a).await; tokio::task::yield_now().await });
+                }
+            };
+            tokio::time::timeout(soon, crossed).await.expect("no deadlock");
         }
     }
 
-    /// Audit n°3 : des joueurs voisins d'univers du même processus se répartissent sur les cases.
-    #[test]
-    fn players_spread_over_the_locks() {
-        let used: std::collections::HashSet<usize> = (0..256u64).map(|i| stripe(ObjectId::new(), 1_000_000_000_000_000 + (i << 22))).collect();
-        assert!(used.len() > 48, "{} cases", used.len());
-    }
-
-    #[test]
-    fn the_same_player_always_takes_the_same_lock() {
+    /// Audit n°6, V9 : aucun autre joueur n'attend, quel que soit leur nombre.
+    #[tokio::test]
+    async fn a_held_player_holds_nobody_else() {
         let u = ObjectId::new();
-        assert_eq!(stripe(u, 42), stripe(u, 42));
-        assert!(stripe(u, 42) < STRIPES);
+        let _held = lock(u, 7).await;
+        for user in (8..600).chain([7 << 22]) {
+            tokio::time::timeout(std::time::Duration::from_secs(1), lock(u, user)).await.expect("free");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), lock(ObjectId::new(), 7)).await.expect("other universe");
     }
 
     #[tokio::test]
     async fn a_second_start_waits_for_the_first() {
         let u = ObjectId::new();
         let first = lock(u, 7).await;
-        assert!(LOCKS[stripe(u, 7)].try_lock().is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), lock(u, 7)).await.is_err());
         drop(first);
-        assert!(LOCKS[stripe(u, 7)].try_lock().is_ok());
+        tokio::time::timeout(std::time::Duration::from_secs(1), lock(u, 7)).await.expect("released");
     }
 }

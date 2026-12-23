@@ -183,12 +183,12 @@ fn time_job() -> timer::Job {
 }
 
 /// Lit tous les univers et arme le minuteur. Rappelé à chaque `ready` (reconnexion comprise).
-pub async fn setup_universal_time() {
+pub async fn setup_universal_time() -> bool {
     let universes = match Universe::get_all_universes().await {
         Ok(u) => u,
         Err(e) => {
             eprintln!("Failed to get universes for universal time setup: {:?}", e);
-            return;
+            return false;
         }
     };
     let _exclusive = TIME_TIMER.exclusive().await;
@@ -200,6 +200,7 @@ pub async fn setup_universal_time() {
     let delay = delay_until_next(&pending, now);
     TIME_TIMER.restart(delay, time_job());
     println!("Universal Time system initialized: {} universes. Next event in {:?}s", pending.len(), delay);
+    true
 }
 
 /// Replanifie la prochaine phase d'un seul univers ; les annonces des autres ne bougent pas.

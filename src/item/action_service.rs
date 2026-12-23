@@ -170,6 +170,9 @@ fn bounded(stat: &Stat, v: f64) -> f64 {
 pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, target: Option<u64>, spot: crate::item::spot::UseSpot) -> Result<UseOutcome, Error> {
     use crate::database::characters::get_character_by_user_id;
 
+    // Un usage à la fois pour le lanceur et la cible : la condition et les montants sont calculés sur
+    // des fiches que personne d'autre ne change avant l'écriture (audit n°6, E2).
+    let locks = crate::occupation::lock_pair(universe_id, caster, target.unwrap_or(caster)).await;
     let mut caster_ch = get_character_by_user_id(universe_id, caster).await?.ok_or("item_action__no_character")?;
     crate::trade::service::ensure_not_trading(universe_id, caster).await?;
     crate::theft::service::ensure_not_stealing(universe_id, caster).await?;
@@ -366,6 +369,8 @@ pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, tar
             Err(e) => return Err(e),
         }
     }
+
+    drop(locks);
 
     let target_name = target_ch.as_ref().map(|c| c.name.clone());
     let mut audit = crate::audit::Audit::new(universe_id, "item.use_on")
@@ -754,6 +759,45 @@ mod tests {
             crate::erasure::erase_universe(u).await.unwrap();
             assert!(landed >= 8, "{landed}");
             assert_eq!(left, StatValue::I64(100 - landed));
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit6_tests {
+    use super::*;
+    use crate::database::characters::get_character_by_user_id;
+    use crate::database::stats::{Stat, StatValue};
+    use crate::item::eco_test_support as eco;
+    use crate::test_support::{block_on, random_id};
+
+    /// Audit n°6, E2 : des usages simultanés d'un objet non consommé relisent la condition ; 10 mana à
+    /// 5 par usage en permettent deux.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn simultaneous_uses_check_the_condition_again() {
+        block_on(async {
+            let (u, _) = eco::universe().await;
+            let mana = Stat {
+                _id: ObjectId::new(), universe_id: u, name: "mana".into(), base_value: StatValue::I64(10), formula: None, min: Some(StatValue::I64(0)),
+                max: Some(StatValue::I64(100)), modifiers: vec![], hidden: false,
+            };
+            mana.insert_stat().await.unwrap();
+            let stats = vec![mana];
+            let wand = eco::item(u, "Baguette").await;
+            let action = crate::item::action::parse_action("consommé: non\ncondition: lanceur.mana >= 5\nlanceur mana: -5 immédiat", wand, u, &stats, &[]).unwrap();
+            crate::database::item_actions::set(u, wand, action.as_ref()).await.unwrap();
+            let user = random_id();
+            let me = eco::player(u, user, 5).await;
+            Inventory::add_item_to_inventory(u, me, HolderType::Character, wand, 1).await.unwrap();
+            let mut sheet = get_character_by_user_id(u, user).await.unwrap().unwrap();
+            sheet.stats = stats;
+            sheet.update_with_optional_session(None).await.unwrap();
+            let nowhere = crate::item::spot::UseSpot { command_channel: None, salon: None };
+            let uses = (0..5).map(|_| tokio::spawn(async move { use_item(u, user, wand, None, nowhere).await.is_ok() }));
+            let accepted = futures::future::join_all(uses).await.into_iter().filter(|r| *r.as_ref().unwrap()).count();
+            let sheet = get_character_by_user_id(u, user).await.unwrap().unwrap();
+            assert_eq!((accepted, &sheet.stats[0].base_value), (2, &StatValue::I64(0)));
         });
     }
 }

@@ -37,6 +37,25 @@ where
 /// Délai avant de retenter un élément échu dont la finalisation a échoué sur une erreur de la base.
 pub const RETRY_SECS: u64 = 60;
 
+/// Lance `setup` en tâche de fond, et la recommence tant que la base n'a pas pu être lue (`false`).
+/// Les `setup()` ne tournent qu'au premier `ready` Discord : rien d'autre ne les rappellerait.
+pub fn until_ready<F, Fut>(setup: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    tokio::spawn(async move {
+        while !setup().await {
+            tokio::time::sleep(Duration::from_secs(RETRY_SECS)).await;
+        }
+    });
+}
+
+/// Vrai si l'élément se termine nettement après son échéance (bot arrêté) : le joueur en est prévenu.
+pub fn is_late(end_timestamp: u64, now: u64) -> bool {
+    now > end_timestamp.saturating_add(2 * RETRY_SECS)
+}
+
 /// Vérifie qu'un élément a bien été retiré de la base par ce traitement-ci.
 ///
 /// La finalisation d'un craft ou d'un loot supprime son document dans la même transaction que la
@@ -178,6 +197,13 @@ impl Timer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_due_item_is_late_only_after_two_retries() {
+        assert!(!super::is_late(1000, 1000 + 2 * super::RETRY_SECS));
+        assert!(super::is_late(1000, 1001 + 2 * super::RETRY_SECS));
+        assert!(!super::is_late(1000, 10));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

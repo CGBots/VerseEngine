@@ -124,6 +124,10 @@ pub async fn erase_again(universe_id: ObjectId, user_id: u64) -> Result<(), Erro
 
 /// Tout ou rien. Le groupe n'est touché que s'il est arrêté : s'il vient de partir, rien n'est fait.
 async fn erase(c: &Character) -> Result<(), Error> {
+    crate::database::db_client::retrying(|| erase_once(c)).await
+}
+
+async fn erase_once(c: &Character) -> Result<(), Error> {
     let client = get_db_client().await;
     let db = client.database(VERSEENGINE_DB_NAME);
     let coll = |name: &str| db.collection::<Document>(name);

@@ -92,6 +92,12 @@ async fn submit_recipe_for_approval(
     use futures::TryStreamExt;
     use crate::tr_locale;
 
+    // Dit tout de suite à l'auteur, plutôt qu'au modérateur au moment de valider.
+    if let Err(key) = crate::utility::recipe_parser::RecipeParser::parse(&content, server.universe_id).await {
+        if key == "recipe__invalid_quantity" {
+            return Err(key.into());
+        }
+    }
     let locale = ctx.locale().unwrap_or("fr");
 
     let buttons = vec![

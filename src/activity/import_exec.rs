@@ -451,7 +451,7 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
         Some((r, ..)) => pause_moves(&r.groups).await,
         None => vec![],
     };
-    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice())), world.as_ref(), &renames).await;
+    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice())), world.as_ref(), &renames, p).await;
     if saved.is_err() {
         for g in paused {
             crate::travel::logic::add_move(g).await;
@@ -488,9 +488,9 @@ async fn pause_moves(groups: &[crate::database::travel::TravelGroup]) -> Vec<cra
     let ids: std::collections::HashSet<ObjectId> = groups.iter().map(|g| g._id).collect();
     let paused: Vec<_> = crate::travel::logic::MOVES.lock().await.iter().filter(|m| ids.contains(&m._id)).cloned().collect();
     for g in &paused {
-        if let Some(&first) = g.members.first() {
-            crate::travel::logic::remove_move(g.universe_id, first).await;
-        }
+        // Son tour pris : une étape en cours d'écriture se termine avant l'import.
+        let _turn = crate::travel::logic::GROUPS.lock(g._id).await;
+        crate::travel::logic::forget_group(g._id).await;
     }
     paused
 }
@@ -603,6 +603,7 @@ async fn save_in_transaction(
     removal: Option<(&Removal, &RemovalChoices, Option<&Place>, &[u64])>,
     world: Option<&crate::activity::universe_file_world::WorldWrites>,
     renames: &Renames,
+    job: &Provisioner,
 ) -> mongodb::error::Result<()> {
     let client = crate::database::db_client::get_db_client().await;
     let db = client.database(VERSEENGINE_DB_NAME);
@@ -635,6 +636,7 @@ async fn save_in_transaction(
         if let Some(world) = world {
             crate::activity::universe_file_world::write_in_session(&mut session, world).await?;
         }
+        job.finish_with_session(&mut session).await?;
         Ok(())
     }
     .await;

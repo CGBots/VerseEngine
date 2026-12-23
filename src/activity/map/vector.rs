@@ -48,7 +48,7 @@ impl std::fmt::Debug for VectorSource {
 type Cache = Mutex<HashMap<(ObjectId, u64), Option<Arc<VectorSource>>>>;
 
 /// Temps accordé aux contours d'une carte (une carte honnête en demande une fraction de seconde).
-const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+pub const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Les contours de cette version de la carte sont-ils déjà calculés (ou abandonnés) ?
 pub fn is_ready(map_id: ObjectId, updated_at: u64) -> bool {
@@ -62,15 +62,29 @@ fn cache() -> &'static Cache {
 
 /// Cellules de la carte `map_id` (version `updated_at`), calculées au premier appel.
 pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc<VectorSource>> {
+    source_within(map_id, updated_at, pack, SOURCE_BUDGET).flatten()
+}
+
+/// Calcule et garde les contours en `budget` au plus. Faux : pas fini, à reprendre avec plus de
+/// temps ; au bout de [`SOURCE_BUDGET`], la carte est gardée sans contours et la réponse est vraie.
+pub fn prepare(map_id: ObjectId, updated_at: u64, pack: &PackCells, budget: std::time::Duration) -> bool {
+    source_within(map_id, updated_at, pack, budget).is_some()
+}
+
+/// `None` : `budget` dépassé, plus court que [`SOURCE_BUDGET`] ; rien n'est gardé.
+fn source_within(map_id: ObjectId, updated_at: u64, pack: &PackCells, budget: std::time::Duration) -> Option<Option<Arc<VectorSource>>> {
     if !pack.is_consistent() || pack.real == 0 {
-        return None;
+        return Some(None);
     }
     let key = (map_id, updated_at);
     if let Some(s) = cache().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return s.clone();
+        return Some(s.clone());
     }
     let points = pack.points();
-    let cells = crate::activity::heavy::with_budget(SOURCE_BUDGET, || voronoi_cells(&points, &triangulate(&points), pack.real as usize));
+    let cells = crate::activity::heavy::with_budget(budget, || voronoi_cells(&points, &triangulate(&points), pack.real as usize));
+    if cells.is_err() && budget < SOURCE_BUDGET {
+        return None;
+    }
     if cells.is_err() {
         tracing::warn!(%map_id, cells = pack.real, "carte : contours trop longs à calculer, affichée sans eux");
     }
@@ -84,7 +98,7 @@ pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc
         }
     }
     map.insert(key, src.clone());
-    src
+    Some(src)
 }
 
 /// Contours envoyés au client (chemins SVG, coordonnées de la carte).

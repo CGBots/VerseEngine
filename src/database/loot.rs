@@ -18,6 +18,10 @@ pub struct PlayerLoot {
     /// Objets trouvés, avec leur quantité (avant : un nom par exemplaire, toujours lu).
     #[serde(deserialize_with = "read_items")]
     pub items: crate::loot::Haul,
+    /// Identifiants de ces objets (nom au moment de la fouille, identifiant) : un objet renommé
+    /// entre-temps est quand même livré (audit n°6, E5). Absent des fouilles plus anciennes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_ids: Vec<(String, ObjectId)>,
     pub start_timestamp: u64,
     pub end_timestamp: u64,
     pub is_finished: bool,

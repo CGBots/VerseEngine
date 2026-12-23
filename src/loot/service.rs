@@ -170,6 +170,7 @@ async fn draw_tables(
 ) -> Result<Drawn, Error> {
     let channel_table = table_in_session(session, universe_id, channel_id, "loot_table__error_fetching_channel_table").await?;
     let category_table = table_in_session(session, universe_id, category_id, "loot_table__error_fetching_category_table").await?;
+    let channel_drawn = channel_table.is_some();
 
     let mut looted = Vec::new();
     let mut delay = 0;
@@ -184,19 +185,22 @@ async fn draw_tables(
         looted.extend(items);
         to_save.extend(changed);
     }
+    // La recharge d'une table ne se contourne jamais (décision du 23/12/2026) : une catégorie en
+    // recharge n'est pas tirée, même si le salon a donné quelque chose, et la sienne ne repart pas.
+    // La fouille n'est refusée que si aucune table n'a pu être tirée : un salon tiré sans succès
+    // est une fouille vide, et sa recharge compte.
     if let Some(table) = category_table {
         let last = table.last_loot.as_ref().and_then(|l| l.get(character_key)).copied();
-        // Comme la commande d'origine : la recharge de la catégorie ne bloque que si le salon
-        // n'a rien donné.
-        if let Some(remaining_secs) = cooldown_remaining(table.rate_limit, last, now) {
-            if looted.is_empty() {
-                return Ok(Drawn::RateLimited(remaining_secs));
+        match cooldown_remaining(table.rate_limit, last, now) {
+            Some(remaining_secs) if !channel_drawn => return Ok(Drawn::RateLimited(remaining_secs)),
+            Some(_) => {}
+            None => {
+                let (items, d, changed) = roll_table(character_key, table);
+                delay = delay.max(d);
+                looted.extend(items);
+                to_save.extend(changed);
             }
         }
-        let (items, d, changed) = roll_table(character_key, table);
-        delay = delay.max(d);
-        looted.extend(items);
-        to_save.extend(changed);
     }
     save_tables(session, &to_save).await?;
     let emptied = to_save.iter().filter(|t| t.entries.is_empty()).map(|t| t.channel_id).collect();
@@ -237,12 +241,18 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, locale: &str, 
             }
             if total_delay > 0 {
                 let start = crate::craft::logic::now_secs();
+                let items: crate::loot::Haul = count_items(looted).into_iter().collect();
+                let mut item_ids = Vec::with_capacity(items.len());
+                for (name, _) in &items {
+                    item_ids.extend(get_item_by_name(universe_id, name).await?.map(|i| (name.clone(), i._id)));
+                }
                 let player_loot = PlayerLoot {
                     _id: None,
                     universe_id,
                     user_id,
                     server_id: guild_id,
-                    items: count_items(looted).into_iter().collect(),
+                    items,
+                    item_ids,
                     start_timestamp: start,
                     end_timestamp: start.saturating_add(total_delay),
                     is_finished: false,
@@ -465,6 +475,67 @@ mod audit3_tests {
             .unwrap();
             assert_eq!(start(&http, guild, user, "fr", FarmSpot::Position).await.unwrap_err().to_string(), "loot_table__no_loot_found");
             assert!(matches!(start(&http, guild, user, "fr", FarmSpot::Position).await.unwrap(), FarmOutcome::RateLimited { .. }));
+        });
+    }
+
+    async fn table(u: ObjectId, channel_id: u64, name: &str, probability: f64, rate_limit: Option<u64>, delay: Option<u64>) {
+        let entries = vec![LootTableEntry::Item(LootTableItem { name: name.into(), probability, min: 1, max: 1, stock: None, secret: false })];
+        LootTable { _id: None, universe_id: u, channel_id, entries, raw_text: String::new(), rate_limit, delay, last_loot: None }.save_or_update().await.unwrap();
+    }
+
+    /// Décision du 23/12/2026 : la recharge d'une table ne se contourne jamais, même si l'autre
+    /// table de la fouille a donné quelque chose.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn no_table_skips_its_cooldown() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            const DAY: Option<u64> = Some(86_400);
+            let spot = || FarmSpot::Channel { channel_id: 6, category_id: Some(5) };
+
+            // Le salon donne toujours, la catégorie une fois par jour.
+            let (u, guild) = universe().await;
+            let user = random_id();
+            player(u, user, 5).await;
+            let (relic, stone) = (item(u, "Relique").await, item(u, "Caillou").await);
+            table(u, 5, "Relique", 100.0, DAY, None).await;
+            table(u, 6, "Caillou", 100.0, None, None).await;
+            for _ in 0..10 {
+                start(&http, guild, user, "fr", spot()).await.unwrap();
+            }
+            assert_eq!((total(u, relic).await, total(u, stone).await), (1, 10));
+
+            // Catégorie seule : refusée pendant sa recharge.
+            let elsewhere = FarmSpot::Channel { channel_id: 7, category_id: Some(5) };
+            assert!(matches!(start(&http, guild, user, "fr", elsewhere).await.unwrap(), FarmOutcome::RateLimited { .. }));
+
+            // Salon à recharge qui ne donne rien, catégorie en recharge : la fouille vide compte.
+            table(u, 6, "Caillou", 1e-9, DAY, None).await;
+            assert_eq!(start(&http, guild, user, "fr", spot()).await.unwrap_err().to_string(), "loot_table__no_loot_found");
+            assert!(matches!(start(&http, guild, user, "fr", spot()).await.unwrap(), FarmOutcome::RateLimited { .. }));
+        });
+    }
+
+    /// Audit n°6, E5 : un objet renommé pendant une fouille à délai est quand même livré.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn an_item_renamed_during_a_search_is_delivered() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            let (u, guild) = universe().await;
+            let user = random_id();
+            player(u, user, 5).await;
+            let gem = item(u, "Gemme").await;
+            table(u, 5, "Gemme", 100.0, None, Some(1)).await;
+            assert!(matches!(start(&http, guild, user, "fr", FarmSpot::Position).await.unwrap(), FarmOutcome::Started { .. }));
+            db().await.collection::<Document>(crate::database::db_namespace::ITEM_COLLECTION_NAME).update_one(doc! {"_id": gem}, doc! {"$set": {"item_name": "Rubis"}}).await.unwrap();
+            for _ in 0..80 {
+                if total(u, gem).await > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(total(u, gem).await, 1);
         });
     }
 }
