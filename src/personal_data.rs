@@ -43,6 +43,10 @@ pub struct Source {
     pub hide: &'static [&'static str],
 }
 
+/// Seuls champs montrés d'une fouille en cours : un champ ajouté plus tard ne dira pas ce qu'elle a
+/// trouvé (audit n°7, J1).
+const LOOT_SHOWN: &[&str] = &["_id", "universe_id", "user_id", "server_id", "start_timestamp", "end_timestamp", "is_finished"];
+
 /// Toutes les sources (les personnages et leurs inventaires sont lus à part).
 pub fn sources() -> Vec<Source> {
     let mut all = vec![];
@@ -57,8 +61,8 @@ pub fn sources() -> Vec<Source> {
         Source { collection: "properties", filter: |u| doc! {"$or": [{"owner_id": u}, {"authorized": u}, {"created_by": u}]}, hide: &[] },
         Source { collection: "property_intrusions", filter: |u| doc! {"intruder_id": u}, hide: &[] },
         Source { collection: "crafts", filter: |u| doc! {"user_id": u}, hide: &[] },
-        // Le butin tiré n'est connu qu'à la fin de la fouille.
-        Source { collection: "loots", filter: |u| doc! {"user_id": u}, hide: &["items"] },
+        // Le butin tiré n'est connu qu'à la fin de la fouille : voir [`LOOT_SHOWN`].
+        Source { collection: "loots", filter: |u| doc! {"user_id": u}, hide: &[] },
         // Sans l'empreinte de son jeton.
         Source { collection: "activity_sessions", filter: |u| doc! {"user_id": u}, hide: &["_id"] },
         Source { collection: "shuttle_rides", filter: |u| doc! {"members": u}, hide: &[] },
@@ -194,6 +198,9 @@ pub async fn collect(user_id: u64, now: u64) -> mongodb::error::Result<Value> {
     }
     for s in sources().into_iter() {
         let mut docs: Vec<Document> = db.collection::<Document>(s.collection).find((s.filter)(&u)).await?.try_collect().await?;
+        if s.collection == "loots" {
+            docs.iter_mut().for_each(redact_loot);
+        }
         if s.collection == "audit_log" {
             let universes: HashSet<ObjectId> = docs.iter().filter_map(|d| d.get_object_id("universe_id").ok()).collect();
             let known = stat_names(&db, universes.into_iter().map(Bson::ObjectId).collect()).await?;
@@ -216,6 +223,10 @@ pub async fn my_data(ctx: Context<'_>) -> Result<(), Error> {
     let result = send(ctx.serenity_context().http.as_ref(), ctx.author().id.get(), locale).await;
     let Ok(_) = reply(ctx, result).await else { return Err("reply__reply_failed".into()) };
     Ok(())
+}
+
+fn redact_loot(loot: &mut Document) {
+    *loot = std::mem::take(loot).into_iter().filter(|(k, _)| LOOT_SHOWN.contains(&k.as_str())).collect();
 }
 
 /// Rassemble les données du joueur et les lui envoie en message privé (commande et activité).
@@ -288,6 +299,14 @@ mod tests {
         assert!(entry("settings.stat_value", Some("9"), value("Corruption")).is_none());
         assert!(entry("settings.stat_value", Some("9"), value("Force")).unwrap().to_string().contains("4242"));
         assert_eq!(entry("theft.start", Some("7"), doc! {"delay_secs": 60}).unwrap().get_document("details").unwrap(), &doc! {"delay_secs": 60}, "his own rows are whole");
+    }
+
+    /// Audit n°7, J1 : rien de ce que la fouille a tiré, même dans un champ ajouté plus tard.
+    #[test]
+    fn a_search_in_progress_does_not_tell_what_it_found() {
+        let mut loot = doc! {"user_id": "7", "end_timestamp": 5_i64, "items": [["Truffe", 1]], "item_ids": [["Truffe", ObjectId::new()]], "later": "Truffe"};
+        redact_loot(&mut loot);
+        assert_eq!(loot, doc! {"user_id": "7", "end_timestamp": 5_i64});
     }
 
     /// Audit n°5, D2 : une collection ajoutée doit être rangée ici ou dans [`sources`].

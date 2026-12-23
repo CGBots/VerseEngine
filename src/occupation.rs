@@ -130,6 +130,23 @@ pub async fn lock(universe_id: ObjectId, user_id: u64) -> tokio::sync::OwnedMute
     LOCKS.lock((universe_id, user_id)).await
 }
 
+/// Verrouille les compagnons de `actor`, dont on tient déjà le verrou : aucun ne commence autre
+/// chose pendant que son groupe part (audit n°7, V1). On n'attend que dans l'ordre des joueurs, comme
+/// [`lock_pair`] : deux départs croisés ne s'attendent pas l'un l'autre.
+///
+/// # Errors
+/// `travel__group_member_busy` : un compagnon commence une action.
+pub async fn lock_companions(universe_id: ObjectId, actor: u64, members: &[u64]) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, Error> {
+    let mut others: Vec<u64> = members.iter().copied().filter(|m| *m != actor).collect();
+    others.sort_unstable();
+    others.dedup();
+    let mut held = Vec::with_capacity(others.len());
+    for m in others {
+        held.push(if m > actor { lock(universe_id, m).await } else { LOCKS.try_lock((universe_id, m)).ok_or("travel__group_member_busy")? });
+    }
+    Ok(held)
+}
+
 /// Verrouille deux joueurs à la fois (proposer ou accepter un échange les engage tous deux),
 /// toujours dans le même ordre : deux échanges croisés ne s'attendent pas l'un l'autre. Un seul
 /// verrou si c'est le même joueur. Même règle que [`lock`] : ne pas reprendre le verrou d'un de ces

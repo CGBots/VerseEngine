@@ -357,6 +357,17 @@ pub struct DiscordLeftovers {
     pub roles: usize,
 }
 
+/// Salons et rôles que [`apply_on_discord`] supprime, à noter avant (audit n°7, V7). Dans l'ordre
+/// inverse : la reprise commence par la fin.
+pub fn discord_objects(removal: &Removal, place_channels: &[u64]) -> Vec<crate::provisioning::Created> {
+    use crate::provisioning::Created;
+    let channels = removal.roads.iter().map(|r| r.channel_id).chain(place_channels.iter().copied()).chain(removal.places.iter().map(|p| p.category_id));
+    let mut all: Vec<Created> = channels.map(|channel_id| Created::Channel { channel_id }).collect();
+    all.extend(removal.places.iter().map(|p| Created::Role { guild_id: p.server_id, role_id: p.role }));
+    all.reverse();
+    all
+}
+
 /// Rôle du lieu de départ aux joueurs déplacés, puis suppression des salons, catégories et
 /// rôles des lieux et routes supprimés. Un objet déjà absent compte comme supprimé.
 pub async fn apply_on_discord(http: &std::sync::Arc<Http>, removal: &Removal, start: Option<&Place>, place_channels: &[u64], on_step: &(dyn Fn() + Sync)) -> DiscordLeftovers {

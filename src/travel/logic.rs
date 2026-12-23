@@ -710,7 +710,7 @@ pub async fn revoke_road_access(http: &Http, road_channel_id: u64, user_id: u64)
 /// Enregistre un nouveau voyage pour un groupe de joueurs et initialise le mouvement.
 /// 
 /// **Étapes clés :**
-/// 1. **Validation :** Vérifie qu'aucun membre n'est en train de crafter.
+/// 1. **Validation :** Le groupe compte toujours les membres contrôlés, et aucun n'est occupé.
 /// 2. **Initialisation :** Définit les flags `is_in_move`, `is_end`, et les timestamps de départ.
 /// 3. **Gestion des Rôles :** Retire le rôle du lieu de départ pour tous les membres.
 /// 4. **Multi-serveur :** Si la route se trouve sur un autre serveur Discord :
@@ -721,23 +721,28 @@ pub async fn revoke_road_access(http: &Http, road_channel_id: u64, user_id: u64)
 ///
 /// Tout se passe dans une tâche à part : une requête coupée (connexion fermée) n'arrête pas un
 /// départ à mi-chemin (audit n°6, V5). Le groupe est dans la file avant tout appel à Discord.
-pub async fn add_travel(http: Arc<Http>, guild_id: u64, player_move: TravelGroup) -> Result<(), anyhow::Error> {
-    tokio::spawn(depart(http, guild_id, player_move)).await?
+///
+/// `actor` : qui fait partir le groupe ; l'appelant tient son verrou d'occupation. Les membres de
+/// `player_move` sont ceux dont le départ a été contrôlé : si le groupe a changé depuis, il ne part
+/// pas (audit n°7, V1).
+pub async fn add_travel(http: Arc<Http>, guild_id: u64, actor: u64, player_move: TravelGroup) -> Result<(), anyhow::Error> {
+    tokio::spawn(depart(http, guild_id, actor, player_move)).await?
 }
 
-async fn depart(http: Arc<Http>, guild_id: u64, mut player_move: TravelGroup) -> Result<(), anyhow::Error> {
+async fn depart(http: Arc<Http>, guild_id: u64, actor: u64, mut player_move: TravelGroup) -> Result<(), anyhow::Error> {
     let is_starting_from_place = player_move.distance_traveled == 0.0 && player_move.source_id.is_some() && {
         // Position en base : l'appelant a déjà placé sa copie sur la route.
         let now_at = crate::database::travel::get_group_by_id(player_move.universe_id, player_move._id).await?;
         now_at.is_some_and(|g| g.actual_space_type == SpaceType::Place)
     };
+    let key = |e: crate::discord::poise_structs::Error| anyhow::anyhow!(e.to_string());
+    let companions = crate::occupation::lock_companions(player_move.universe_id, actor, &player_move.members).await.map_err(key)?;
     let turn = GROUPS.lock(player_move._id).await;
-    // Vérifier si un craft est en cours pour l'un des membres
-    for &user_id in &player_move.members {
-        if let Ok(Some(_)) = crate::database::craft::PlayerCraft::get_by_user_id(player_move.universe_id, user_id).await {
-            return Err(anyhow::anyhow!("travel__cannot_move_while_crafting"));
-        }
+    let stored = crate::database::travel::get_group_by_id(player_move.universe_id, player_move._id).await?;
+    if stored.is_none_or(|g| g.members != player_move.members) {
+        return Err(anyhow::anyhow!("travel__group_changed"));
     }
+    crate::occupation::ensure_group_can_travel(player_move.universe_id, actor, &player_move.members).await.map_err(key)?;
 
     // Étape de départ, finie à 'now' : la vraie vitesse est calculée juste après.
     let now = Utc::now().timestamp() as u64;
@@ -770,6 +775,7 @@ async fn depart(http: Arc<Http>, guild_id: u64, mut player_move: TravelGroup) ->
         }
     };
     drop(turn);
+    drop(companions);
     departure_on_discord(http, guild_id, player_move, first_step, is_starting_from_place).await;
     Ok(())
 }

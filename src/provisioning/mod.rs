@@ -217,7 +217,7 @@ impl Provisioner {
         // Avant l'écriture en base : une tâche vivante n'est jamais prise pour une interrompue.
         started_here().insert(id);
         jobs().await
-            .insert_one(Job { _id: id, kind: kind.into(), universe_id, status: JobStatus::Running, created: vec![], updated_at: now_secs() })
+            .insert_one(Job { _id: id, kind: kind.into(), universe_id, status: JobStatus::Running, created: vec![], to_delete: vec![], updated_at: now_secs() })
             .await?;
         p.job_id = Some(id);
         p.set_total(total);
@@ -330,9 +330,12 @@ impl Provisioner {
 
     /// Clôt la tâche dans la transaction qui la termine : à partir de là, un arrêt du bot ne défait
     /// plus ce qui a été créé (les suppressions et renommages qui suivent ne s'annulent pas).
-    pub async fn finish_with_session(&self, session: &mut mongodb::ClientSession) -> mongodb::error::Result<()> {
+    ///
+    /// `to_delete` : salons et rôles à supprimer ensuite de Discord. Notés dans la tâche, ils le
+    /// sont au démarrage suivant si le bot s'arrête avant (audit n°7, V7).
+    pub async fn finish_with_session(&self, session: &mut mongodb::ClientSession, to_delete: &[Created]) -> mongodb::error::Result<()> {
         if let Some(id) = self.job_id {
-            jobs().await.update_one(doc! {"_id": id}, doc! {"$set": {"status": "Done", "created": [], "updated_at": now_secs() as i64}}).session(session).await?;
+            jobs().await.update_one(doc! {"_id": id}, doc! {"$set": {"status": "Done", "created": [], "to_delete": to_bson(to_delete)?, "updated_at": now_secs() as i64}}).session(session).await?;
         }
         Ok(())
     }
@@ -344,7 +347,7 @@ impl Provisioner {
             p.done = p.total.max(p.done);
         });
         if let Some(id) = self.job_id {
-            let _ = jobs().await.update_one(doc! {"_id": id}, doc! {"$set": {"status": "Done", "updated_at": now_secs() as i64}}).await;
+            let _ = jobs().await.update_one(doc! {"_id": id}, doc! {"$unset": {"to_delete": ""}, "$set": {"status": "Done", "updated_at": now_secs() as i64}}).await;
         }
         self.created.clear();
     }
@@ -435,6 +438,9 @@ pub struct Job {
     pub universe_id: Option<ObjectId>,
     pub status: JobStatus,
     pub created: Vec<Created>,
+    /// Tâche réussie : objets Discord encore à supprimer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_delete: Vec<Created>,
     pub updated_at: u64,
 }
 
@@ -456,7 +462,22 @@ fn started_here() -> std::sync::MutexGuard<'static, std::collections::HashSet<Ob
 /// commencées sont vivantes : on n'y touche pas.
 pub async fn rollback_interrupted_jobs(http: &Http) -> mongodb::error::Result<usize> {
     let alive: Vec<ObjectId> = started_here().iter().copied().collect();
+    finish_interrupted_deletions_where(http, doc! {"_id": {"$nin": &alive}}).await?;
     rollback_interrupted_jobs_where(http, doc! {"_id": {"$nin": alive}}).await
+}
+
+/// Finit les suppressions Discord des tâches réussies juste avant un arrêt du bot. Une suppression
+/// refusée est abandonnée, comme pendant l'import : elle est écrite au journal du bot.
+async fn finish_interrupted_deletions_where(http: &Http, filter: mongodb::bson::Document) -> mongodb::error::Result<()> {
+    let mut f = doc! {"status": "Done", "to_delete.0": {"$exists": true}};
+    f.extend(filter);
+    let stopped: Vec<Job> = jobs().await.find(f).await?.try_collect().await?;
+    for job in &stopped {
+        let left = rollback_entries(http, &job.to_delete, None).await;
+        println!("[provisioning] job {} ({}): deletions finished, {} left on Discord", job._id, job.kind, left.len());
+        jobs().await.update_one(doc! {"_id": job._id}, doc! {"$unset": {"to_delete": ""}, "$set": {"updated_at": now_secs() as i64}}).await?;
+    }
+    Ok(())
 }
 
 /// Comme [`rollback_interrupted_jobs`], limité aux tâches qui vérifient `filter` (tests).
@@ -623,5 +644,35 @@ mod tests {
                 assert!(!exists_channel(&http, place.category_id).await);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod audit7_tests {
+    use super::*;
+    use crate::item::eco_test_support::fake_discord;
+    use crate::test_support::{block_on, random_id};
+
+    /// Audit n°7, V7 : le bot s'arrête entre la fin d'un import et ses suppressions sur Discord ; elles
+    /// sont faites au démarrage suivant, et ce qui a été créé reste.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn deletions_left_by_a_stop_are_finished_at_startup() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            let p = Provisioner::with_job(http.clone(), "test", None, 1).await.unwrap();
+            let job = p.job_id().unwrap();
+            let mut session = get_db_client().await.start_session().await.unwrap();
+            session.start_transaction().await.unwrap();
+            p.finish_with_session(&mut session, &[Created::Channel { channel_id: random_id() }]).await.unwrap();
+            session.commit_transaction().await.unwrap();
+            drop(p); // arrêt brutal
+            let stored = async || jobs().await.find_one(doc! {"_id": job}).await.unwrap().unwrap();
+            assert_eq!((stored().await.to_delete.len(), stored().await.created.len()), (1, 0));
+            assert_eq!(rollback_interrupted_jobs_where(&http, doc! {"_id": job}).await.unwrap(), 0, "a finished job is not undone");
+            finish_interrupted_deletions_where(&http, doc! {"_id": job}).await.unwrap();
+            assert_eq!((stored().await.to_delete.len(), stored().await.status), (0, JobStatus::Done));
+            jobs().await.delete_one(doc! {"_id": job}).await.unwrap();
+        });
     }
 }

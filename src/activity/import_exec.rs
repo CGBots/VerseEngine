@@ -636,7 +636,8 @@ async fn save_in_transaction(
         if let Some(world) = world {
             crate::activity::universe_file_world::write_in_session(&mut session, world).await?;
         }
-        job.finish_with_session(&mut session).await?;
+        let to_delete = removal.map(|(r, _, _, channels)| crate::activity::import_removal::discord_objects(r, channels)).unwrap_or_default();
+        job.finish_with_session(&mut session, &to_delete).await?;
         Ok(())
     }
     .await;

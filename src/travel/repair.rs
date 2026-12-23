@@ -83,6 +83,10 @@ pub async fn place_lost_players(http: &Arc<Http>, bot: u64) -> Result<usize, Err
         // Un joueur impossible à replacer n'empêche pas les autres.
         let placed: Result<bool, Error> = async {
             let Some(place) = last_known_place(universe_id, user_id, since).await? else { return Ok(false) };
+            // Il a pu rejoindre un groupe depuis la lecture (audit n°7, V6).
+            if crate::database::travel::get_group_of_user(universe_id, user_id).await?.is_some() {
+                return Ok(false);
+            }
             crate::teleport::service::teleport_player(http, universe_id, bot, user_id, &place, false).await?;
             Ok(true)
         }
