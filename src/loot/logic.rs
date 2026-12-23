@@ -132,7 +132,7 @@ async fn finalize_loot(mut loot: PlayerLoot) -> Result<Option<PlayerLoot>, crate
 
     match result {
         Ok(_) => {
-            session.commit_transaction().await?;
+            crate::trade::service::commit(&mut session).await?;
             given_ids
                 .iter()
                 .fold(crate::audit::Audit::new(loot.universe_id, "farm.done").by_named(loot.user_id, character.name.clone()).at_position_of(loot.user_id), |a, (id, name, n)| {

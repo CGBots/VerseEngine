@@ -862,13 +862,13 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
         }
     }
 
-    session.commit_transaction().await?;
+    crate::trade::service::commit(&mut session).await?;
     crate::characters::review::decided(message.id.get()).await;
     crate::audit::Audit::new(server.universe_id, "character.accept")
         .by(m.user.id.get())
         .target("player", character_user_id, character.name.clone())
         .detail("name", character.name.clone())
-        .detail_n("stats", character.stats.len() as u64)
+        .detail_n("stats", character.stats.iter().filter(|s| !s.hidden).count() as u64)
         .record();
 
     m.create_response(&ctx, CreateInteractionResponse::Acknowledge).await?;

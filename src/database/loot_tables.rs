@@ -235,7 +235,7 @@ pub async fn merge_duplicates() -> mongodb::error::Result<()> {
         others.insert("_id", doc! {"$ne": kept._id});
         coll.delete_many(others).session(&mut session).await?;
         coll.replace_one(doc! {"_id": kept._id}, &kept).session(&mut session).await?;
-        session.commit_transaction().await?;
+        crate::trade::service::commit(&mut session).await?;
     }
     Ok(())
 }

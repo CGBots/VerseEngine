@@ -89,7 +89,12 @@ pub(crate) async fn values(universe_stats: &[Stat], refs: &[(Who, String)], spac
         if out.contains_key(&(*who, key.clone())) {
             continue;
         }
-        let Some(stat) = universe_stats.iter().find(|s| stat_key(&s.name) == *key) else { continue };
+        let mut named = universe_stats.iter().filter(|s| stat_key(&s.name) == *key);
+        let Some(stat) = named.next() else { continue };
+        // Deux statistiques d'avant l'audit n°8 (F3) portent ce nom : aucune ne décide à la place de l'autre.
+        if named.next().is_some() {
+            return Err("formula__ambiguous_stat".into());
+        }
         let ch = people.iter().find(|(_, w)| w == who).map(|(c, _)| *c).ok_or("item_action__broken")?;
         // Valeur finale, effets compris (texte et booléen : la dernière valeur imposée).
         let value = stat_value(&stat.clone().resolve(space_id, ch.user_id).await?.0);

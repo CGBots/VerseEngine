@@ -89,13 +89,22 @@ fn to_json(mut d: Document, hide: &[&str]) -> Value {
 }
 
 /// Retire des fiches les statistiques cachées aux joueurs (`hidden` : leurs identifiants dans
-/// l'univers, seule source qui compte).
-pub fn strip_hidden_stats(character: &mut Document, hidden: &HashSet<ObjectId>) {
+/// l'univers, seule source qui compte, et leurs noms), et les formules des autres qui les citent
+/// (audit n°8, F9).
+pub fn strip_hidden_stats(character: &mut Document, hidden: &HashMap<ObjectId, Vec<String>>) {
+    // Lettres et chiffres seulement : « Karma secret » s'écrit `karma_secret` dans une formule.
+    let plain = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     if let Ok(stats) = character.get_array_mut("stats") {
         stats.retain(|s| match s {
-            Bson::Document(d) => !d.get_bool("hidden").unwrap_or(false) && !d.get_object_id("_id").is_ok_and(|id| hidden.contains(&id)),
+            Bson::Document(d) => !d.get_bool("hidden").unwrap_or(false) && !d.get_object_id("_id").is_ok_and(|id| hidden.contains_key(&id)),
             _ => true,
         });
+        for s in stats.iter_mut().filter_map(|s| s.as_document_mut()) {
+            let formula = s.get_str("formula").map(plain).unwrap_or_default();
+            if hidden.values().flatten().any(|n| formula.contains(&plain(n))) {
+                s.remove("formula");
+            }
+        }
     }
 }
 
@@ -103,7 +112,8 @@ pub fn strip_hidden_stats(character: &mut Document, hidden: &HashSet<ObjectId>) 
 /// tu : le journal est fait pour les admins (voleur, intrus, auteur).
 fn shown_details(kind: &str) -> &'static [&'static str] {
     match kind {
-        "character.accept" => &["name", "stats"],
+        // Sans le nombre de statistiques : les anciennes entrées comptent aussi les cachées.
+        "character.accept" => &["name"],
         "character.refuse" => &["name", "reason"],
         "character.ban" => &["until", "reason"],
         "settings.stat_value" => &["stat", "value"],
@@ -181,14 +191,17 @@ pub async fn collect(user_id: u64, now: u64) -> mongodb::error::Result<Value> {
     let mut characters: Vec<Document> = db.collection::<Document>("characters").find(doc! {"user_id": &u}).await?.try_collect().await?;
     let ids: Vec<Bson> = characters.iter().filter_map(|c| c.get("_id").cloned()).collect();
     let universes: Vec<Bson> = characters.iter().filter_map(|c| c.get("universe_id").cloned()).collect();
-    let hidden: HashSet<ObjectId> = db
+    let hidden: HashMap<ObjectId, Vec<String>> = db
         .collection::<Document>(STATS_COLLECTION_NAME)
         .find(doc! {"universe_id": {"$in": universes}, "hidden": true})
         .await?
         .try_collect::<Vec<Document>>()
         .await?
         .iter()
-        .filter_map(|d| d.get_object_id("_id").ok())
+        .filter_map(|d| {
+            let names = ["name", "key"].iter().filter_map(|k| d.get_str(*k).ok()).map(str::to_string).collect();
+            Some((d.get_object_id("_id").ok()?, names))
+        })
         .collect();
     characters.iter_mut().for_each(|c| strip_hidden_stats(c, &hidden));
     push("characters", characters.into_iter().map(|d| to_json(d, &[])).collect());
@@ -268,10 +281,11 @@ mod tests {
     #[test]
     fn hidden_stats_and_the_banning_moderator_are_removed() {
         let (secret, shown) = (ObjectId::new(), ObjectId::new());
-        let mut c = doc! {"name": "Aldric", "stats": [{"_id": secret, "name": "Karma secret", "base_value": -42}, {"_id": shown, "name": "Force", "base_value": 3}]};
-        strip_hidden_stats(&mut c, &HashSet::from([secret]));
+        let mut c = doc! {"name": "Aldric", "stats": [{"_id": secret, "name": "Karma secret", "base_value": -42}, {"_id": shown, "name": "Force", "base_value": 3, "formula": "joueur.karma_secret * 2"}, {"_id": ObjectId::new(), "name": "Ruse", "formula": "joueur.force + 1"}]};
+        strip_hidden_stats(&mut c, &HashMap::from([(secret, vec!["Karma secret".to_string()])]));
         let v = to_json(c, &[]).to_string();
-        assert!(!v.contains("Karma") && v.contains("Force"), "{v}");
+        assert!(!v.to_lowercase().contains("karma") && v.contains("Force"), "{v}");
+        assert!(v.contains("joueur.force + 1"), "{v}");
         let bans = sources().into_iter().find(|s| s.collection == "bans").unwrap();
         assert_eq!(bans.hide, &["by"]);
     }

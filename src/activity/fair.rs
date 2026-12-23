@@ -13,6 +13,7 @@ const HALF_LIFE: Duration = Duration::from_secs(600);
 
 struct Waiting {
     who: u64,
+    since: Instant,
     go: oneshot::Sender<Turn>,
 }
 
@@ -29,9 +30,15 @@ impl State {
         self.spent.get(&who).map_or(0.0, |(secs, at)| secs * 0.5f64.powf(now.saturating_duration_since(*at).as_secs_f64() / HALF_LIFE.as_secs_f64()))
     }
 
-    /// Le suivant : le moins servi, puis le premier arrivé.
+    /// Rang : le temps consommé, moins la moitié du temps attendu. Un flot de comptes neufs, qui n'ont
+    /// rien consommé, ne passe pas sans fin devant qui attend déjà (audit n°8, F6).
+    fn rank(&self, w: &Waiting, now: Instant) -> f64 {
+        self.spent(w.who, now) - now.saturating_duration_since(w.since).as_secs_f64() / 2.0
+    }
+
+    /// Le suivant : le rang le plus bas, puis le premier arrivé.
     fn next(&mut self, now: Instant) -> Option<Waiting> {
-        let (i, _) = self.waiting.iter().enumerate().min_by(|(i, a), (j, b)| self.spent(a.who, now).total_cmp(&self.spent(b.who, now)).then(i.cmp(j)))?;
+        let (i, _) = self.waiting.iter().enumerate().min_by(|(i, a), (j, b)| self.rank(a, now).total_cmp(&self.rank(b, now)).then(i.cmp(j)))?;
         Some(self.waiting.remove(i))
     }
 }
@@ -66,7 +73,7 @@ impl FairQueue {
                 return Turn { who, since: Instant::now(), state: self.state.clone() };
             }
             let (go, wait) = oneshot::channel();
-            s.waiting.push(Waiting { who, go });
+            s.waiting.push(Waiting { who, since: Instant::now(), go });
             wait
         };
         wait.await.expect("a waiting turn is always given")
@@ -120,6 +127,18 @@ mod tests {
         let order = order.lock().unwrap();
         assert_eq!((order.len(), order[0]), (31, 2));
         assert_eq!(lock(&queue.state).running, 0);
+    }
+
+    /// Audit n°8, F6 : qui attend depuis longtemps passe avant des comptes neufs arrivés ensuite.
+    #[test]
+    fn a_long_wait_beats_newcomers() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(10);
+        let waiting = |who, since| Waiting { who, since, go: oneshot::channel().0 };
+        let mut s = State { running: 1, waiting: vec![waiting(2, now), waiting(1, start), waiting(3, now)], spent: HashMap::from([(1, (4.0, now))]) };
+        assert_eq!(s.next(now).unwrap().who, 1);
+        s.waiting.push(waiting(1, now));
+        assert_eq!(s.next(now).unwrap().who, 2);
     }
 
     #[tokio::test]

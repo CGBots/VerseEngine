@@ -290,7 +290,7 @@ async fn _apply_place(
 
     match result {
         Ok((name, channel, entry)) => {
-            session.commit_transaction().await?;
+            crate::trade::service::commit(&mut session).await?;
             entry.record();
             Ok((name, channel))
         }

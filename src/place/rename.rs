@@ -85,7 +85,7 @@ pub async fn rename_place(http: &Arc<Http>, place: Place, new_name: &str, source
     session.start_transaction().await?;
     let written = crate::provisioning::rename::write_names_in_session(&mut session, universe_id, &[(place.category_id, new_name.to_string())], &road_names).await;
     match written {
-        Ok(()) => session.commit_transaction().await?,
+        Ok(()) => crate::trade::service::commit(&mut session).await?,
         Err(e) => {
             let _ = session.abort_transaction().await;
             return Err(e);

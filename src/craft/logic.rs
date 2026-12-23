@@ -220,11 +220,26 @@ async fn finalize_all(due: Vec<PlayerCraft>) {
     }
 }
 
+async fn results_exist(recipe: &Recipe) -> mongodb::error::Result<bool> {
+    crate::database::items::all_exist(recipe.universe_id, recipe.result.iter().map(|(_, item)| *item)).await
+}
+
+/// Tous les ingrédients sont rendus, rien n'est livré.
+async fn give_back(craft: &PlayerCraft) -> Result<(), crate::discord::poise_structs::Error> {
+    settle_stopped_craft(craft, craft.start_timestamp).await?;
+    crate::activity::events::notify_player(crate::activity::events::EventKind::CraftUpdated, craft.universe_id, craft.user_id);
+    Ok(())
+}
+
 async fn finalize_craft(mut craft: PlayerCraft) -> Result<(), crate::discord::poise_structs::Error> {
     let is_late = timer::is_late(craft.end_timestamp, now_secs());
     let recipe = Recipe::get_by_universe(craft.universe_id).await?
         .into_iter().find(|r| r._id == Some(craft.recipe_id))
         .ok_or("recipe__not_found")?;
+    // Résultat supprimé pendant la fabrication : les ingrédients reviennent (audit n°8, F16).
+    if !results_exist(&recipe).await? {
+        return give_back(&craft).await;
+    }
 
     let character = crate::database::characters::get_character_by_user_id(craft.universe_id, craft.user_id).await?
         .ok_or("recipe__character_not_found")?;
@@ -258,7 +273,7 @@ async fn finalize_craft(mut craft: PlayerCraft) -> Result<(), crate::discord::po
         return Err(e);
     }
 
-    session.commit_transaction().await?;
+    crate::trade::service::commit(&mut session).await?;
     crate::activity::events::notify_player(crate::activity::events::EventKind::CraftUpdated, craft.universe_id, craft.user_id);
     crate::audit::Audit::new(craft.universe_id, "craft.done")
         .by_named(craft.user_id, character.name.clone())
@@ -382,7 +397,11 @@ async fn settle_once(craft: &PlayerCraft, now: u64) -> Result<Option<(u64, u64)>
     let recipe = Recipe::get_by_id(craft.universe_id, craft.recipe_id).await?;
     let character = crate::database::characters::get_character_by_user_id(craft.universe_id, craft.user_id).await?
         .ok_or("recipe__character_not_found")?;
-    let (delivered, refunded) = stop_split(craft, now);
+    let (delivered, refunded) = match &recipe {
+        Some(r) if results_exist(r).await? => stop_split(craft, now),
+        // Plus rien à livrer : tout est rendu.
+        _ => (0, craft.quantity.max(1)),
+    };
     // Ingrédients copiés au départ ; à défaut (craft d'avant cette copie), ceux de la recette.
     let unit_ingredients = craft.ingredients.clone().or_else(|| recipe.as_ref().map(|r| r.ingredients.clone())).unwrap_or_default();
 
@@ -405,7 +424,7 @@ async fn settle_once(craft: &PlayerCraft, now: u64) -> Result<Option<(u64, u64)>
     .await;
     match result {
         Ok(true) => {
-            session.commit_transaction().await?;
+            crate::trade::service::commit(&mut session).await?;
             // Journal : exemplaires livrés et ingrédients rendus (tout ce qui revient au joueur).
             crate::audit::Audit::new(craft.universe_id, "craft.stop")
                 .by_named(craft.user_id, character.name.clone())
@@ -706,7 +725,7 @@ mod reconnect_integration {
             let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
             let universe_id = ObjectId::new();
             let user_id = random_id();
-            let item_id = ObjectId::new();
+            let item_id = crate::item::eco_test_support::item(universe_id, "Lot").await;
             let recipe_id = ObjectId::new();
             let character_id = ObjectId::new();
 
@@ -768,6 +787,7 @@ mod reconnect_integration {
                 (CHARACTERS_COLLECTION_NAME, doc! {"universe_id": universe_id}),
                 (INVENTORY_COLLECTION_NAME, doc! {"universe_id": universe_id}),
                 (CRAFTS_COLLECTION_NAME, doc! {"universe_id": universe_id}),
+                (ITEM_COLLECTION_NAME, doc! {"universe_id": universe_id}),
             ] {
                 db.collection::<mongodb::bson::Document>(collection).delete_many(filter).await.unwrap();
             }
@@ -815,6 +835,40 @@ mod audit3_tests {
             assert_eq!(total(u, plank).await, 5, "jamais 10");
             let left = PlayerCraft::get_by_user_id(u, user).await.unwrap().expect("le nouveau craft est toujours en base");
             assert_eq!((left.quantity, left.start_timestamp), (1, now));
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+    use crate::craft::service::{start, RecipeRef, ToolSpot};
+    use crate::item::eco_test_support as eco;
+    use crate::test_support::{block_on, random_id};
+
+    /// Audit n°8, F16 : une recette vers un objet supprimé ne prend rien, avant comme pendant.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_deleted_result_does_not_swallow_the_ingredients() {
+        block_on(async {
+            let http = eco::fake_discord(0).await;
+            let (u, guild) = eco::universe().await;
+            let user = random_id();
+            let me = eco::player(u, user, 5).await;
+            let (wood, table) = (eco::item(u, "Bois").await, eco::item(u, "Table").await);
+            Inventory::add_item_to_inventory(u, me, HolderType::Character, wood, 10).await.unwrap();
+            let recipe = ObjectId::new();
+            Recipe { _id: Some(recipe), universe_id: u, tool_id: None, ingredients: vec![(1, wood)], result: vec![(1, table)], tools_needed: vec![], delay: 100, raw_text: String::new(), recipe_name: "Table".into(), wiki_posts_id: None }.save().await.unwrap();
+            let left = async || eco::has(u, me, HolderType::Character, wood).await;
+            start(&http, guild, user, RecipeRef::Id(recipe), 5, ToolSpot::Position).await.unwrap();
+            assert_eq!(left().await, 5);
+            crate::item::service::delete_item(&http, u, "Table", "fr").await.unwrap();
+            let craft = PlayerCraft::get_by_user_id(u, user).await.unwrap().unwrap();
+            finalize_craft(craft).await.unwrap();
+            assert_eq!((left().await, eco::total(u, table).await), (10, 0), "given back");
+            let refused = start(&http, guild, user, RecipeRef::Id(recipe), 1, ToolSpot::Position).await.map(|_| ()).unwrap_err().to_string();
+            assert_eq!((refused.as_str(), left().await), ("recipe__result_deleted", 10));
+            crate::erasure::erase_universe(u).await.unwrap();
         });
     }
 }

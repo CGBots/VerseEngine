@@ -166,7 +166,7 @@ fn line_audit(kind: &str, by: u64, line: &ShuttleLine) -> Audit {
 }
 
 fn changed(state_universe: ObjectId) {
-    runner::reload();
+    runner::reload(state_universe);
     crate::activity::events::notify_users(crate::activity::events::EventKind::ShuttleUpdated, state_universe, vec![]);
 }
 

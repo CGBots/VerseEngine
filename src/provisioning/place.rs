@@ -92,7 +92,7 @@ async fn insert_in_transaction(place: &Place) -> mongodb::error::Result<()> {
     let mut session = crate::database::db_client::get_db_client().await.start_session().await?;
     session.start_transaction().await?;
     match place.insert_with_session(&mut session).await {
-        Ok(_) => session.commit_transaction().await,
+        Ok(_) => crate::trade::service::commit(&mut session).await,
         Err(e) => {
             let _ = session.abort_transaction().await;
             Err(e)

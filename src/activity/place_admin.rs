@@ -572,6 +572,7 @@ mod tests {
             instance_id: "i-1".into(),
             locale: "fr",
             access,
+            recheck: None,
             expires_at: std::time::Instant::now(),
         });
         (crate::activity::http::router(state), token)

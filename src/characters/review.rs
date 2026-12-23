@@ -204,7 +204,7 @@ pub async fn accept(http: &Http, universe_id: ObjectId, id: ObjectId, values: &H
         .by(by)
         .target("player", user_id, character.name.clone())
         .detail("name", character.name.clone())
-        .detail_n("stats", character.stats.len() as u64)
+        .detail_n("stats", character.stats.iter().filter(|s| !s.hidden).count() as u64)
         .detail("source", "activity")
         .record();
     decided(r.message_id.parse()?).await;
