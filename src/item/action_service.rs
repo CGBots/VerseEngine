@@ -82,6 +82,9 @@ fn formulas(a: &ItemAction) -> Result<Vec<Formula>, Error> {
     texts.into_iter().map(|t| Formula::parse(t).map_err(|_| Error::from("item_action__broken"))).collect()
 }
 
+/// Deux statistiques s'écrivent pareil dans une formule.
+pub const AMBIGUOUS_STAT: &str = "formula__ambiguous_stat";
+
 /// Valeurs des statistiques citées par les formules, pour le lanceur et la cible.
 pub(crate) async fn values(universe_stats: &[Stat], refs: &[(Who, String)], space_id: u64, people: [(&Character, Who); 2]) -> Result<HashMap<(Who, String), Value>, Error> {
     let mut out = HashMap::new();
@@ -93,7 +96,7 @@ pub(crate) async fn values(universe_stats: &[Stat], refs: &[(Who, String)], spac
         let Some(stat) = named.next() else { continue };
         // Deux statistiques d'avant l'audit n°8 (F3) portent ce nom : aucune ne décide à la place de l'autre.
         if named.next().is_some() {
-            return Err("formula__ambiguous_stat".into());
+            return Err(AMBIGUOUS_STAT.into());
         }
         let ch = people.iter().find(|(_, w)| w == who).map(|(c, _)| *c).ok_or("item_action__broken")?;
         // Valeur finale, effets compris (texte et booléen : la dernière valeur imposée).

@@ -145,7 +145,11 @@ async fn put_settings(
     let names: Vec<String> = stats.into_iter().map(|s| s.name).collect();
     let items: Vec<String> = crate::database::items::get_items_by_universe(universe_id).await?.into_iter().map(|i| i.item_name).collect();
     let crossing = crate::travel::crossing::check(&req.crossing, &names, &items).map_err(|e| ApiError::bad_request(e.key).with_args(serde_json::json!({ "detail": e.detail })))?;
+    if let Some(name) = crossing.as_deref().and_then(|c| crate::travel::crossing::ambiguous_stat(c, &names)) {
+        return Err(ApiError::bad_request(crate::item::action_service::AMBIGUOUS_STAT).with_args(serde_json::json!({ "detail": name })));
+    }
     crate::database::road::set_road_settings(universe_id, road.channel_id, req.secret, req.impassable, crossing.as_deref()).await?;
+    crate::shuttle::runner::reload(universe_id);
     crate::audit::Audit::new(universe_id, "road.settings")
         .by(s.user_id)
         .on_road(road.channel_id)

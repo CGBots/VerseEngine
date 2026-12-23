@@ -161,8 +161,8 @@ pub fn router(state: AppState) -> Router {
         .route("/me/travel", get(me_travel))
         .route("/me/channel", get(me_channel))
         .route("/me/travel/start", post(travel_start))
+        .route("/me/travel/attempt", post(travel_attempt))
         .route("/me/travel/stop", post(travel_stop))
-        .route("/travel/places", get(travel_places))
         .route("/me/travel/join", post(travel_join))
         .route("/me/travel/leave", post(travel_leave))
         .route("/me/travel/invite", post(travel_invite))
@@ -1200,29 +1200,12 @@ fn present_people(mut people: Vec<(u64, String)>, me: u64) -> Vec<(u64, String)>
     people
 }
 
-/// Tous les lieux de l'univers (tentative de voyage : on peut viser n'importe lequel), par nom.
 /// Carte telle que ce joueur la reçoit : vue joueur, brouillard compris (même pour un admin) ;
 /// la carte dévoilée pour un spectateur (sans personnage).
 pub(crate) async fn player_map(s: &Session) -> ApiResult<MapDto> {
     let query = if crate::activity::spectator::is_spectator(s).await? { MapQuery::spectator_query() } else { MapQuery::default() };
     let Json(map) = map(Authed(s.clone()), axum::extract::Query(query)).await?;
     Ok(map)
-}
-
-/// Lieux où tenter un voyage. Sans brouillard : tous les lieux de l'univers (voulu : une route
-/// secrète se découvre en partant). Sous brouillard : seulement ceux de la carte du joueur, sans
-/// quoi la liste dévoilerait les noms des lieux encore cachés (audit n°3, A8).
-async fn travel_places(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
-    // Vue joueur (on voyage avec un personnage : jamais la vue spectateur).
-    let Json(map) = map(Authed(s.clone()), axum::extract::Query(MapQuery::default())).await?;
-    let mut places = crate::teleport::service::all_places(s.universe()?).await?;
-    if map.fog.is_some() {
-        let shown: HashSet<&str> = map.places.iter().map(|p| p.id.as_str()).collect();
-        places.retain(|p| shown.contains(p.category_id.to_string().as_str()));
-    }
-    places.sort_by_key(|p| p.name.to_lowercase());
-    let list: Vec<serde_json::Value> = places.iter().map(|p| serde_json::json!({ "id": p.category_id.to_string(), "name": p.name })).collect();
-    Ok(Json(serde_json::json!({ "places": list })))
 }
 
 async fn me_travel(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
@@ -1280,7 +1263,31 @@ async fn travel_start(
     body: Result<Json<StartRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
-    let destination_id = parse_snowflake(&req.destination_id)?;
+    start_travel(state, s, parse_snowflake(&req.destination_id)?).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptRequest {
+    place: String,
+}
+
+/// Tentative vers un lieu que rien ne propose : son nom exact ou son identifiant, comme
+/// `/travel_start`. Aucune liste n'aide à le deviner (audit n°9, G3).
+async fn travel_attempt(
+    State(state): State<AppState>,
+    Authed(s): Authed,
+    body: Result<Json<AttemptRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<TravelStateDto>> {
+    let req = json_body(body)?;
+    if req.place.trim().is_empty() || req.place.chars().count() > 200 {
+        return Err(ApiError::bad_request("travel__place_not_found"));
+    }
+    let destination_id = crate::travel::start::named_destination(s.guild_id, &req.place).await.map_err(|e| service_error(&e))?;
+    start_travel(state, s, destination_id).await
+}
+
+async fn start_travel(state: AppState, s: Session, destination_id: u64) -> ApiResult<Json<TravelStateDto>> {
     let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     let who = s.clone();
@@ -1815,6 +1822,10 @@ static DISCORD_CHECKS: crate::utility::keyed::Locks<u64> = crate::utility::keyed
 type Rechecked = std::collections::HashMap<(u64, u64), (std::time::Instant, Option<AccessLevel>)>;
 static RECHECKED: std::sync::LazyLock<std::sync::Mutex<Rechecked>> = std::sync::LazyLock::new(Default::default);
 
+/// Dernier échec de Discord par joueur et serveur, et délai avant un nouvel essai.
+static DISCORD_DOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u64, u64), std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+const DISCORD_RETRY: Duration = Duration::from_secs(5);
+
 /// Droits du joueur chez Discord, relus après `since` : une seule lecture pour toutes ses
 /// connexions (audit n°5, A6). `Err` : Discord n'a pas répondu.
 async fn access_since(state: &AppState, s: &Session, since: std::time::Instant) -> Result<Option<AccessLevel>, ()> {
@@ -1823,9 +1834,17 @@ async fn access_since(state: &AppState, s: &Session, since: std::time::Instant) 
     if let Some((_, access)) = RECHECKED.lock().unwrap_or_else(|p| p.into_inner()).get(&key).filter(|(at, _)| *at >= since) {
         return Ok(*access);
     }
+    // Discord vient d'échouer : pas de nouvel essai aussitôt, chaque requête l'attendrait.
+    if DISCORD_DOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&key).is_some_and(|at| at.elapsed() < DISCORD_RETRY) {
+        return Err(());
+    }
     let started = std::time::Instant::now();
     let server = crate::database::server::get_server_by_id(s.guild_id).await.map_err(|_| ())?;
-    let member = state.discord.member(s.guild_id, s.user_id).await.map_err(|_| ())?;
+    let member = state.discord.member(s.guild_id, s.user_id).await.map_err(|_| {
+        let mut down = DISCORD_DOWN.lock().unwrap_or_else(|p| p.into_inner());
+        down.retain(|_, at| at.elapsed() < DISCORD_RETRY);
+        down.insert(key, std::time::Instant::now());
+    })?;
     let access = member.map(|m| crate::activity::admin_import::member_level(s.guild_id, s.user_id, &m, server.as_ref()));
     let mut map = RECHECKED.lock().unwrap_or_else(|p| p.into_inner());
     map.retain(|_, (at, _)| started.duration_since(*at) < Duration::from_secs(60));
@@ -2327,6 +2346,7 @@ mod tests {
             ("GET", "/api/me/travel"),
             ("GET", "/api/me/channel"),
             ("POST", "/api/me/travel/start"),
+            ("POST", "/api/me/travel/attempt"),
             ("POST", "/api/me/travel/stop"),
             ("POST", "/api/me/travel/join"),
             ("POST", "/api/me/travel/leave"),
@@ -2598,16 +2618,15 @@ mod tests {
 
             let (_, fogged, _) = call(app.clone(), authed("GET", "/api/map", &player, None)).await;
             assert_eq!(names(&fogged), vec!["A", "B"], "here and the next place only");
-            // Audit n°3, A8 : sous brouillard, la liste des voyages et les propriétés ne dévoilent
-            // pas les lieux cachés.
+            // Audits n°3, A8 et n°9, G3 : aucune liste des lieux de l'univers, et les propriétés ne
+            // dévoilent pas les lieux cachés.
             let (_, spectator, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{d}"), &player, None)).await;
             assert!(spectator["properties"].is_array(), "without a character: the spectator's whole map");
             let character = crate::database::characters::Character { _id: ObjectId::new(), user_id: 1, universe_id, name: "Testeur".into(), stats: vec![], description: None, image: None };
             let db = crate::database::db_client::get_db_client().await.database(crate::database::db_namespace::VERSEENGINE_DB_NAME);
             db.collection::<crate::database::characters::Character>(crate::database::db_namespace::CHARACTERS_COLLECTION_NAME).insert_one(&character).await.unwrap();
-            let (st, list, _) = call(app.clone(), authed("GET", "/api/travel/places", &player, None)).await;
-            assert_eq!(st, StatusCode::OK);
-            assert_eq!(names(&list), vec!["A", "B"], "only the places of the player's map");
+            let (st, _, _) = call(app.clone(), authed("GET", "/api/travel/places", &player, None)).await;
+            assert_ne!(st, StatusCode::OK);
             let (st, props, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{d}"), &player, None)).await;
             assert_eq!((st, props["error"].as_str()), (StatusCode::NOT_FOUND, Some("activity__place_not_found")), "a hidden place shows nothing");
             let (st, _, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{a}"), &player, None)).await;
@@ -2627,8 +2646,6 @@ mod tests {
             assert_eq!(st, StatusCode::OK);
             let (_, clear, _) = call(app.clone(), authed("GET", "/api/map", &player, None)).await;
             assert_eq!(names(&clear), vec!["A", "B", "C", "D"]);
-            let (_, list, _) = call(app.clone(), authed("GET", "/api/travel/places", &player, None)).await;
-            assert_eq!(names(&list), vec!["A", "B", "C", "D"], "without fog: every place (travel attempts)");
             assert!(clear["fog"].is_null());
 
             // Suppression de l'univers : créateur seulement, avec son nom exact.

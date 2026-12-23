@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { travelApi, type TravelState } from '../api';
+import { useEffect, useState, type ReactNode } from 'react';
+import type { TravelState } from '../api';
 import { formatDuration, INSTANT_TRAVEL_SECS, travelSeconds } from '../time';
 import type { Translator } from '../i18n';
 import { Countdown } from './Countdown';
 import { CloseIcon } from './icons/Icons';
 import { movable } from '../windowMove';
-import { SearchSelect, type SearchOption } from './SearchSelect';
 
 interface Props {
   state: TravelState;
@@ -17,6 +16,8 @@ interface Props {
   compact: boolean;
   t: Translator;
   onStart: (destinationId: string) => void;
+  /** Tenter un voyage vers ce lieu : nom exact ou identifiant. */
+  onAttempt: (place: string) => void;
   onStop: () => void;
   onLeave: () => void;
   /** Rejoindre le groupe de ce chef (`/travel_join`). */
@@ -38,7 +39,7 @@ interface Props {
 
 /** Fenêtre de voyage, ouverte depuis le bouton Voyage du panneau : destinations depuis la
  *  position, départ, arrêt, compte à rebours. Repliable (écran compact : repliée au départ). */
-export function TravelPanel({ state, selectedId, busy, message, speed, compact, t, onStart, onStop, onLeave, onJoin, onInvite, onAcceptInvite, onDeclineInvite, onElapsed, onClose, shuttles, riding, rideSummary }: Props) {
+export function TravelPanel({ state, selectedId, busy, message, speed, compact, t, onStart, onAttempt, onStop, onLeave, onJoin, onInvite, onAcceptInvite, onDeclineInvite, onElapsed, onClose, shuttles, riding, rideSummary }: Props) {
   const travel = state.travel;
   const moving = !!travel?.in_move;
   const leader = state.group_members[0];
@@ -84,7 +85,7 @@ export function TravelPanel({ state, selectedId, busy, message, speed, compact, 
       )}
       {!collapsed && !riding && (
         <>
-          <TravelBody state={state} selectedId={selectedId} busy={busy} message={message} speed={speed} t={t} onStart={onStart} onStop={onStop} onLeave={onLeave} onElapsed={onElapsed} leader={leader} moving={moving} />
+          <TravelBody state={state} selectedId={selectedId} busy={busy} message={message} speed={speed} t={t} onStart={onStart} onAttempt={onAttempt} onStop={onStop} onLeave={onLeave} onElapsed={onElapsed} leader={leader} moving={moving} />
           {shuttles}
           <GroupSection state={state} busy={busy} t={t} onJoin={onJoin} onInvite={onInvite} onAccept={onAcceptInvite} onDecline={onDeclineInvite} />
         </>
@@ -170,7 +171,7 @@ function GroupSection({ state, busy, t, onJoin, onInvite, onAccept, onDecline }:
   );
 }
 
-function TravelBody({ state, selectedId, busy, message, speed, t, onStart, onStop, onLeave, onElapsed, leader, moving }: BodyProps) {
+function TravelBody({ state, selectedId, busy, message, speed, t, onStart, onAttempt, onStop, onLeave, onElapsed, leader, moving }: BodyProps) {
   const travel = state.travel;
   return (
     <>
@@ -198,7 +199,7 @@ function TravelBody({ state, selectedId, busy, message, speed, t, onStart, onSto
         </ul>
       )}
       {!moving && state.location?.kind === 'place' && (
-        <AttemptTravel t={t} busy={busy} cooldownUntil={state.attempt_cooldown_until ?? null} listed={[state.location.id, ...state.destinations.map((d) => d.id)]} onStart={onStart} onElapsed={onElapsed} />
+        <AttemptTravel t={t} busy={busy} cooldownUntil={state.attempt_cooldown_until ?? null} onAttempt={onAttempt} onElapsed={onElapsed} />
       )}
       <div className="row">
         {moving && <button type="button" className="danger" disabled={busy} onClick={onStop}>{t('activity_ui__stop_travel')}</button>}
@@ -214,29 +215,18 @@ function TravelBody({ state, selectedId, busy, message, speed, t, onStart, onSto
 
 /**
  * Tenter un voyage vers n'importe quel lieu de l'univers, même sans route connue : une route
- * secrète se découvre en partant ; sans chemin, un délai commence (réglage de l'univers).
+ * secrète se découvre en partant ; sans chemin, un délai commence (réglage de l'univers). Le lieu
+ * se tape, sans aucune suggestion : les noms des lieux cachés ne se devinent pas ici.
  */
-function AttemptTravel({ t, busy, cooldownUntil, listed, onStart, onElapsed }: {
+function AttemptTravel({ t, busy, cooldownUntil, onAttempt, onElapsed }: {
   t: Translator;
   busy: boolean;
   cooldownUntil: number | null;
-  /** Lieu actuel et destinations déjà proposées (routes connues) : inutile de les tenter. */
-  listed: string[];
-  onStart: (id: string) => void;
+  onAttempt: (place: string) => void;
   onElapsed: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [places, setPlaces] = useState<SearchOption[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [target, setTarget] = useState('');
-  useEffect(() => {
-    if (!open || places) return;
-    travelApi
-      .places()
-      .then((r) => setPlaces(r.places.map((p) => ({ id: p.id, label: p.name }))))
-      .catch(() => setError('activity__internal_error'));
-  }, [open, places]);
-  const options = useMemo(() => (places ?? []).filter((p) => !listed.includes(p.id)), [places, listed]);
+  const [place, setPlace] = useState('');
   const waiting = cooldownUntil != null && cooldownUntil * 1000 > Date.now();
   if (!open) {
     return (
@@ -246,25 +236,23 @@ function AttemptTravel({ t, busy, cooldownUntil, listed, onStart, onElapsed }: {
     );
   }
   return (
-    <section className="travel-attempt">
+    <form
+      className="travel-attempt"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!busy && !waiting && place.trim()) onAttempt(place.trim());
+      }}
+    >
       <h3>{t('activity_ui__travel_attempt_title')}</h3>
       <p className="muted small-text">{t('activity_ui__travel_attempt_help')}</p>
-      {error && <p className="travel-message" role="alert">{t(error)}</p>}
-      <SearchSelect
-        options={options}
-        value={target}
-        label={t('activity_ui__travel_attempt_place')}
-        placeholder={t('activity_ui__shop_place_search')}
-        empty={places ? t('activity_ui__shop_place_none') : t('activity_ui__loading')}
-        onChange={setTarget}
-      />
+      <input type="text" value={place} maxLength={200} autoComplete="off" aria-label={t('activity_ui__travel_attempt_place')} placeholder={t('activity_ui__travel_attempt_place')} onChange={(e) => setPlace(e.target.value)} />
       {waiting && cooldownUntil != null && (
         <p className="muted">{t('activity_ui__travel_attempt_wait')} <Countdown until={cooldownUntil} onElapsed={onElapsed} /></p>
       )}
       <div className="row">
-        <button type="button" disabled={busy || !target || waiting} onClick={() => onStart(target)}>{t('activity_ui__travel_attempt_go')}</button>
+        <button type="submit" disabled={busy || !place.trim() || waiting}>{t('activity_ui__travel_attempt_go')}</button>
         <button type="button" className="secondary" onClick={() => setOpen(false)}>{t('activity_ui__cancel')}</button>
       </div>
-    </section>
+    </form>
   );
 }
