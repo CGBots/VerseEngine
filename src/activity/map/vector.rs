@@ -44,8 +44,26 @@ impl std::fmt::Debug for VectorSource {
     }
 }
 
-/// Cartes calculées ; `None` : contours trop longs à calculer, la carte s'affiche sans eux.
-type Cache = Mutex<HashMap<(ObjectId, u64), Option<Arc<VectorSource>>>>;
+struct Cached {
+    /// `None` : contours trop longs à calculer, la carte s'affiche sans eux.
+    source: Option<Arc<VectorSource>>,
+    /// Créateur de l'univers (0 : inconnu).
+    owner: u64,
+    used: std::time::Instant,
+}
+
+/// Cartes calculées, par carte et version.
+type Cache = Mutex<HashMap<(ObjectId, u64), Cached>>;
+
+/// Carte à sortir quand la mémoire est pleine : la moins récemment utilisée de celui qui en garde le
+/// plus. Qui possède beaucoup d'univers ne chasse que les siens (audit n°7, P1).
+fn to_evict(all: &HashMap<(ObjectId, u64), Cached>) -> Option<(ObjectId, u64)> {
+    let mut kept: HashMap<u64, usize> = HashMap::new();
+    for c in all.values() {
+        *kept.entry(c.owner).or_default() += 1;
+    }
+    all.iter().max_by_key(|(_, c)| (kept[&c.owner], std::cmp::Reverse(c.used))).map(|(k, _)| *k)
+}
 
 /// Temps accordé aux contours d'une carte (une carte honnête en demande une fraction de seconde).
 pub const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
@@ -62,23 +80,24 @@ fn cache() -> &'static Cache {
 
 /// Cellules de la carte `map_id` (version `updated_at`), calculées au premier appel.
 pub fn source(map_id: ObjectId, updated_at: u64, pack: &PackCells) -> Option<Arc<VectorSource>> {
-    source_within(map_id, updated_at, pack, SOURCE_BUDGET).flatten()
+    source_within(map_id, updated_at, pack, 0, SOURCE_BUDGET).flatten()
 }
 
 /// Calcule et garde les contours en `budget` au plus. Faux : pas fini, à reprendre avec plus de
 /// temps ; au bout de [`SOURCE_BUDGET`], la carte est gardée sans contours et la réponse est vraie.
-pub fn prepare(map_id: ObjectId, updated_at: u64, pack: &PackCells, budget: std::time::Duration) -> bool {
-    source_within(map_id, updated_at, pack, budget).is_some()
+pub fn prepare(map_id: ObjectId, updated_at: u64, pack: &PackCells, owner: u64, budget: std::time::Duration) -> bool {
+    source_within(map_id, updated_at, pack, owner, budget).is_some()
 }
 
 /// `None` : `budget` dépassé, plus court que [`SOURCE_BUDGET`] ; rien n'est gardé.
-fn source_within(map_id: ObjectId, updated_at: u64, pack: &PackCells, budget: std::time::Duration) -> Option<Option<Arc<VectorSource>>> {
+fn source_within(map_id: ObjectId, updated_at: u64, pack: &PackCells, owner: u64, budget: std::time::Duration) -> Option<Option<Arc<VectorSource>>> {
     if !pack.is_consistent() || pack.real == 0 {
         return Some(None);
     }
     let key = (map_id, updated_at);
-    if let Some(s) = cache().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return Some(s.clone());
+    if let Some(s) = cache().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key) {
+        s.used = std::time::Instant::now();
+        return Some(s.source.clone());
     }
     let points = pack.points();
     let cells = crate::activity::heavy::with_budget(budget, || voronoi_cells(&points, &triangulate(&points), pack.real as usize));
@@ -93,11 +112,11 @@ fn source_within(map_id: ObjectId, updated_at: u64, pack: &PackCells, budget: st
     // Une autre version de la même carte ne sert plus.
     map.retain(|k, _| k.0 != map_id);
     if map.len() >= MAX_CACHED {
-        if let Some(k) = map.keys().next().copied() {
+        if let Some(k) = to_evict(&map) {
             map.remove(&k);
         }
     }
-    map.insert(key, src.clone());
+    map.insert(key, Cached { source: src.clone(), owner, used: std::time::Instant::now() });
     Some(src)
 }
 
@@ -232,6 +251,16 @@ mod tests {
         // Une icône sur une cellule qui n'existe pas : données refusées.
         p.relief = relief::encode(&[icon(5000, 1.0)]);
         assert!(source(ObjectId::new(), 1, &p).is_none());
+    }
+
+    /// Audit n°7, P1 : celui qui a le plus de cartes en mémoire ne chasse que les siennes.
+    #[test]
+    fn the_busiest_owner_loses_its_oldest_map() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        let ids: Vec<ObjectId> = (0..4).map(|_| ObjectId::new()).collect();
+        let all = HashMap::from([(1, 0), (2, 5), (2, 3), (2, 9)].iter().zip(&ids).map(|((owner, used), id)| ((*id, 1), Cached { source: None, owner: *owner, used: at(*used) })).collect::<Vec<_>>().try_into().ok().map(|a: [_; 4]| a).unwrap());
+        assert_eq!(to_evict(&all), Some((ids[2], 1)));
     }
 
     #[test]

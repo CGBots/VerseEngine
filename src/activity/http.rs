@@ -19,6 +19,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::activity::discord_api::{DiscordError, DiscordGateway};
 use crate::activity::dto::*;
+use crate::activity::fair::FairQueue;
 use crate::activity::error::{ApiError, ApiResult};
 use crate::activity::permissions::{compute_access, AccessInput, AccessLevel};
 use crate::activity::ratelimit::RateLimiter;
@@ -121,6 +122,18 @@ fn refusals_logged() -> &'static RateLimiter {
 /// Journalise chaque réponse en erreur de l'API (méthode, chemin, statut). Sans elle, les refus
 /// d'axum (corps JSON invalide, en-tête manquant…) et les erreurs sans `tracing` passent inaperçus :
 /// le front les affiche alors comme `activity__internal_error`.
+/// Une demande qui écrit va au bout même si le joueur coupe la connexion : ni ses effets ni sa mise en
+/// file ne se perdent en route (audit n°7, V3). Une lecture coupée s'arrête, elle.
+async fn finish_writes(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    tokio::spawn(next.run(req)).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "activity : demande interrompue");
+        ApiError::internal().into_response()
+    })
+}
+
 async fn log_api_errors(source: ClientSource, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
     // Chemin coupé et débit borné par origine : un anonyme ne remplit pas le journal (audit n°5, A5).
@@ -199,6 +212,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::activity::stats_api::routes())
         .merge(crate::activity::client_errors::routes())
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(finish_writes))
         // Grands envois : droits vérifiés avant la lecture du corps (audit n°3, A3).
         .merge(
             upload
@@ -716,20 +730,18 @@ fn map_permits() -> &'static Arc<tokio::sync::Semaphore> {
 }
 
 /// Premier calcul des contours d'une carte : une file à part. Des cartes piégées, longues à calculer,
-/// n'y retardent que d'autres premiers calculs, jamais les cartes déjà prêtes (audit n°5, C1).
-fn contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
-    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get() / 4).max(1))))
-}
-
+/// n'y retardent que d'autres premiers calculs, jamais les cartes déjà prêtes (audit n°5, C1). Chaque
+/// créateur d'univers y a sa part : celui qui a le moins calculé passe d'abord (audit n°7, P1).
+static CONTOURS: std::sync::LazyLock<FairQueue> = std::sync::LazyLock::new(|| FairQueue::new(quarter_of_cores()));
 /// File des cartes longues à calculer : elles ne retardent qu'elles-mêmes (audit n°6, C1n).
-fn long_contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
-    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+static LONG_CONTOURS: std::sync::LazyLock<FairQueue> = std::sync::LazyLock::new(|| FairQueue::new(1));
+
+fn quarter_of_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get() / 4).max(1)
 }
 
 /// Temps accordé dans la file commune : une carte honnête en demande une fraction.
-const QUICK_CONTOURS: Duration = Duration::from_secs(1);
+const QUICK_CONTOURS: Duration = Duration::from_millis(300);
 /// Durée pendant laquelle un univers dont la carte a dépassé ce temps passe tout de suite par la
 /// file des cartes longues.
 const LONG_CONTOURS_KEPT: Duration = Duration::from_secs(1800);
@@ -744,16 +756,24 @@ fn long_contours() -> std::sync::MutexGuard<'static, std::collections::HashMap<m
 
 /// Calcule `f(budget)` dans la file commune, en temps court ; `None` (pas fini) : recommencé avec
 /// `full` dans la file des cartes longues, où cet univers reste un moment.
-async fn quick_then_long<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, full: Duration, f: impl Fn(Duration) -> Option<T> + Clone + Send + 'static) -> ApiResult<Option<T>> {
+///
+/// `owner` : créateur de l'univers, dont ces calculs entament la part.
+async fn quick_then_long<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, owner: u64, full: Duration, f: impl Fn(Duration) -> Option<T> + Clone + Send + 'static) -> ApiResult<Option<T>> {
     let known_long = long_contours().contains_key(&universe_id);
     if !known_long {
         let quick = f.clone();
-        if let Some(done) = work_in(contour_permits(), universe_id, move || quick(QUICK_CONTOURS)).await? {
+        if let Some(done) = contour_work(&CONTOURS, universe_id, owner, move || quick(QUICK_CONTOURS)).await? {
             return Ok(Some(done));
         }
         long_contours().insert(universe_id, std::time::Instant::now());
     }
-    work_in(long_contour_permits(), universe_id, move || f(full)).await
+    contour_work(&LONG_CONTOURS, universe_id, owner, move || f(full)).await
+}
+
+async fn contour_work<T: Send + 'static>(queue: &'static FairQueue, universe_id: mongodb::bson::oid::ObjectId, owner: u64, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    let universe = universe_map_lock(universe_id).lock_owned().await;
+    let turn = queue.turn(owner).await;
+    off_thread((universe, turn), f).await
 }
 
 /// Prépare les contours de `map` s'ils ne le sont pas encore, puis rend la carte.
@@ -762,10 +782,11 @@ async fn with_contours(universe_id: mongodb::bson::oid::ObjectId, map: crate::da
     if map.style.as_ref().is_none_or(|s| s.pack.is_none()) || vector::is_ready(map.id, map.updated_at) {
         return Ok(map);
     }
+    let owner = crate::database::universe::get_universe_by_id(universe_id).await?.map_or(0, |u| u.creator_id);
     let map = Arc::new(map);
     let shared = map.clone();
-    quick_then_long(universe_id, vector::SOURCE_BUDGET, move |budget| match shared.style.as_ref().and_then(|s| s.pack.as_ref()) {
-        Some(pack) => vector::prepare(shared.id, shared.updated_at, pack, budget).then_some(()),
+    quick_then_long(universe_id, owner, vector::SOURCE_BUDGET, move |budget| match shared.style.as_ref().and_then(|s| s.pack.as_ref()) {
+        Some(pack) => vector::prepare(shared.id, shared.updated_at, pack, owner, budget).then_some(()),
         None => Some(()),
     })
     .await?;
@@ -793,9 +814,13 @@ async fn work_in<T: Send + 'static>(places: &Arc<tokio::sync::Semaphore>, univer
     let lock = universe_map_lock(universe_id);
     let universe = lock.lock_owned().await;
     let permit = places.clone().acquire_owned().await.map_err(|_| ApiError::internal())?;
-    // Places gardées jusqu'à la fin du calcul, même si le joueur est parti (audit n°5, C1).
+    off_thread((universe, permit), f).await
+}
+
+/// Places (`places`) gardées jusqu'à la fin du calcul, même si le joueur est parti (audit n°5, C1).
+async fn off_thread<T: Send + 'static>(places: impl Send + 'static, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
     tokio::task::spawn_blocking(move || {
-        let _places = (universe, permit);
+        let _places = places;
         f()
     })
     .await
@@ -2209,7 +2234,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_contours_do_not_hold_ready_maps() {
         let slow: Vec<_> = (0..12)
-            .map(|_| tokio::spawn(work_in(contour_permits(), mongodb::bson::oid::ObjectId::new(), || std::thread::sleep(Duration::from_millis(500)))))
+            .map(|_| tokio::spawn(contour_work(&CONTOURS, mongodb::bson::oid::ObjectId::new(), 1, || std::thread::sleep(Duration::from_millis(500)))))
             .collect();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let t = std::time::Instant::now();
@@ -2227,23 +2252,48 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         let (quick_tries, trapped) = (Arc::new(AtomicU32::new(0)), mongodb::bson::oid::ObjectId::new());
         let tries = quick_tries.clone();
+        // Le calcul long dure tant que le test ne l'a pas relâché : aucune mesure de temps.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
         let long = move |budget: Duration| {
             if budget < Duration::from_secs(5) {
                 tries.fetch_add(1, Ordering::SeqCst);
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(600));
+            gate.lock().unwrap().recv().unwrap();
             Some(())
         };
         let full = Duration::from_secs(5);
-        let first = tokio::spawn(quick_then_long(trapped, full, long.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let t = std::time::Instant::now();
-        assert_eq!(quick_then_long(mongodb::bson::oid::ObjectId::new(), full, |_| Some(1)).await.unwrap(), Some(1));
-        assert!(t.elapsed() < Duration::from_millis(400), "another first map waited {:?}", t.elapsed());
+        let first = tokio::spawn(quick_then_long(trapped, 1, full, long.clone()));
+        while !long_contours().contains_key(&trapped) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let other = quick_then_long(mongodb::bson::oid::ObjectId::new(), 2, full, |_| Some(1));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), other).await.expect("another first map does not wait").unwrap(), Some(1));
+        assert!(!first.is_finished());
+        release.send(()).unwrap();
         assert_eq!(first.await.unwrap().unwrap(), Some(()));
-        assert_eq!(quick_then_long(trapped, full, long).await.unwrap(), Some(()));
+        release.send(()).unwrap();
+        assert_eq!(quick_then_long(trapped, 1, full, long).await.unwrap(), Some(()));
         assert_eq!(quick_tries.load(Ordering::SeqCst), 1, "known as long: straight to its queue");
+    }
+
+    /// Audit n°7, V3 : une écriture dont le joueur coupe la connexion va au bout ; une lecture, non.
+    #[tokio::test]
+    async fn a_write_survives_a_cut_connection() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static DONE: AtomicU32 = AtomicU32::new(0);
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            DONE.fetch_add(1, Ordering::SeqCst);
+        };
+        let app = Router::new().route("/", get(slow).post(slow)).layer(axum::middleware::from_fn(finish_writes));
+        for method in ["GET", "POST"] {
+            let call = app.clone().oneshot(Request::builder().method(method).uri("/").body(Body::empty()).unwrap());
+            assert!(tokio::time::timeout(Duration::from_millis(20), call).await.is_err(), "cut");
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(DONE.load(Ordering::SeqCst), 1);
     }
 
     // ---- routes de voyage et carte ----

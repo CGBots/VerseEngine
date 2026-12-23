@@ -104,10 +104,19 @@ async fn travels() -> mongodb::Collection<mongodb::bson::Document> {
     get_db_client().await.database(VERSEENGINE_DB_NAME).collection(TRAVELS_COLLECTION_NAME)
 }
 
-/// Supprime le groupe s'il a encore **exactement** ces membres (son dernier membre en rejoint un
-/// autre). Faux si le groupe a changé entre-temps.
-pub async fn delete_if_members_with_session(session: &mut mongodb::ClientSession, universe_id: ObjectId, id: ObjectId, members: &[u64]) -> mongodb::error::Result<bool> {
-    let filter = doc! {"_id": id, "universe_id": universe_id, "members": members_bson(members)};
+/// Supprime le groupe (ses membres en rejoignent un autre) s'il a encore **exactement** ces membres et
+/// s'il est toujours là où on l'a lu : une téléportation simultanée n'est pas défaite (audit n°7,
+/// V4). Faux si le groupe a changé entre-temps.
+pub async fn delete_if_unchanged_with_session(session: &mut mongodb::ClientSession, group: &TravelGroup) -> mongodb::error::Result<bool> {
+    let filter = doc! {
+        "_id": group._id,
+        "universe_id": group.universe_id,
+        "members": members_bson(&group.members),
+        "actual_space_id": group.actual_space_id as i64,
+        "actual_space_type": mongodb::bson::to_bson(&group.actual_space_type)?,
+        "is_in_move": group.is_in_move,
+        "road_id": group.road_id.map(|r| r as i64),
+    };
     Ok(travels().await.delete_one(filter).session(session).await?.deleted_count == 1)
 }
 
@@ -247,9 +256,10 @@ impl TravelGroup {
         self.save_if(doc! {"is_in_move": false, "actual_space_type": "Place", "actual_space_id": category_id as i64}).await
     }
 
-    /// Départ : le groupe doit être à l'arrêt, au lieu d'où part la route ou déjà dessus.
+    /// Départ : le groupe doit être à l'arrêt, au lieu d'où part la route ou déjà dessus, et compter
+    /// exactement les membres dont le départ a été contrôlé (audit n°7, V1).
     pub async fn save_departure(&self) -> mongodb::error::Result<Option<TravelGroup>> {
-        self.save_if(doc! {"is_in_move": false, "$or": [
+        self.save_if(doc! {"is_in_move": false, "members": members_bson(&self.members), "$or": [
             {"actual_space_type": "Place", "actual_space_id": self.source_id.map(|s| s as i64)},
             {"actual_space_type": "Road", "actual_space_id": self.road_id.map(|r| r as i64)},
         ]}).await

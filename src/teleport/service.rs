@@ -175,8 +175,8 @@ pub async fn teleport_player(http: &Arc<Http>, universe_id: ObjectId, admin: u64
         None => PreviousAccess::Nothing,
     };
     write_move(&plan, group.as_ref(), user_id).await?;
-    // Navette : le groupe téléporté (ou le joueur seul) n'est plus à bord.
-    crate::shuttle::service::forget_group(universe_id, plan.moved._id).await;
+    // Navette : le joueur n'est plus à bord.
+    crate::shuttle::service::forget_passenger(universe_id, user_id).await;
 
     // File des voyages : le groupe quitte la file ; s'il reste des voyageurs, ils continuent.
     if plan.was_moving {

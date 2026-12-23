@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 
 use mongodb::bson::oid::ObjectId;
 use once_cell::sync::Lazy;
-use tokio::sync::Mutex;
 
 use crate::audit::Audit;
 use crate::database::places::{get_place_by_category_id, Place};
@@ -23,13 +22,21 @@ use crate::utility::keyed::Locks;
 
 /// Minuteur des navettes.
 pub static TIMER: Lazy<crate::utility::timer::Timer> = Lazy::new(|| crate::utility::timer::Timer::new("shuttle"));
-/// Dernier instant traité (secondes UNIX) : le réveil suivant traite `]curseur, maintenant]`.
-static CURSOR: Lazy<Mutex<Option<i64>>> = Lazy::new(|| Mutex::new(None));
+/// Dernier instant traité (secondes UNIX) : le passage suivant d'un univers traite
+/// `]curseur, maintenant]`.
+#[derive(Default)]
+struct Cursors {
+    /// Dernier réveil : curseur d'un univers pas encore traité.
+    last: Option<i64>,
+    universes: HashMap<ObjectId, i64>,
+}
+static CURSORS: Lazy<std::sync::Mutex<Cursors>> = Lazy::new(Default::default);
+/// Univers en cours de traitement, chacun dans sa tâche : un univers lent ne retarde pas les
+/// navettes des autres (audit n°7, V8).
+static AT_WORK: crate::utility::keyed::Busy<ObjectId> = crate::utility::keyed::Busy::new();
 /// Sérialise, dans chaque univers, les changements de passagers (montée, descente, évènements,
 /// suppression de ligne).
 pub static RIDES: Locks<ObjectId> = Locks::new();
-/// Univers traités en même temps à chaque réveil.
-const PARALLEL_UNIVERSES: usize = 8;
 
 /// Au plus tant de secondes entre deux réveils (prise en compte d'un changement de l'horloge de
 /// l'univers, d'une route supprimée…).
@@ -397,25 +404,7 @@ async fn enter(si: usize, ev: &RunEvent, line: &ShuttleLine, tt: &Timetable, dat
     Ok(())
 }
 
-/// Traite `]after, upto]` pour toutes les lignes. Renvoie l'instant du prochain évènement.
-async fn tick(after: i64, upto: i64) -> Result<Option<i64>, crate::discord::poise_structs::Error> {
-    use futures::StreamExt;
-    let universes = shuttles::universes().await?;
-    Ok(futures::stream::iter(universes)
-        .map(|universe_id| async move {
-            tick_universe(universe_id, after, upto).await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
-                Some(upto + 30)
-            })
-        })
-        .buffer_unordered(PARALLEL_UNIVERSES)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .min())
-}
-
+/// Traite `]after, upto]` pour toutes les lignes d'un univers. Renvoie l'instant du prochain évènement.
 async fn tick_universe(universe_id: ObjectId, after: i64, upto: i64) -> Result<Option<i64>, crate::discord::poise_structs::Error> {
     let _rides = RIDES.lock(universe_id).await;
     let lines = shuttles::lines_of_universe(universe_id).await?;
@@ -466,19 +455,49 @@ pub(crate) async fn put_off(universe_id: ObjectId, user_id: u64) -> mongodb::err
     Ok(())
 }
 
+fn cursors() -> std::sync::MutexGuard<'static, Cursors> {
+    CURSORS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Confie chaque univers à une tâche, qui programme elle-même son prochain réveil.
 async fn process() -> Option<u64> {
     let now = now();
-    let mut cursor = CURSOR.lock().await;
-    let after = cursor.unwrap_or(now).max(now - MAX_CATCH_UP_SECS);
-    let next = match tick(after, now).await {
-        Ok(n) => n,
+    let universes = match shuttles::universes().await {
+        Ok(u) => u,
         Err(e) => {
             tracing::warn!(error = %e, "navettes : traitement en échec");
-            Some(now + 30)
+            return Some(30);
         }
     };
-    *cursor = Some(now);
-    Some(next.map_or(MAX_SLEEP_SECS, |t| ((t - now).max(0) as u64).min(MAX_SLEEP_SECS)))
+    let last = {
+        let mut c = cursors();
+        c.universes.retain(|u, _| universes.contains(u));
+        c.last.replace(now).unwrap_or(now)
+    };
+    for universe_id in universes {
+        // Encore au travail : cette tâche programme la suite quand elle finit.
+        let Some(turn) = AT_WORK.take(universe_id) else { continue };
+        let after = (*cursors().universes.entry(universe_id).or_insert(last)).max(now - MAX_CATCH_UP_SECS);
+        tokio::spawn(async move {
+            let next = match tick_universe(universe_id, after, now).await {
+                Ok(next) => {
+                    if let Some(at) = cursors().universes.get_mut(&universe_id) {
+                        *at = now;
+                    }
+                    next
+                }
+                // Rien n'a été traité : repris du même instant.
+                Err(e) => {
+                    tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
+                    Some(now + 30)
+                }
+            };
+            drop(turn);
+            let left = next.map_or(MAX_SLEEP_SECS, |t| (t - self::now()).max(0) as u64);
+            TIMER.schedule(left.min(MAX_SLEEP_SECS), job());
+        });
+    }
+    Some(MAX_SLEEP_SECS)
 }
 
 /// Démarrage (et reconnexion) du bot : replace chaque groupe à bord, puis arme le minuteur.
@@ -488,7 +507,7 @@ pub async fn setup() -> bool {
     let now = now();
     let counts = resync(now).await.inspect_err(|e| eprintln!("Shuttle setup failed: {e:?}")).ok();
     let (lines, synced) = counts.unwrap_or_default();
-    *CURSOR.lock().await = Some(now);
+    *cursors() = Cursors { last: Some(now), universes: HashMap::new() };
     TIMER.restart(Some(0), job());
     println!("Shuttle system initialized: {lines} lines, {synced} groups aboard");
     counts.is_some()

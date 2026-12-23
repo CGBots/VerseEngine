@@ -275,6 +275,24 @@ pub async fn forget_group(universe_id: ObjectId, group_id: ObjectId) {
     }
 }
 
+/// `user_id` a été téléporté sans son groupe : il n'est plus à bord, ses compagnons y restent (audit
+/// n°7, V5).
+pub async fn forget_passenger(universe_id: ObjectId, user_id: u64) {
+    let done = async {
+        let Some(ride) = shuttles::ride_of_user(universe_id, user_id).await? else { return Ok(false) };
+        if ride.members.len() > 1 {
+            shuttles::remove_rider(universe_id, ride.id, user_id).await?;
+            return Ok(true);
+        }
+        shuttles::delete_ride(universe_id, ride.id).await
+    };
+    match done.await {
+        Ok(true) => crate::activity::events::notify_users(crate::activity::events::EventKind::ShuttleUpdated, universe_id, vec![]),
+        Ok(false) => {}
+        Err::<_, mongodb::error::Error>(e) => tracing::warn!(error = %e, "navettes : passager téléporté non retiré"),
+    }
+}
+
 /// Résultat d'une montée.
 #[derive(Debug, Clone)]
 pub struct Boarded {

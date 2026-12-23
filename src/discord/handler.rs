@@ -42,6 +42,29 @@ use crate::travel::logic::manage_roles;
 /// This structure can be customized and expanded as necessary to meet the needs
 /// of the application.
 pub struct Handler;
+/// Ce qu'un arrêt du bot a pu laisser à moitié fait. Chaque étape peut être refaite sans risque.
+/// Faux : au moins une est à recommencer.
+#[cfg(not(test))]
+async fn repair_after_a_stop(http: std::sync::Arc<serenity::all::Http>, bot: u64) -> bool {
+    let mut done = true;
+    // Tâches de création interrompues par un arrêt (import de carte) : tout est défait (I13).
+    if let Err(e) = crate::provisioning::rollback_interrupted_jobs(&http).await {
+        eprintln!("[provisioning] cannot roll back interrupted jobs: {e:?}");
+        done = false;
+    }
+    // Routes à rôle → permissions individuelles (Q1, Q7). Idempotent, reprise au démarrage.
+    if let Err(e) = crate::roads::migration::migrate_road_roles(&http).await {
+        eprintln!("[road migration] failed: {e:?}");
+        done = false;
+    }
+    // Joueurs laissés sans position par l'ancien défaut de `/travel_join` (audit n°6, V2).
+    if let Err(e) = crate::travel::repair::place_lost_players(&http, bot).await {
+        eprintln!("[travel repair] failed: {e:?}");
+        done = false;
+    }
+    done
+}
+
 #[async_trait]
 impl EventHandler for Handler {
     /// Le bot rejoint un serveur : les écrans d'import de l'activité relisent la liste.
@@ -172,18 +195,9 @@ impl EventHandler for Handler {
         until_ready(crate::loot::logic::setup);
         until_ready(crate::shuttle::runner::setup);
         until_ready(crate::universe::time::setup_universal_time);
-        // Tâches de création interrompues par un arrêt (import de carte) : tout est défait (I13).
-        if let Err(e) = crate::provisioning::rollback_interrupted_jobs(&ctx.http).await {
-            eprintln!("[provisioning] cannot roll back interrupted jobs: {e:?}");
-        }
-        // Routes à rôle → permissions individuelles (Q1, Q7). Idempotent, reprise au démarrage.
-        if let Err(e) = crate::roads::migration::migrate_road_roles(&ctx.http).await {
-            eprintln!("[road migration] failed: {e:?}");
-        }
-        // Joueurs laissés sans position par l'ancien défaut de `/travel_join` (audit n°6, V2).
-        if let Err(e) = crate::travel::repair::place_lost_players(&ctx.http, ready.user.id.get()).await {
-            eprintln!("[travel repair] failed: {e:?}");
-        }
+        // Réparations, recommencées tant que la base ou Discord ne répond pas (audit n°7, V7).
+        let (http, bot) = (ctx.http.clone(), ready.user.id.get());
+        until_ready(move || repair_after_a_stop(http.clone(), bot));
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {

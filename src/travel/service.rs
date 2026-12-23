@@ -284,13 +284,18 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
         if group.members.first().is_some_and(|leader| *leader != actor.user_id) {
             return Err("travel__only_leader_can_stop".into());
         }
+        let checked = std::mem::take(&mut group.members);
         group = stop_travel(server.universe_id, actor.user_id).await?;
+        // Un joueur arrivé entre-temps n'a pas été contrôlé (audit n°7, V1).
+        if group.members != checked {
+            return Err("travel__group_changed".into());
+        }
     }
 
     match group.actual_space_type {
         SpaceType::Road => {
             let entry = audit(server.universe_id, "travel.start", actor.user_id, &group).target("place", destination_id, destination.name.clone());
-            let key = move_from_road(http, destination_id, &server, group).await?;
+            let key = move_from_road(http, destination_id, &server, actor.user_id, group).await?;
             // Reprise vers la même destination, ou demi-tour.
             let how = if key == "travel__already_moving_to_destination" { "resume" } else { "u_turn" };
             entry.detail("how", how).record();
@@ -329,7 +334,7 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
             }
             let members = group.members.clone();
             let entry = audit(server.universe_id, "travel.start", actor.user_id, &group).target("place", destination_id, destination.name.clone());
-            let (key, road) = move_from_place(http, destination_id, &server, group).await?;
+            let (key, road) = move_from_place(http, destination_id, &server, actor.user_id, group).await?;
             let key = if decision == Attempt::Discovered { "travel__secret_road_found" } else { key };
             let entry = if decision == Attempt::Discovered { entry.detail("how", "secret_road_found") } else { entry };
             entry.detail_id("road_id", road.channel_id).detail("road", road.road_name.clone()).record();
@@ -358,9 +363,9 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, actor: Actor<'_>, destinatio
 }
 
 /// Groupe déjà sur une route : continuer vers la même destination, ou faire demi-tour.
-async fn move_from_road(http: &Arc<Http>, destination_id: u64, server: &Server, mut group: TravelGroup) -> Result<&'static str, Error> {
+async fn move_from_road(http: &Arc<Http>, destination_id: u64, server: &Server, actor: u64, mut group: TravelGroup) -> Result<&'static str, Error> {
     if Some(destination_id) == group.destination_id {
-        add_travel(http.clone(), server.server_id, group).await?;
+        add_travel(http.clone(), server.server_id, actor, group).await?;
         return Ok("travel__already_moving_to_destination");
     }
     if Some(destination_id) != group.source_id {
@@ -381,12 +386,12 @@ async fn move_from_road(http: &Arc<Http>, destination_id: u64, server: &Server, 
     group.step_end_timestamp = Some(now);
     group.modified_speed = 0.0;
 
-    add_travel(http.clone(), server.server_id, group).await?;
+    add_travel(http.clone(), server.server_id, actor, group).await?;
     Ok("travel__started")
 }
 
 /// Groupe dans un lieu : il s'engage sur la route qui mène à `destination_id`.
-async fn move_from_place(http: &Arc<Http>, destination_id: u64, server: &Server, mut group: TravelGroup) -> Result<(&'static str, Road), Error> {
+async fn move_from_place(http: &Arc<Http>, destination_id: u64, server: &Server, actor: u64, mut group: TravelGroup) -> Result<(&'static str, Road), Error> {
     let road = get_road(server.universe_id, group.actual_space_id, destination_id).await?.ok_or("travel__no_road_found")?;
     let source_place_id = if road.place_one_id == destination_id { road.place_two_id } else { road.place_one_id };
     let source = get_place_by_category_id(server.universe_id, source_place_id).await?.ok_or("travel__source_place_not_found")?;
@@ -411,7 +416,7 @@ async fn move_from_place(http: &Arc<Http>, destination_id: u64, server: &Server,
     group.step_end_timestamp = Some(now);
     group.modified_speed = 0.0;
 
-    add_travel(http.clone(), server.server_id, group).await?;
+    add_travel(http.clone(), server.server_id, actor, group).await?;
     Ok(("travel__started", road))
 }
 
@@ -537,9 +542,9 @@ pub(crate) enum GroupChange<'g> {
 
 /// Écrit le changement ; faux si un groupe n'est plus tel qu'on l'a lu.
 async fn apply_group_change(session: &mut mongodb::ClientSession, change: &GroupChange<'_>) -> mongodb::error::Result<bool> {
-    use crate::database::travel::{add_members_with_session, delete_if_members_with_session, pull_member_with_session};
+    use crate::database::travel::{add_members_with_session, delete_if_unchanged_with_session, pull_member_with_session};
     match change {
-        GroupChange::Join { mine, target } => Ok(delete_if_members_with_session(session, mine.universe_id, mine._id, &mine.members).await?
+        GroupChange::Join { mine, target } => Ok(delete_if_unchanged_with_session(session, mine).await?
             && add_members_with_session(session, target, &mine.members).await?),
         GroupChange::Leave { group, new_group, user_id } => {
             if !pull_member_with_session(session, group.universe_id, group._id, *user_id).await? {
@@ -1025,6 +1030,113 @@ mod audit3_tests {
                     assert_eq!(n, 1, "tour {round} : joueur dans {n} groupe(s)");
                 }
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit7_tests {
+    use super::*;
+    use crate::database::db_namespace::TRAVELS_COLLECTION_NAME;
+    use crate::database::shuttles::{LineMode, ShuttleKind};
+    use crate::item::eco_test_support::{db, fake_discord, move_to, player, universe};
+    use crate::test_support::{block_on, random_id};
+    use mongodb::bson::{doc, oid::ObjectId, Document};
+
+    async fn place(u: ObjectId, server: u64, name: &str) -> Place {
+        let p = Place { _id: ObjectId::new(), universe_id: u, server_id: server, category_id: random_id(), role: random_id(), name: name.into(), modifiers: vec![], central_channel_id: None, wiki: Default::default() };
+        p.insert().await.unwrap();
+        p
+    }
+
+    async fn group_of(u: ObjectId, user: u64) -> TravelGroup {
+        crate::database::travel::get_group_of_user(u, user).await.unwrap().unwrap()
+    }
+
+    async fn riding(u: ObjectId, user: u64) -> bool {
+        crate::shuttle::service::is_riding(u, user).await.unwrap()
+    }
+
+    /// Audit n°7, V1 : un groupe ne part qu'avec les membres contrôlés, et aucun d'eux ne commence
+    /// autre chose pendant ce temps.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_group_leaves_only_as_it_was_checked() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            let (u, guild) = universe().await;
+            let (a, b) = (place(u, guild, "A").await, place(u, guild, "B").await);
+            tests_support_road(u, random_id(), a.category_id, b.category_id, false).insert().await.unwrap();
+            let mut users = [random_id(), random_id()];
+            users.sort_unstable();
+            let [mate, leader] = users;
+            for x in users {
+                player(u, x, a.category_id).await;
+            }
+            let act = |x: u64| Actor { user_id: x, fallback_name: "x", locale: "fr" };
+            let server = get_server_by_id(guild).await.unwrap().unwrap();
+            let alone = group_of(u, leader).await;
+            join(&http, guild, act(mate), leader, "x", Announce::AtPosition).await.unwrap();
+            let err = move_from_place(&http, b.category_id, &server, leader, alone).await.unwrap_err();
+            assert_eq!(err.to_string(), "travel__group_changed", "the newcomer was never checked");
+            let busy = crate::occupation::lock(u, mate).await;
+            assert_eq!(start(&http, guild, act(leader), b.category_id, Announce::AtPosition).await.unwrap_err().to_string(), "travel__group_member_busy");
+            assert!(!group_of(u, leader).await.is_in_move);
+            drop(busy);
+            start(&http, guild, act(leader), b.category_id, Announce::AtPosition).await.unwrap();
+            let left = group_of(u, leader).await;
+            assert_eq!((left.is_in_move, left.members.len()), (true, 2));
+            crate::erasure::erase_universe(u).await.unwrap();
+        });
+    }
+
+    /// Audit n°7, V4 : rejoindre un groupe ne défait pas une téléportation faite entre-temps.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn joining_does_not_undo_a_teleport() {
+        block_on(async {
+            let (u, _) = universe().await;
+            let (a, b) = (random_id(), random_id());
+            for x in [a, b] {
+                player(u, x, 5).await;
+            }
+            let (mine, target) = (group_of(u, b).await, group_of(u, a).await);
+            move_to(u, b, 6).await;
+            let mut session = crate::database::db_client::get_db_client().await.start_session().await.unwrap();
+            session.start_transaction().await.unwrap();
+            assert!(!apply_group_change(&mut session, &GroupChange::Join { mine: &mine, target: &target }).await.unwrap());
+            session.abort_transaction().await.unwrap();
+            assert_eq!(group_of(u, b).await.actual_space_id, 6);
+            crate::erasure::erase_universe(u).await.unwrap();
+        });
+    }
+
+    /// Audit n°7, V5 : seul le passager téléporté quitte la navette, même s'il voyage en groupe.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_teleported_passenger_leaves_the_shuttle_alone() {
+        block_on(async {
+            crate::database::shuttles::ensure_indexes().await;
+            let http = fake_discord(0).await;
+            let (u, guild) = universe().await;
+            // 07:59 dans l'univers : la course de 08:00 est à quai.
+            let origin = (chrono::Utc::now().timestamp() - (7 * 3600 + 59 * 60)) * 1000;
+            db().await.collection::<Document>(crate::database::db_namespace::UNIVERSES_COLLECTION_NAME).update_one(doc! {"_id": u}, doc! {"$set": {"time_origin_timestamp": origin.to_string()}}).await.unwrap();
+            let (a, b) = (place(u, guild, "A").await, place(u, guild, "B").await);
+            tests_support_road(u, random_id(), a.category_id, b.category_id, false).insert().await.unwrap();
+            let input = crate::shuttle::service::LineInput { name: "Bac".into(), kind: ShuttleKind::Sea, mode: LineMode::RoundTrip, stops: vec![a.category_id, b.category_id], departures: vec![480], dwell_minutes: 5, speed_kmh: 30.0, capacity: 9, fare: 0, avoid_secret: false, enabled: true };
+            let line = crate::shuttle::service::create_line(u, 1, input).await.unwrap().id;
+            let (x, y) = (random_id(), random_id());
+            for user in [x, y] {
+                player(u, user, a.category_id).await;
+            }
+            join(&http, guild, Actor { user_id: y, fallback_name: "y", locale: "fr" }, x, "x", Announce::AtPosition).await.unwrap();
+            crate::shuttle::service::board(u, x, line, None).await.unwrap();
+            assert!(riding(u, x).await && riding(u, y).await);
+            crate::teleport::service::teleport_player(&http, u, 1, y, &b, false).await.unwrap();
+            assert_eq!((riding(u, x).await, riding(u, y).await), (true, false));
+            assert_eq!(db().await.collection::<Document>(TRAVELS_COLLECTION_NAME).count_documents(doc! {"universe_id": u}).await.unwrap(), 2);
+            crate::erasure::erase_universe(u).await.unwrap();
         });
     }
 }

@@ -22,6 +22,7 @@ pub mod events;
 pub mod farm_results;
 pub mod fog;
 pub mod group_invites;
+pub mod fair;
 pub mod heavy;
 pub mod http;
 pub mod images;

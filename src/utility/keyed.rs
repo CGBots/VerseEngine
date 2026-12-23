@@ -15,14 +15,20 @@ impl<K: Eq + Hash> Locks<K> {
         Self(LazyLock::new(Default::default))
     }
 
+    fn of(&self, key: K) -> Arc<Mutex<()>> {
+        let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|_, l| Arc::strong_count(l) > 1);
+        all.entry(key).or_default().clone()
+    }
+
     /// Attend son tour pour `key` (les demandes passent dans l'ordre).
     pub async fn lock(&self, key: K) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            all.retain(|_, l| Arc::strong_count(l) > 1);
-            all.entry(key).or_default().clone()
-        };
-        lock.lock_owned().await
+        self.of(key).lock_owned().await
+    }
+
+    /// Le verrou de `key` s'il est libre, sans attendre.
+    pub fn try_lock(&self, key: K) -> Option<OwnedMutexGuard<()>> {
+        self.of(key).try_lock_owned().ok()
     }
 }
 
