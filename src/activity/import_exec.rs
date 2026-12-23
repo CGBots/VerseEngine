@@ -642,7 +642,7 @@ async fn save_in_transaction(
     }
     .await;
     match result {
-        Ok(()) => session.commit_transaction().await,
+        Ok(()) => crate::trade::service::commit(&mut session).await,
         Err(e) => {
             let _ = session.abort_transaction().await;
             Err(e)

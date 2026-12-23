@@ -332,7 +332,7 @@ enum Reply {
 
 /// Embed d'erreur : titre et message de la clé `theft__…` ; autre erreur : message générique.
 fn error_embed(locale: &str, error: &str) -> CreateEmbed {
-    if error.starts_with("theft__") {
+    if error.starts_with("theft__") || error == "ban__active" {
         simple_embed(locale, error, None, None, RED)
     } else {
         tracing::warn!(error, "theft: clic refusé");
@@ -359,6 +359,14 @@ pub async fn handle_component(ctx: &serenity::Context, click: &ComponentInteract
 async fn run_click(click: &ComponentInteraction, parsed: Click, locale: &str) -> Result<Reply, Error> {
     let me = click.user.id.get();
     let now = now_secs();
+    // En message privé, le gestionnaire ne sait pas de quel univers il s'agit (audit n°8, F18).
+    let universe = match &parsed {
+        Click::Stop { theft, .. } | Click::Consent(theft) | Click::Loot { theft, .. } => click_universe(click, *theft).await?,
+        _ => guild_universe(click).await?,
+    };
+    if crate::characters::ban::active(universe, me).is_some() {
+        return Err("ban__active".into());
+    }
     match parsed {
         // Arrêter (ou ancien S'opposer) : le voleur abandonne ; un autre l'arrête et, seul, apprend
         // son nom (D3). Le voleur arrêté est prévenu en privé (`notify::tell_thief`).

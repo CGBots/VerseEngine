@@ -95,6 +95,10 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, recipe: Recipe
     }
     .ok_or("recipe__not_found")?;
     let recipe_id = recipe._id.ok_or("recipe__not_found")?;
+    // Un résultat supprimé depuis : les ingrédients partiraient pour rien (audit n°8, F16).
+    if !crate::database::items::all_exist(universe_id, recipe.result.iter().map(|(_, item)| *item)).await? {
+        return Err("recipe__result_deleted".into());
+    }
 
     let inventory = Inventory::get_by_character_id(universe_id, character._id).await?;
     let tools = available_tools(universe_id, user_id, &inventory, spot).await?;
@@ -129,7 +133,7 @@ pub async fn start(http: &Arc<Http>, guild_id: u64, user_id: u64, recipe: Recipe
             let _ = session.abort_transaction().await;
             return Err(e);
         }
-        Ok(session.commit_transaction().await?)
+        Ok(crate::trade::service::commit(&mut session).await?)
     })
     .await?;
 

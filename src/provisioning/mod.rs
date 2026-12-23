@@ -75,6 +75,10 @@ pub enum Created {
     ServerDoc {
         #[serde_as(as = "DisplayFromStr")]
         guild_id: u64,
+        /// Univers rejoint par la tâche : détaché depuis puis relié à un autre, le serveur y reste
+        /// (audit n°8, F8). Absent des tâches écrites avant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        universe_id: Option<ObjectId>,
     },
 }
 
@@ -397,7 +401,13 @@ async fn rollback_entries(http: &Http, created: &[Created], progress: Option<&wa
                 }
                 u && s && st && world
             }
-            Created::ServerDoc { guild_id } => db.collection::<mongodb::bson::Document>(SERVERS_COLLECTION_NAME).delete_one(doc! {"server_id": guild_id.to_string()}).await.is_ok(),
+            Created::ServerDoc { guild_id, universe_id } => {
+                let mut mine = doc! {"server_id": guild_id.to_string()};
+                if let Some(u) = universe_id {
+                    mine.insert("universe_id", u);
+                }
+                db.collection::<mongodb::bson::Document>(SERVERS_COLLECTION_NAME).delete_one(mine).await.is_ok()
+            }
             Created::Channel { channel_id } => match ChannelId::new(*channel_id).delete(http).await {
                 Ok(_) => true,
                 Err(e) => discord_code(&e) == Some(DISCORD_UNKNOWN_CHANNEL),
@@ -665,7 +675,7 @@ mod audit7_tests {
             let mut session = get_db_client().await.start_session().await.unwrap();
             session.start_transaction().await.unwrap();
             p.finish_with_session(&mut session, &[Created::Channel { channel_id: random_id() }]).await.unwrap();
-            session.commit_transaction().await.unwrap();
+            crate::trade::service::commit(&mut session).await.unwrap();
             drop(p); // arrêt brutal
             let stored = async || jobs().await.find_one(doc! {"_id": job}).await.unwrap().unwrap();
             assert_eq!((stored().await.to_delete.len(), stored().await.created.len()), (1, 0));
@@ -673,6 +683,23 @@ mod audit7_tests {
             finish_interrupted_deletions_where(&http, doc! {"_id": job}).await.unwrap();
             assert_eq!((stored().await.to_delete.len(), stored().await.status), (0, JobStatus::Done));
             jobs().await.delete_one(doc! {"_id": job}).await.unwrap();
+        });
+    }
+
+    /// Audit n°8, F8 : annuler le rattachement d'un serveur ne le retire pas d'un autre univers.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn undoing_a_job_leaves_a_server_linked_elsewhere() {
+        block_on(async {
+            let http = fake_discord(0).await;
+            let (u, guild) = crate::item::eco_test_support::universe().await;
+            let linked = async || crate::database::server::get_server_by_id(guild).await.unwrap().is_some();
+            assert!(linked().await);
+            assert!(rollback_entries(&http, &[Created::ServerDoc { guild_id: guild, universe_id: Some(ObjectId::new()) }], None).await.is_empty());
+            assert!(linked().await, "another universe has it now");
+            assert!(rollback_entries(&http, &[Created::ServerDoc { guild_id: guild, universe_id: Some(u) }], None).await.is_empty());
+            assert!(!linked().await);
+            crate::erasure::erase_universe(u).await.unwrap();
         });
     }
 }

@@ -189,6 +189,8 @@ pub async fn ban(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, user_id
         return Err("ban__creator".into());
     }
     let character = crate::database::characters::get_character_by_user_id(universe_id, user_id).await?.ok_or("ban__no_character")?;
+    // Deux modérateurs au même instant : le second change le bannissement du premier (audit n°8, F17).
+    let _one = SAVING.lock((universe_id, user_id)).await;
     let already = active(universe_id, user_id);
 
     // Enregistré avant tout le reste : ce qui se termine pendant ce temps (navette, effraction,
@@ -240,9 +242,15 @@ pub async fn ban(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, user_id
     Ok(if already.is_some() { "ban__updated" } else { "ban__done" })
 }
 
+/// Un bannissement à la fois par joueur et par univers.
+static SAVING: crate::utility::keyed::Locks<(ObjectId, u64)> = crate::utility::keyed::Locks::new();
+
+/// L'identifiant du document en base ne change jamais : il n'est posé qu'à la création.
 async fn save(ban: &Ban) -> mongodb::error::Result<()> {
     let key = doc! { "universe_id": ban.universe_id, "user_id": ban.user_id.clone() };
-    collection().await.replace_one(key, ban).upsert(true).await.map(|_| ())
+    let mut fields = mongodb::bson::to_document(ban)?;
+    let id = fields.remove("_id").unwrap_or_else(|| ObjectId::new().into());
+    collection().await.update_one(key, doc! { "$set": fields, "$setOnInsert": { "_id": id } }).upsert(true).await.map(|_| ())
 }
 
 /// Lève le bannissement de `user_id` (`by` : `None` à l'échéance). Rend les rôles « joueur »
@@ -466,5 +474,37 @@ mod tests {
         assert_eq!(not_banned(u, &[1, 434343, 2]), vec![1, 2]);
         assert_eq!(not_banned(ObjectId::new(), &[434343]), vec![434343], "another universe");
         forget(u, 434343);
+    }
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+    use crate::item::eco_test_support as eco;
+    use crate::test_support::{block_on, random_id};
+
+    /// Audit n°8, F17 : deux modérateurs bannissent au même instant, sans erreur ; un seul
+    /// bannissement en base, qui se lève.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn two_bans_at_once_make_one() {
+        block_on(async {
+            ensure_indexes().await;
+            let http = eco::fake_discord(5).await;
+            let (u, guild) = eco::universe().await;
+            let user = random_id();
+            eco::player(u, user, 5).await;
+            let (a, b) = tokio::join!(ban(&http, guild, u, user, 2, "a", None, "fr"), ban(&http, guild, u, user, 3, "b", Some(3600), "fr"));
+            let mut done = [a.unwrap(), b.unwrap()];
+            done.sort();
+            assert_eq!(done, ["ban__done", "ban__updated"]);
+            // Enregistré avec un autre identifiant (mémoire vidée entre-temps) : pas d'erreur non plus.
+            let mut other = active(u, user).unwrap();
+            other.id = ObjectId::new();
+            save(&other).await.unwrap();
+            assert_eq!(collection().await.count_documents(doc! { "universe_id": u }).await.unwrap(), 1);
+            unban(&http, u, user, Some(2), "fr").await.unwrap();
+            crate::erasure::erase_universe(u).await.unwrap();
+        });
     }
 }

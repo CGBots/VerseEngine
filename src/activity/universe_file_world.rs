@@ -971,7 +971,7 @@ mod tests {
             session.start_transaction().await.unwrap();
             db.collection::<UniverseMap>(UNIVERSE_MAPS_COLLECTION_NAME).insert_one(&new_map).session(&mut session).await.unwrap();
             write_in_session(&mut session, &writes).await.unwrap();
-            session.commit_transaction().await.unwrap();
+            crate::trade::service::commit(&mut session).await.unwrap();
 
             // 4. Le nouvel univers redonne le même monde.
             let dst_universe = crate::database::universe::get_universe_by_id(dst_id).await.unwrap().unwrap();

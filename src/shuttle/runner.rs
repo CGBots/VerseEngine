@@ -22,15 +22,27 @@ use crate::utility::keyed::Locks;
 
 /// Minuteur des navettes.
 pub static TIMER: Lazy<crate::utility::timer::Timer> = Lazy::new(|| crate::utility::timer::Timer::new("shuttle"));
-/// Dernier instant traité (secondes UNIX) : le passage suivant d'un univers traite
-/// `]curseur, maintenant]`.
+/// Ce qui est su des univers entre deux réveils (instants en secondes UNIX).
 #[derive(Default)]
 struct Cursors {
-    /// Dernier réveil : curseur d'un univers pas encore traité.
-    last: Option<i64>,
-    universes: HashMap<ObjectId, i64>,
+    /// Démarrage : curseur d'un univers pas encore traité.
+    start: Option<i64>,
+    /// Prochaine lecture de la liste des univers.
+    list_at: i64,
+    universes: HashMap<ObjectId, Cursor>,
+}
+
+struct Cursor {
+    /// Dernier instant traité : le passage suivant traite `]at, maintenant]`.
+    at: i64,
+    /// Prochain évènement connu.
+    due: i64,
+    /// Changé pendant un traitement : à relire dès qu'il finit.
+    changed: bool,
 }
 static CURSORS: Lazy<std::sync::Mutex<Cursors>> = Lazy::new(Default::default);
+/// Univers traités en même temps.
+static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 /// Univers en cours de traitement, chacun dans sa tâche : un univers lent ne retarde pas les
 /// navettes des autres (audit n°7, V8).
 static AT_WORK: crate::utility::keyed::Busy<ObjectId> = crate::utility::keyed::Busy::new();
@@ -56,8 +68,15 @@ fn job() -> crate::utility::timer::Job {
     crate::utility::timer::job(process)
 }
 
-/// Une ligne a changé : réveil immédiat pour recalculer le prochain évènement.
-pub fn reload() {
+/// Une ligne de l'univers a changé : réveil immédiat pour recalculer son prochain évènement.
+pub fn reload(universe_id: ObjectId) {
+    {
+        let mut c = cursors();
+        let now = now();
+        let start = c.start.unwrap_or(now);
+        let cursor = c.universes.entry(universe_id).or_insert(Cursor { at: start, due: now, changed: true });
+        (cursor.due, cursor.changed) = (now, true);
+    }
     TIMER.schedule(0, job());
 }
 
@@ -459,45 +478,72 @@ fn cursors() -> std::sync::MutexGuard<'static, Cursors> {
     CURSORS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Confie chaque univers à une tâche, qui programme elle-même son prochain réveil.
+/// Confie chaque univers dont l'échéance est venue à une tâche, qui programme elle-même son prochain
+/// réveil. Les autres ne sont pas relus (audit n°8, F1) ; la liste des univers l'est de temps en temps.
 async fn process() -> Option<u64> {
     let now = now();
-    let universes = match shuttles::universes().await {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!(error = %e, "navettes : traitement en échec");
-            return Some(30);
-        }
-    };
-    let last = {
+    if cursors().list_at <= now {
+        let universes = match shuttles::universes().await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(error = %e, "navettes : traitement en échec");
+                return Some(30);
+            }
+        };
         let mut c = cursors();
+        let start = c.start.replace(now).unwrap_or(now);
         c.universes.retain(|u, _| universes.contains(u));
-        c.last.replace(now).unwrap_or(now)
-    };
-    for universe_id in universes {
+        for u in universes {
+            c.universes.entry(u).or_insert(Cursor { at: start, due: now, changed: false }).due = now;
+        }
+        c.list_at = now + MAX_SLEEP_SECS as i64;
+    }
+    let due: Vec<ObjectId> = cursors().universes.iter().filter(|(_, c)| c.due <= now).map(|(u, _)| *u).collect();
+    for universe_id in due {
         // Encore au travail : cette tâche programme la suite quand elle finit.
         let Some(turn) = AT_WORK.take(universe_id) else { continue };
-        let after = (*cursors().universes.entry(universe_id).or_insert(last)).max(now - MAX_CATCH_UP_SECS);
         tokio::spawn(async move {
-            let next = match tick_universe(universe_id, after, now).await {
-                Ok(next) => {
-                    if let Some(at) = cursors().universes.get_mut(&universe_id) {
-                        *at = now;
-                    }
-                    next
-                }
-                // Rien n'a été traité : repris du même instant.
-                Err(e) => {
-                    tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
-                    Some(now + 30)
-                }
-            };
-            drop(turn);
-            let left = next.map_or(MAX_SLEEP_SECS, |t| (t - self::now()).max(0) as u64);
-            TIMER.schedule(left.min(MAX_SLEEP_SECS), job());
+            let _turn = turn;
+            let _place = crate::utility::keyed::place_soon(&PLACES).await;
+            work(universe_id).await;
         });
     }
-    Some(MAX_SLEEP_SECS)
+    let c = cursors();
+    let next = c.universes.values().map(|u| u.due).filter(|d| *d > now).fold(c.list_at, i64::min);
+    Some((next - now).max(1) as u64)
+}
+
+/// Traite un univers jusqu'à maintenant, encore une fois s'il a changé pendant ce temps.
+async fn work(universe_id: ObjectId) {
+    loop {
+        let now = now();
+        let after = {
+            let mut c = cursors();
+            let Some(cursor) = c.universes.get_mut(&universe_id) else { return };
+            cursor.changed = false;
+            cursor.at.max(now - MAX_CATCH_UP_SECS)
+        };
+        let done = tick_universe(universe_id, after, now).await;
+        let mut c = cursors();
+        let Some(cursor) = c.universes.get_mut(&universe_id) else { return };
+        cursor.due = match done {
+            Ok(next) => {
+                cursor.at = now;
+                next.unwrap_or(i64::MAX).min(now + MAX_SLEEP_SECS as i64)
+            }
+            // Rien n'a été traité : repris du même instant.
+            Err(e) => {
+                tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
+                now + 30
+            }
+        };
+        if !cursor.changed {
+            let left = (cursor.due - self::now()).max(0) as u64;
+            drop(c);
+            TIMER.schedule(left, job());
+            return;
+        }
+    }
 }
 
 /// Démarrage (et reconnexion) du bot : replace chaque groupe à bord, puis arme le minuteur.
@@ -507,7 +553,7 @@ pub async fn setup() -> bool {
     let now = now();
     let counts = resync(now).await.inspect_err(|e| eprintln!("Shuttle setup failed: {e:?}")).ok();
     let (lines, synced) = counts.unwrap_or_default();
-    *cursors() = Cursors { last: Some(now), universes: HashMap::new() };
+    *cursors() = Cursors { start: Some(now), ..Default::default() };
     TIMER.restart(Some(0), job());
     println!("Shuttle system initialized: {lines} lines, {synced} groups aboard");
     counts.is_some()
@@ -609,6 +655,53 @@ mod audit5 {
                 db.collection::<Document>(name).delete_many(doc! {"universe_id": universe_id}).await.unwrap();
             }
             db.collection::<Document>(UNIVERSES_COLLECTION_NAME).delete_one(doc! {"_id": universe_id}).await.unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+    use crate::test_support::block_on;
+
+    /// Audit n°8, F1 : un réveil ne prend que les univers dont l'échéance est venue ; une ligne changée
+    /// rend le sien dû aussitôt.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn only_the_due_universe_wakes() {
+        block_on(async {
+            let ((due, _), (later, _)) = (crate::item::eco_test_support::universe().await, crate::item::eco_test_support::universe().await);
+            let t = now();
+            {
+                let mut c = cursors();
+                c.list_at = t + 500;
+                c.universes.insert(due, Cursor { at: t - 5, due: t, changed: false });
+                c.universes.insert(later, Cursor { at: t - 5, due: t + 100, changed: false });
+            }
+            let seen = |u: &ObjectId| cursors().universes.get(u).map(|c| (c.at, c.due));
+            let next = process().await.unwrap();
+            assert!((1..=100).contains(&next), "{next}");
+            for _ in 0..100 {
+                if seen(&due).is_some_and(|(at, _)| at >= t) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Sans horloge ni ligne : revu à la prochaine lecture générale.
+            assert!(seen(&due).is_some_and(|(at, due)| at >= t && due > t + 100));
+            assert_eq!(seen(&later), Some((t - 5, t + 100)), "not read");
+            reload(later);
+            for _ in 0..200 {
+                if seen(&later).is_some_and(|(at, _)| at >= t) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(seen(&later).is_some_and(|(at, due)| at >= t && due > t + 100));
+            for u in [due, later] {
+                cursors().universes.remove(&u);
+                crate::erasure::erase_universe(u).await.unwrap();
+            }
         });
     }
 }

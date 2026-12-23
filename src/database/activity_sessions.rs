@@ -82,6 +82,7 @@ pub async fn restore_all(store: &SessionStore) -> mongodb::error::Result<usize> 
             instance_id: d.instance_id,
             locale: crate::activity::http::normalize_locale(Some(&d.locale)),
             access: d.access,
+            recheck: None,
             expires_at: Instant::now(),
         };
         store.restore(&d._id, session, Duration::from_millis(remaining));

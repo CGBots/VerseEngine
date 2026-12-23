@@ -106,7 +106,7 @@ async fn insert_universe_documents(universe: &Universe, server: &Server, speed: 
     }
     .await;
     match result {
-        Ok(()) => session.commit_transaction().await.map_err(|_| "create_universe__universe_insert_failed"),
+        Ok(()) => crate::trade::service::commit(&mut session).await.map_err(|_| "create_universe__universe_insert_failed"),
         Err(key) => {
             let _ = session.abort_transaction().await;
             Err(key)
@@ -136,7 +136,7 @@ pub async fn add_server(p: &mut Provisioner, universe_id: ObjectId, guild_id: u6
     if server.insert_server().await.is_err() {
         return Err(fail("create_universe__server_insert_failed"));
     }
-    p.record_doc(Created::ServerDoc { guild_id }).await;
+    p.record_doc(Created::ServerDoc { guild_id, universe_id: Some(universe_id) }).await;
     setup_server(p, &mut server, setup, locale).await?;
     Ok(server)
 }

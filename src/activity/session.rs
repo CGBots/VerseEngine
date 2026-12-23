@@ -27,6 +27,8 @@ pub struct Session {
     pub locale: &'static str,
     /// Niveau calculé à l'authentification ; les routes admin le revérifient.
     pub access: AccessLevel,
+    /// Rôles changés chez Discord à cet instant : droits à relire avant la prochaine requête.
+    pub recheck: Option<Instant>,
     pub expires_at: Instant,
 }
 
@@ -150,6 +152,24 @@ impl SessionStore {
         Some(s.clone())
     }
 
+    /// Rôles changés sur le serveur (`user_id` : un seul membre) : ces sessions relisent leurs droits à
+    /// leur prochaine requête, même sans connexion temps réel ouverte (audit n°8, F11).
+    pub fn recheck(&self, guild_id: u64, user_id: Option<u64>) {
+        let now = Instant::now();
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        for s in map.values_mut().filter(|s| s.guild_id == guild_id && user_id.is_none_or(|u| u == s.user_id)) {
+            s.recheck = Some(now);
+        }
+    }
+
+    /// Droits relus après `asked` ; un changement plus récent reste à relire.
+    pub fn rechecked(&self, token: &str, asked: Instant) {
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = map.get_mut(&digest(token)).filter(|s| s.recheck.is_some_and(|at| at <= asked)) {
+            s.recheck = None;
+        }
+    }
+
     /// Session gardée en base, remise en mémoire au démarrage pour le temps qui lui restait.
     pub fn restore(&self, digest_hex: &str, mut session: Session, remaining: Duration) {
         let Some(key) = from_hex(digest_hex) else { return };
@@ -177,6 +197,13 @@ pub fn detach_guild(guild_id: u64) {
     }
 }
 
+/// Rôles changés chez Discord. Sans activité démarrée, ne fait rien.
+pub fn recheck(guild_id: u64, user_id: Option<u64>) {
+    if let Some(store) = ACTIVE.get() {
+        store.recheck(guild_id, user_id);
+    }
+}
+
 /// Univers supprimé (commande ou activité). Sans activité démarrée, ne fait rien.
 pub fn detach_universe(universe_id: ObjectId) {
     if let Some(store) = ACTIVE.get() {
@@ -194,6 +221,7 @@ pub(crate) fn test_session(user_id: u64) -> Session {
         instance_id: "i-1".into(),
         locale: "fr",
         access: AccessLevel::Player,
+        recheck: None,
         expires_at: Instant::now(),
     }
 }
@@ -284,5 +312,30 @@ mod tests {
         let new = store.create(test_session(7));
         assert!(store.get(&old).is_none());
         assert!(store.get(&new).is_some());
+    }
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+
+    /// Audit n°8, F11 : un changement de rôle marque les sessions du joueur sur ce serveur ; un
+    /// changement plus récent que la relecture reste à relire.
+    #[test]
+    fn a_role_change_marks_the_sessions_to_recheck() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let token = |user, guild| store.create(Session { guild_id: guild, instance_id: guild.to_string(), ..test_session(user) });
+        let (a, b, c) = (token(1, 5), token(2, 5), token(1, 6));
+        let marked = |t: &str| store.get(t).unwrap().recheck;
+        store.recheck(5, Some(1));
+        assert!(marked(&a).is_some() && marked(&b).is_none() && marked(&c).is_none());
+        let asked = marked(&a).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        store.recheck(5, None);
+        assert!(marked(&b).is_some());
+        store.rechecked(&a, asked);
+        assert!(marked(&a).is_some(), "changed again meanwhile");
+        store.rechecked(&a, Instant::now());
+        assert!(marked(&a).is_none());
     }
 }

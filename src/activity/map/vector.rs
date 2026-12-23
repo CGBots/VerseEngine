@@ -55,14 +55,17 @@ struct Cached {
 /// Cartes calculées, par carte et version.
 type Cache = Mutex<HashMap<(ObjectId, u64), Cached>>;
 
-/// Carte à sortir quand la mémoire est pleine : la moins récemment utilisée de celui qui en garde le
-/// plus. Qui possède beaucoup d'univers ne chasse que les siens (audit n°7, P1).
+/// Cartes d'un même créateur au-delà desquelles il ne chasse que les siennes.
+const OWN_SHARE: usize = 4;
+
+/// Carte à sortir quand la mémoire est pleine : la moins récemment utilisée. Qui en garde plus que
+/// sa part ([`OWN_SHARE`]) perd d'abord les siennes (audits n°7, P1 et n°8, F6).
 fn to_evict(all: &HashMap<(ObjectId, u64), Cached>) -> Option<(ObjectId, u64)> {
     let mut kept: HashMap<u64, usize> = HashMap::new();
     for c in all.values() {
         *kept.entry(c.owner).or_default() += 1;
     }
-    all.iter().max_by_key(|(_, c)| (kept[&c.owner], std::cmp::Reverse(c.used))).map(|(k, _)| *k)
+    all.iter().max_by_key(|(_, c)| (kept[&c.owner].max(OWN_SHARE), std::cmp::Reverse(c.used))).map(|(k, _)| *k)
 }
 
 /// Temps accordé aux contours d'une carte (une carte honnête en demande une fraction de seconde).
@@ -253,14 +256,20 @@ mod tests {
         assert!(source(ObjectId::new(), 1, &p).is_none());
     }
 
-    /// Audit n°7, P1 : celui qui a le plus de cartes en mémoire ne chasse que les siennes.
+    /// Audits n°7, P1 et n°8, F6 : celui qui dépasse sa part ne chasse que ses cartes ; sinon, la moins
+    /// récemment consultée sort, à qui qu'elle soit.
     #[test]
-    fn the_busiest_owner_loses_its_oldest_map() {
+    fn a_full_memory_drops_the_least_recent_map() {
         let start = std::time::Instant::now();
-        let at = |secs| start + std::time::Duration::from_secs(secs);
-        let ids: Vec<ObjectId> = (0..4).map(|_| ObjectId::new()).collect();
-        let all = HashMap::from([(1, 0), (2, 5), (2, 3), (2, 9)].iter().zip(&ids).map(|((owner, used), id)| ((*id, 1), Cached { source: None, owner: *owner, used: at(*used) })).collect::<Vec<_>>().try_into().ok().map(|a: [_; 4]| a).unwrap());
-        assert_eq!(to_evict(&all), Some((ids[2], 1)));
+        let evicted = |maps: &[(u64, u64)]| {
+            let key = |i: usize| (ObjectId::from_bytes([i as u8; 12]), 1);
+            let at = |secs| start + std::time::Duration::from_secs(secs);
+            let all = maps.iter().enumerate().map(|(i, (owner, used))| (key(i), Cached { source: None, owner: *owner, used: at(*used) })).collect();
+            let out = to_evict(&all).unwrap();
+            (0..maps.len()).find(|i| key(*i) == out).unwrap()
+        };
+        assert_eq!(evicted(&[(1, 0), (2, 5), (2, 3), (2, 9), (2, 4), (2, 8)]), 2, "five maps: the oldest of theirs");
+        assert_eq!(evicted(&[(1, 7), (1, 8), (1, 9), (2, 1), (3, 2)]), 3, "newcomers with one map each");
     }
 
     #[test]

@@ -50,6 +50,14 @@ pub async fn get_item_by_name(universe_id: ObjectId, item_name: &str) -> mongodb
         .await
 }
 
+/// Tous ces objets existent encore dans l'univers.
+pub async fn all_exist(universe_id: ObjectId, items: impl IntoIterator<Item = ObjectId>) -> mongodb::error::Result<bool> {
+    let ids: std::collections::HashSet<ObjectId> = items.into_iter().collect();
+    let filter = doc! {"universe_id": universe_id, "_id": {"$in": ids.iter().copied().collect::<Vec<_>>()}};
+    let found = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Item>(ITEM_COLLECTION_NAME).count_documents(filter).await?;
+    Ok(found == ids.len() as u64)
+}
+
 /// Objet de l'univers (jamais par son seul identifiant).
 pub async fn get_item_by_id(universe_id: ObjectId, item_id: ObjectId) -> mongodb::error::Result<Option<Item>> {
     let db_client = get_db_client().await;

@@ -295,6 +295,11 @@ impl FromRequestParts<AppState> for Authed {
         let token = bearer(parts).ok_or_else(ApiError::unauthorized)?;
         let session = state.sessions.get(token).ok_or_else(ApiError::unauthorized)?;
         state.api_limiter.check(&format!("user:{}", session.user_id)).map_err(ApiError::too_many)?;
+        // Rôles changés depuis : un modérateur révoqué perd aussi la lecture (audit n°8, F11).
+        let session = match session.recheck {
+            Some(asked) => recheck_access(state, token, &session, asked).await.ok_or_else(ApiError::unauthorized)?,
+            None => session,
+        };
         // Joueur banni : seules sa session, sa fiche, ses données et la suppression du personnage.
         if let Some(universe_id) = session.universe_id {
             let path = parts.extensions.get::<axum::extract::OriginalUri>().map_or_else(|| parts.uri.path().to_string(), |u| u.path().to_string());
@@ -489,6 +494,7 @@ async fn auth_token(State(state): State<AppState>, source: ClientSource, body: R
         instance_id: req.instance_id.clone(),
         locale: normalize_locale(req.locale.as_deref()),
         access,
+        recheck: None,
         expires_at: std::time::Instant::now(),
     });
     state.known_instances.insert(&req.instance_id, state.sessions.ttl());
@@ -1739,9 +1745,10 @@ enum ClientMessage {
 /// Droits du joueur relus (cache des rôles déjà vidé) et posés sur sa session. `None` : il n'est
 /// plus membre du serveur, la session est close ; une erreur de Discord garde la session telle
 /// quelle (les routes admin revérifient chacune).
-async fn recheck_access(state: &AppState, token: &str, s: &Session) -> Option<Session> {
-    match access_since(state, s, std::time::Instant::now()).await {
+async fn recheck_access(state: &AppState, token: &str, s: &Session, asked: std::time::Instant) -> Option<Session> {
+    match access_since(state, s, asked).await {
         Ok(Some(access)) => {
+            state.sessions.rechecked(token, asked);
             if access == s.access {
                 return Some(s.clone());
             }
@@ -1878,7 +1885,7 @@ async fn ws_session(state: AppState, mut socket: WebSocket) {
                     // Rôles changés : droits relus chez Discord avant de prévenir l'activité, pour
                     // que la session (mode admin, évènements des modérateurs) suive aussitôt.
                     Ok(e) if e.kind == EventKind::AccessUpdated && e.is_visible_to(&session) => {
-                        match recheck_access(&state, &token, &session).await {
+                        match recheck_access(&state, &token, &session, std::time::Instant::now()).await {
                             Some(s) => session = s,
                             None => break,
                         }

@@ -548,7 +548,7 @@ pub async fn next_step_logic(actual_move: &TravelGroup) -> Result<TravelGroup, a
         // met à jour timestamps et speed
         new_move.is_end = is_end;
         new_move.step_start_timestamp = Some(now);
-        new_move.step_end_timestamp = Some(now + time_to_wait_secs);
+        new_move.step_end_timestamp = Some(now.saturating_add(time_to_wait_secs));
         new_move.modified_speed = final_speed_kmh;
 
         saved(&new_move).await
@@ -1053,6 +1053,8 @@ pub fn earliest_timestamp(current: Option<u64>, candidate: Option<u64>) -> Optio
 /// Un trajet (ou le reste d'un trajet) plus court que ceci est instantané : le groupe arrive
 /// aussitôt, sans attendre la seconde entière.
 pub const INSTANT_TRAVEL_SECS: f64 = 1.0;
+/// Durée d'une étape au plus : au-delà, la vitesse est relue en route.
+const MAX_STEP_SECS: u64 = 365 * 86_400;
 
 /// Résultat du calcul du prochain segment d'un voyage (voir [`plan_step`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -1110,7 +1112,9 @@ pub fn plan_step(
     }
     let full_time_needed_secs = exact_secs.ceil() as u64;
 
-    let mut time_to_wait_secs = full_time_needed_secs;
+    // Une vitesse infime donnerait une fin d'étape hors du temps, tenue pour passée (audit n°8, F2) :
+    // l'étape s'arrête là, et le trajet se recalcule.
+    let mut time_to_wait_secs = full_time_needed_secs.min(MAX_STEP_SECS);
     if let Some(mod_end_ts) = modifier_end_ts {
         // un modificateur qui se termine avant `now` est expiré : pas d'effet
         if mod_end_ts > now {
@@ -1281,6 +1285,17 @@ mod travel_pure_tests {
         assert_eq!(plan_step(10.0, 10.0, 5.0, None, 0).unwrap(), StepPlan::Arrived);
         // dépassement de la distance (arrondis) : toujours "arrivé", jamais de distance négative
         assert_eq!(plan_step(10.0, 10.4, 5.0, None, 0).unwrap(), StepPlan::Arrived);
+    }
+
+    /// Audit n°8, F2 : une vitesse infime ne fait pas arriver tout de suite.
+    #[test]
+    fn a_tiny_speed_does_not_arrive() {
+        let now = 1_800_000_000;
+        for speed in [1e-15, 1e-300, f64::MIN_POSITIVE] {
+            let StepPlan::Step { time_to_wait_secs, is_end, .. } = plan_step(10.0, 0.0, speed, None, now).unwrap() else { panic!("{speed}") };
+            assert_eq!((time_to_wait_secs, is_end), (MAX_STEP_SECS, false), "{speed}");
+        }
+        assert!(matches!(plan_step(10.0, 0.0, 5.0, None, now).unwrap(), StepPlan::Step { time_to_wait_secs: 7200, is_end: true, .. }));
     }
 
     #[test]

@@ -82,6 +82,12 @@ pub fn valid_stat_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '_' || c == '-' || c == '\'')
 }
 
+/// Deux noms s'écrivent pareil dans une formule (« Flux  énergie », `flux_énergie`) : une condition ne
+/// saurait plus laquelle lire (audit n°8, F3).
+pub fn same_key(a: &str, b: &str) -> bool {
+    crate::utility::formula::stat_key(a) == crate::utility::formula::stat_key(b)
+}
+
 /// Deux noms désignent la même statistique (comparaison sans casse).
 pub fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
@@ -228,7 +234,7 @@ pub fn check_draft(draft: &StatDraft, current: Option<&Stat>, all: &[Stat]) -> R
         return Err("stat_admin__speed_numeric");
     }
     let current_id = current.map(|c| c._id);
-    if all.iter().any(|s| Some(s._id) != current_id && same_name(&s.name, &draft.name)) {
+    if all.iter().any(|s| Some(s._id) != current_id && same_key(&s.name, &draft.name)) {
         return Err("stat_admin__name_taken");
     }
     for bound in [&draft.min, &draft.max].into_iter().flatten() {
@@ -613,5 +619,22 @@ mod tests {
         let mut d = draft(SPEED_STAT, StatValue::I64(3), None, None);
         d.hidden = Some(true);
         assert_eq!(check_draft(&d, None, &[]), Ok(()), "la vitesse peut être cachée");
+    }
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+
+    /// Audit n°8, F3 : un nom qui s'écrit pareil dans une formule est déjà pris.
+    #[test]
+    fn a_name_is_unique_as_formulas_read_it() {
+        let stat = |name: &str| Stat { _id: mongodb::bson::oid::ObjectId::new(), universe_id: mongodb::bson::oid::ObjectId::new(), name: name.into(), base_value: StatValue::I64(0), formula: None, min: None, max: None, modifiers: vec![], hidden: false };
+        let draft = |name: &str| StatDraft { name: name.into(), kind: StatKind::Int, base: StatValue::I64(0), min: None, max: None, hidden: None };
+        let all = [stat("Flux énergie")];
+        for name in ["flux  énergie", "Flux_Énergie", "FLUX ÉNERGIE"] {
+            assert_eq!(check_draft(&draft(name), None, &all), Err("stat_admin__name_taken"), "{name}");
+        }
+        assert_eq!(check_draft(&draft("Flux"), None, &all), Ok(()));
     }
 }

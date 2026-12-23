@@ -215,6 +215,7 @@ pub async fn notify_access_changed(guild_id: u64, user_id: Option<u64>) {
         Some(u) => crate::activity::discord_api::forget_member(guild_id, u),
         None => crate::activity::discord_api::forget_guild(guild_id),
     }
+    crate::activity::session::recheck(guild_id, user_id);
     let Some(hub) = ACTIVE_HUB.get() else { return };
     let Ok(Some(server)) = crate::database::server::get_server_by_id(guild_id).await else { return };
     hub.publish(Event { kind: EventKind::AccessUpdated, universe_id: Some(server.universe_id), users: user_id.into_iter().collect() });

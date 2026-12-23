@@ -62,6 +62,13 @@ impl<K: Eq + Hash + Copy> Drop for Taken<K> {
     }
 }
 
+/// Place parmi `places`, attendue deux secondes au plus : la limite étale la charge de nombreux
+/// univers, mais des univers lents qui gardent toutes les places ne bloquent pas les autres (audit
+/// n°8, M1 et F1).
+pub async fn place_soon(places: &'static tokio::sync::Semaphore) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), places.acquire()).await.ok()?.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

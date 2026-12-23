@@ -585,6 +585,7 @@ pub fn decode(bytes: &[u8]) -> Result<UniverseFile, FileError> {
 pub fn read(bytes: &[u8]) -> Result<UniverseFile, FileError> {
     let file = decode(bytes)?;
     validate(&file)?;
+    check_like_created(&file)?;
     Ok(file)
 }
 
@@ -673,6 +674,41 @@ fn check_loot_item(i: &LootTableItem, items: &HashSet<&str>) -> Result<(), FileE
     }
     if !items.contains(i.name.as_str()) {
         return Err(err("activity__universe_file_bad_reference", format!("loot item {}", i.name)));
+    }
+    Ok(())
+}
+
+/// Valeurs que la création refuse (audit n°8, F15). À la lecture d'un fichier seulement : l'export
+/// d'un univers plus ancien n'échoue pas dessus.
+pub fn check_like_created(f: &UniverseFile) -> Result<(), FileError> {
+    use crate::loot_table::service::{MAX_PICKS, MAX_QUANTITY as MAX_FOUND, MAX_SECONDS};
+    let number = |what: String| Err(err("activity__universe_file_bad_number", what));
+    let mut names = HashSet::new();
+    for s in &f.stats {
+        if !names.insert(crate::utility::formula::stat_key(&s.name)) {
+            return Err(err("activity__universe_file_bad_name", format!("duplicate stat {}", s.name)));
+        }
+        let (min, max, base) = (s.min.as_ref().map(StatValue::as_f64), s.max.as_ref().map(StatValue::as_f64), s.base_value.as_f64());
+        let is_number = |v: &StatValue| matches!(v, StatValue::I64(_) | StatValue::F64(_));
+        let bounds_ok = !min.zip(max).is_some_and(|(a, b)| a > b) && s.min.iter().chain(&s.max).all(|b| is_number(b) && is_number(&s.base_value));
+        if !bounds_ok || min.is_some_and(|m| base < m) || max.is_some_and(|m| base > m) {
+            return number(format!("stat {}", s.name));
+        }
+    }
+    let item_ok = |i: &LootTableItem| i.max <= MAX_FOUND;
+    for t in &f.loot_tables {
+        if t.delay.unwrap_or(0) > MAX_SECONDS || t.rate_limit.unwrap_or(0) > MAX_SECONDS {
+            return number("loot delay".into());
+        }
+        for e in &t.entries {
+            let (name, ok) = match e {
+                LootTableEntry::Item(i) => (&i.name, item_ok(i)),
+                LootTableEntry::Set(s) => (&s.name, s.max <= MAX_PICKS && s.items.iter().all(item_ok)),
+            };
+            if !ok {
+                return number(format!("loot {name}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1200,6 +1236,29 @@ pub(crate) mod tests {
         let mut honest = serde_json::to_value(sample()).unwrap();
         honest["extensions"] = serde_json::json!({ "other.thing": [1, 2, 3] });
         assert!(read(&serde_json::to_vec(&honest).unwrap()).is_ok());
+    }
+
+    /// Audit n°8, F15 : ce que la création refuse, l'import aussi ; l'export d'un vieil univers passe.
+    #[test]
+    fn an_import_refuses_what_the_creation_refuses() {
+        let stat = |id, name: &str, base, min, max| FileStat { id, name: name.into(), base_value: StatValue::I64(base), formula: None, min: Some(StatValue::I64(min)), max: Some(StatValue::I64(max)), modifiers: vec![], hidden: false };
+        let with = |stats: Vec<FileStat>| {
+            let mut f = sample();
+            f.stats.extend(stats);
+            check_like_created(&f).map_err(|e| e.key)
+        };
+        assert_eq!(with(vec![stat(9001, "Ruse", 5, 0, 10)]), Ok(()));
+        assert_eq!(with(vec![stat(9001, "Ruse", 5, 10, 0)]), Err("activity__universe_file_bad_number"));
+        assert_eq!(with(vec![stat(9001, "Ruse", 50, 0, 10)]), Err("activity__universe_file_bad_number"));
+        assert_eq!(with(vec![stat(9001, "Flux énergie", 5, 0, 10), stat(9002, "flux  Énergie", 5, 0, 10)]), Err("activity__universe_file_bad_name"));
+        let mut f = sample();
+        let item = f.items[0].name.clone();
+        f.loot_tables[0].entries = vec![LootTableEntry::Item(LootTableItem { name: item, probability: 1.0, min: 1, max: u32::MAX, stock: None, secret: false })];
+        assert_eq!(check_like_created(&f).unwrap_err().key, "activity__universe_file_bad_number");
+        let mut f = sample();
+        f.loot_tables[0].delay = Some(9 * 365 * 86_400);
+        assert_eq!(check_like_created(&f).unwrap_err().key, "activity__universe_file_bad_number");
+        assert!(validate(&f).is_ok(), "an old universe is still exported");
     }
 
     fn key_of(f: impl FnOnce(&mut UniverseFile)) -> &'static str {

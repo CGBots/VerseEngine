@@ -455,7 +455,7 @@ pub async fn merge_duplicate_lines() -> mongodb::error::Result<u64> {
         .await;
         match result {
             Ok(()) => {
-                session.commit_transaction().await?;
+                crate::trade::service::commit(&mut session).await?;
                 merged += 1;
             }
             Err(e) => {

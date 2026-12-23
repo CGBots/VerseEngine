@@ -19,6 +19,24 @@ pub fn parse_channel_id(input: &str) -> Option<u64> {
     None
 }
 
+/// Destinations que le joueur connaît et peut rejoindre d'ici, comme le menu sans destination. Un lieu
+/// caché se trouve en donnant son nom exact ou son identifiant : rien ici n'aide à le deviner.
+async fn autocomplete_place(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
+    let Some(guild_id) = ctx.guild_id() else { return vec![] };
+    known_places(guild_id.get(), ctx.author().id.get(), partial)
+        .await
+        .into_iter()
+        .take(25)
+        .map(|p| serenity::AutocompleteChoice::new(p.name.chars().take(100).collect::<String>(), p.category_id.to_string()))
+        .collect()
+}
+
+async fn known_places(guild_id: u64, user_id: u64, partial: &str) -> Vec<crate::database::places::Place> {
+    let Ok(destinations) = service::destinations(guild_id, user_id).await else { return vec![] };
+    let places: Vec<_> = destinations.into_iter().map(|d| d.place).collect();
+    crate::teleport::service::matching_places(&places, partial).into_iter().cloned().collect()
+}
+
 /// Démarre un voyage vers une destination spécifiée ou propose une liste de destinations possibles.
 ///
 /// La logique est dans [`service::start`], partagée avec l'activité.
@@ -28,18 +46,6 @@ pub fn parse_channel_id(input: &str) -> Option<u64> {
 ///
 /// # Errors
 /// Retourne une erreur si le joueur est en train de crafter ou si la destination est invalide.
-/// Tous les lieux de l'univers : on peut tenter n'importe lequel (routes secrètes).
-async fn autocomplete_place(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
-    let Some(guild_id) = ctx.guild_id() else { return vec![] };
-    let Ok(Some(server)) = crate::database::server::get_server_by_id(guild_id.get()).await else { return vec![] };
-    let Ok(places) = crate::teleport::service::all_places(server.universe_id).await else { return vec![] };
-    crate::teleport::service::matching_places(&places, partial)
-        .into_iter()
-        .take(25)
-        .map(|p| serenity::AutocompleteChoice::new(p.name.chars().take(100).collect::<String>(), p.category_id.to_string()))
-        .collect()
-}
-
 #[poise::command(slash_command, guild_only, rename = "travel_start")]
 pub async fn start(
     ctx: Context<'_>,
@@ -133,4 +139,44 @@ pub async fn travel_from_handler(ctx: serenity::Context, interaction: ComponentI
         serenity::CreateInteractionResponseMessage::new().content(content).ephemeral(true)
     )).await?;
     result
+}
+
+#[cfg(test)]
+mod audit8_tests {
+    use super::*;
+    use crate::item::eco_test_support as eco;
+    use crate::test_support::{block_on, random_id};
+    use mongodb::bson::oid::ObjectId;
+
+    /// Audit n°8, F20 : les suggestions taisent une route secrète inconnue ; son lieu se trouve par son
+    /// nom exact, et se propose une fois la route découverte.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn suggestions_keep_secret_roads() {
+        block_on(async {
+            let (u, guild) = eco::universe().await;
+            let user = random_id();
+            let (here, seen, hidden, far) = (random_id(), random_id(), random_id(), random_id());
+            for (id, name) in [(here, "Ici"), (seen, "Port"), (hidden, "Crypte"), (far, "Loin")] {
+                crate::database::places::Place { _id: ObjectId::new(), universe_id: u, server_id: guild, category_id: id, role: 1, name: name.into(), modifiers: vec![], central_channel_id: None, wiki: Default::default() }.insert().await.unwrap();
+            }
+            eco::player(u, user, here).await;
+            let secret = random_id();
+            for (road, to, is_secret) in [(random_id(), seen, false), (secret, hidden, true)] {
+                service::tests_support_road(u, road, here, to, is_secret).insert().await.unwrap();
+            }
+            let names = async || {
+                let mut n: Vec<String> = known_places(guild, user, "").await.into_iter().map(|p| p.name).collect();
+                n.sort();
+                n
+            };
+            assert_eq!(names().await, ["Port"], "neither the secret one nor the one without a road");
+            assert!(known_places(guild, user, "cryp").await.is_empty());
+            let all = crate::teleport::service::all_places(u).await.unwrap();
+            assert_eq!(crate::teleport::service::resolve_place(&all, "crypte").unwrap().category_id, hidden);
+            crate::database::known_roads::remember_road(u, &[user], secret).await.unwrap();
+            assert_eq!(names().await, ["Crypte", "Port"]);
+            crate::erasure::erase_universe(u).await.unwrap();
+        });
+    }
 }

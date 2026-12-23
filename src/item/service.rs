@@ -459,7 +459,7 @@ pub async fn delete_item(ctx: &impl CacheHttp, universe_id: ObjectId, name: &str
         }
         return Err("item_delete__critical_error".into());
     }
-    session.commit_transaction().await?;
+    crate::trade::service::commit(&mut session).await?;
     if let Err(e) = crate::database::item_actions::set(universe_id, item_id, None).await {
         tracing::warn!(error = %e, "objet supprimé : action non retirée");
     }
