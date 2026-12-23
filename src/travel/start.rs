@@ -19,6 +19,17 @@ pub fn parse_channel_id(input: &str) -> Option<u64> {
     None
 }
 
+/// Lieu visé par une saisie du joueur (`/travel_start` et activité) : identifiant, mention, ou nom exact
+/// d'un lieu de l'univers.
+pub async fn named_destination(guild_id: u64, input: &str) -> Result<u64, Error> {
+    if let Some(id) = parse_channel_id(input.trim()) {
+        return Ok(id);
+    }
+    let server = crate::database::server::get_server_by_id(guild_id).await?.ok_or("travel__server_not_found")?;
+    let places = crate::teleport::service::all_places(server.universe_id).await?;
+    Ok(crate::teleport::service::resolve_place(&places, input).map_err(|_| "travel__place_not_found")?.category_id)
+}
+
 /// Destinations que le joueur connaît et peut rejoindre d'ici, comme le menu sans destination. Un lieu
 /// caché se trouve en donnant son nom exact ou son identifiant : rien ici n'aide à le deviner.
 async fn autocomplete_place(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
@@ -59,20 +70,12 @@ pub async fn start(
         None => travel_without_destination(ctx, guild_id).await,
         Some(dest) => {
             // Identifiant (autocomplétion), mention, ou nom d'un lieu de l'univers.
-            let destination_id = match parse_channel_id(&dest) {
-                Some(id) => Some(id),
-                None => {
-                    let server = crate::database::server::get_server_by_id(guild_id).await?.ok_or("travel__server_not_found")?;
-                    let places = crate::teleport::service::all_places(server.universe_id).await?;
-                    crate::teleport::service::resolve_place(&places, &dest).ok().map(|p| p.category_id)
-                }
-            };
-            let result = match destination_id {
-                Some(destination_id) => {
+            let result = match named_destination(guild_id, &dest).await {
+                Ok(destination_id) => {
                     let actor = Actor { user_id: author_id, fallback_name: &ctx.author().name, locale: ctx.locale().unwrap_or("fr") };
                     service::start(&ctx.serenity_context().http, guild_id, actor, destination_id, Announce::In(ctx.channel_id())).await
                 }
-                None => Err(Error::from("travel__place_not_found")),
+                Err(e) => Err(e),
             };
             // Délai après un essai infructueux : quand il finit (horodatage Discord relatif).
             let mut args = None;

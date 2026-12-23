@@ -1350,6 +1350,7 @@ export function App({ connectFn = connect }: { connectFn?: typeof connect } = {}
               compact={layout === 'compact'}
               t={t}
               onStart={(id) => void act(() => travelApi.start(id))}
+              onAttempt={(place) => void act(() => travelApi.attempt(place))}
               onStop={() => void act(travelApi.stop)}
               onLeave={() => void act(travelApi.leave)}
               onJoin={(leaderId) => void act(() => travelApi.join(leaderId))}

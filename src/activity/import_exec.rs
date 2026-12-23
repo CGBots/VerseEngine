@@ -768,6 +768,8 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
         let rolled_back = matches!(p.subscribe().borrow().phase, Phase::RolledBack);
         *outcome.lock().unwrap_or_else(|e| e.into_inner()) = match result {
             Ok(id) => {
+                // Routes et lignes changées : les navettes relisent leurs horaires (audit n°9, G2).
+                crate::shuttle::runner::reload(id);
                 match &edit_summary {
                     Some(sum) => {
                         crate::audit::Audit::new(id, "map.edit")

@@ -237,8 +237,8 @@ export const travelApi = {
   start: (destinationId: string) =>
     api<TravelState>('/me/travel/start', { method: 'POST', body: JSON.stringify({ destination_id: destinationId }) }),
   stop: () => api<TravelState>('/me/travel/stop', { method: 'POST' }),
-  /** Tous les lieux de l'univers : une tentative de voyage peut viser n'importe lequel. */
-  places: () => api<{ places: { id: string; name: string }[] }>('/travel/places'),
+  /** Tenter un voyage vers un lieu nommé (nom exact ou identifiant), même sans route connue. */
+  attempt: (place: string) => api<TravelState>('/me/travel/attempt', { method: 'POST', body: JSON.stringify({ place }) }),
   join: (targetUserId: string) =>
     api<TravelState>('/me/travel/join', { method: 'POST', body: JSON.stringify({ target_user_id: targetUserId }) }),
   leave: () => api<TravelState>('/me/travel/leave', { method: 'POST' }),

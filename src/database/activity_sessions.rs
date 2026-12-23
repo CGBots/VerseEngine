@@ -82,7 +82,8 @@ pub async fn restore_all(store: &SessionStore) -> mongodb::error::Result<usize> 
             instance_id: d.instance_id,
             locale: crate::activity::http::normalize_locale(Some(&d.locale)),
             access: d.access,
-            recheck: None,
+            // Un rôle a pu changer pendant l'arrêt : relu à la première requête (audit n°9, G4).
+            recheck: Some(Instant::now()),
             expires_at: Instant::now(),
         };
         store.restore(&d._id, session, Duration::from_millis(remaining));
@@ -112,6 +113,7 @@ mod tests {
             assert!(restore_all(&after).await.unwrap() >= 1);
             assert_eq!(after.get(&token).unwrap().user_id, user);
             assert!(after.get(&old).is_none());
+            assert!(after.get(&token).unwrap().recheck.is_some(), "rights are read again (audit n°9, G4)");
             collection().await.delete_many(doc! {"user_id": user.to_string()}).await.unwrap();
         });
     }

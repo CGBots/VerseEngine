@@ -113,8 +113,10 @@ pub fn day_length_text(phase_duration_secs: u64) -> String {
 }
 
 /// Suites d'un changement de vitesse ou de point zéro : annonces des phases replanifiées (de cet
-/// univers seulement : audit n°5, N4), voyages en cours recalculés si la vitesse a changé.
+/// univers seulement : audit n°5, N4), horaires des navettes relus (audit n°9, G2), voyages en cours
+/// recalculés si la vitesse a changé.
 pub fn after_time_change(universe_id: ObjectId, speed_changed: bool) {
+    crate::shuttle::runner::reload(universe_id);
     tokio::spawn(reschedule(universe_id));
     if speed_changed {
         tokio::spawn(async move { crate::travel::logic::refresh_moving_groups_of(universe_id).await });

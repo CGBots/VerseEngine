@@ -68,7 +68,7 @@ fn job() -> crate::utility::timer::Job {
     crate::utility::timer::job(process)
 }
 
-/// Une ligne de l'univers a changé : réveil immédiat pour recalculer son prochain évènement.
+/// Une ligne, une route ou l'horloge de l'univers a changé : réveil immédiat pour recalculer son prochain évènement.
 pub fn reload(universe_id: ObjectId) {
     {
         let mut c = cursors();
@@ -503,9 +503,16 @@ async fn process() -> Option<u64> {
         // Encore au travail : cette tâche programme la suite quand elle finit.
         let Some(turn) = AT_WORK.take(universe_id) else { continue };
         tokio::spawn(async move {
-            let _turn = turn;
-            let _place = crate::utility::keyed::place_soon(&PLACES).await;
-            work(universe_id).await;
+            {
+                let _place = crate::utility::keyed::place_soon(&PLACES).await;
+                work(universe_id).await;
+            }
+            // Univers rendu avant de lire son échéance : un changement arrivé entre-temps n'est pas perdu.
+            drop(turn);
+            let due = cursors().universes.get(&universe_id).map(|c| c.due);
+            if let Some(due) = due {
+                TIMER.schedule((due - self::now()).max(0) as u64, job());
+            }
         });
     }
     let c = cursors();
@@ -538,9 +545,6 @@ async fn work(universe_id: ObjectId) {
             }
         };
         if !cursor.changed {
-            let left = (cursor.due - self::now()).max(0) as u64;
-            drop(c);
-            TIMER.schedule(left, job());
             return;
         }
     }
@@ -698,6 +702,16 @@ mod audit8_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             assert!(seen(&later).is_some_and(|(at, due)| at >= t && due > t + 100));
+            // Audit n°9, G2 : changer la vitesse du temps relit les horaires aussitôt.
+            cursors().universes.insert(later, Cursor { at: t - 5, due: t + 500, changed: false });
+            crate::universe::time::after_time_change(later, false);
+            for _ in 0..200 {
+                if seen(&later).is_some_and(|(at, _)| at >= t) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(seen(&later).is_some_and(|(at, _)| at >= t));
             for u in [due, later] {
                 cursors().universes.remove(&u);
                 crate::erasure::erase_universe(u).await.unwrap();
