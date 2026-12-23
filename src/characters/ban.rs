@@ -9,7 +9,7 @@
 //! - dans l'activité, seules la session, sa fiche, l'envoi de ses données et la suppression de son
 //!   personnage restent ouverts (voir [`open_path`]).
 //!
-//! Il quitte son groupe et s'arrête là où il est : un groupe qui voyage ne l'emmène pas (le voyage
+//! Il quitte la propriété ou la navette où il est, puis son groupe, et s'arrête là où il est : un groupe qui voyage ne l'emmène pas (le voyage
 //! lui rendrait l'accès aux lieux). Le bannissement s'annule à tout moment ; un bannissement
 //! temporaire est levé tout seul à son échéance ([`run_sweeper`]). La levée rend les rôles
 //! « joueur » retirés et l'accès à la position actuelle.
@@ -88,7 +88,7 @@ fn remember(ban: Ban) {
     ACTIVE.write().unwrap().insert((ban.universe_id, user), ban);
 }
 
-fn forget(universe_id: ObjectId, user_id: u64) { ACTIVE.write().unwrap().remove(&(universe_id, user_id)); }
+pub(crate) fn forget(universe_id: ObjectId, user_id: u64) { ACTIVE.write().unwrap().remove(&(universe_id, user_id)); }
 
 /// Bannissement en cours de `user_id` dans l'univers, s'il y en a un.
 pub fn active(universe_id: ObjectId, user_id: u64) -> Option<Ban> {
@@ -104,6 +104,12 @@ pub fn banned_somewhere(user_id: u64) -> bool {
     ACTIVE.read().unwrap().iter().any(|((_, u), b)| *u == user_id && b.is_active(now))
 }
 
+/// Univers dont `user_id` est banni en ce moment.
+pub fn banned_universes(user_id: u64) -> Vec<ObjectId> {
+    let now = now();
+    ACTIVE.read().unwrap().iter().filter(|((_, u), b)| *u == user_id && b.is_active(now)).map(|((universe, _), _)| *universe).collect()
+}
+
 /// Routes de l'activité (sans `/api`) qui restent ouvertes à un joueur banni.
 pub fn open_path(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
@@ -112,6 +118,14 @@ pub fn open_path(path: &str) -> bool {
 
 /// Commande Discord permise à un joueur banni.
 pub fn open_command(name: &str) -> bool { OPEN_COMMANDS.contains(&name) }
+
+/// Bouton, menu ou fenêtre permis à un joueur banni : supprimer sa fiche.
+pub fn open_component(custom_id: &str) -> bool { custom_id == "create_character__delete_character" }
+
+/// Membres d'un groupe qui reçoivent l'accès à son arrivée : pas les bannis de l'univers.
+pub fn not_banned(universe_id: ObjectId, members: &[u64]) -> Vec<u64> {
+    members.iter().copied().filter(|&m| active(universe_id, m).is_none()).collect()
+}
 
 /// Échéance d'un bannissement de `duration` secondes (`None` : définitif).
 pub fn until_of(now: i64, duration: Option<i64>) -> Result<Option<i64>, &'static str> {
@@ -177,23 +191,9 @@ pub async fn ban(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, user_id
     let character = crate::database::characters::get_character_by_user_id(universe_id, user_id).await?.ok_or("ban__no_character")?;
     let already = active(universe_id, user_id);
 
-    // Ce qui suppose d'être en jeu s'arrête : échange, vol, groupe, voyage.
-    let _ = crate::trade::service::cancel_for(universe_id, user_id).await;
-    let _ = crate::theft::service::cancel_for(universe_id, user_id).await;
-    leave_group(http, guild_id, universe_id, user_id, &character.name, locale).await;
-
-    // Accès Discord retirés (sauf s'ils l'ont déjà été par un bannissement en cours).
-    let removed_roles = match &already {
-        Some(b) => b.removed_roles.clone(),
-        None => {
-            if let Ok(Some(group)) = crate::database::travel::get_group_of_user(universe_id, user_id).await {
-                revoke_position(http, &group, user_id).await;
-            }
-            remove_player_roles(http, universe_id, user_id).await
-        }
-    };
-
-    let ban = Ban {
+    // Enregistré avant tout le reste : ce qui se termine pendant ce temps (navette, effraction,
+    // voyage) ne lui rend plus aucun accès (audit n°5, D6 et D7).
+    let mut ban = Ban {
         id: already.as_ref().map_or_else(ObjectId::new, |b| b.id),
         universe_id,
         user_id: user_id.to_string(),
@@ -201,14 +201,29 @@ pub async fn ban(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, user_id
         reason: reason.clone(),
         created_at: now,
         until,
-        removed_roles,
+        removed_roles: already.as_ref().map(|b| b.removed_roles.clone()).unwrap_or_default(),
     };
-    collection()
-        .await
-        .replace_one(doc! { "universe_id": universe_id, "user_id": user_id.to_string() }, &ban)
-        .upsert(true)
-        .await?;
+    save(&ban).await?;
     remember(ban.clone());
+
+    // Ce qui suppose d'être en jeu s'arrête : échange, vol, propriété, navette, groupe, voyage.
+    let _ = crate::trade::service::cancel_for(universe_id, user_id).await;
+    let _ = crate::theft::service::cancel_for(universe_id, user_id).await;
+    crate::property::service::expel_banned(universe_id, user_id).await;
+    if let Err(e) = crate::shuttle::runner::put_off(universe_id, user_id).await {
+        tracing::warn!(error = %e, "bannissement : descente de navette impossible");
+    }
+    leave_group(http, guild_id, universe_id, user_id, &character.name, locale).await;
+
+    // Accès Discord retirés (sauf s'ils l'ont déjà été par un bannissement en cours).
+    if already.is_none() {
+        if let Ok(Some(group)) = crate::database::travel::get_group_of_user(universe_id, user_id).await {
+            revoke_position(http, &group, user_id).await;
+        }
+        ban.removed_roles = remove_player_roles(http, universe_id, user_id).await;
+        save(&ban).await?;
+        remember(ban.clone());
+    }
 
     crate::audit::Audit::new(universe_id, "character.ban")
         .by(by)
@@ -223,6 +238,11 @@ pub async fn ban(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, user_id
     send_dm(http, user_id, dm).await;
     notify(universe_id, user_id);
     Ok(if already.is_some() { "ban__updated" } else { "ban__done" })
+}
+
+async fn save(ban: &Ban) -> mongodb::error::Result<()> {
+    let key = doc! { "universe_id": ban.universe_id, "user_id": ban.user_id.clone() };
+    collection().await.replace_one(key, ban).upsert(true).await.map(|_| ())
 }
 
 /// Lève le bannissement de `user_id` (`by` : `None` à l'échéance). Rend les rôles « joueur »
@@ -275,7 +295,7 @@ async fn leave_group(http: &Arc<Http>, guild_id: u64, universe_id: ObjectId, use
     }
     if let Ok(Some(g)) = crate::database::travel::get_group_of_user(universe_id, user_id).await {
         if g.is_in_move {
-            let _ = crate::travel::logic::stop_travel(user_id).await;
+            let _ = crate::travel::logic::stop_travel(universe_id, user_id).await;
         }
     }
 }
@@ -376,6 +396,11 @@ pub async fn banned_in_guild(guild_id: u64, user_id: u64) -> bool {
 }
 
 #[cfg(test)]
+pub fn remember_for_tests(universe_id: ObjectId, user_id: u64) {
+    remember(Ban { id: ObjectId::new(), universe_id, user_id: user_id.to_string(), by: "1".into(), reason: String::new(), created_at: 0, until: None, removed_roles: vec![] });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -424,5 +449,22 @@ mod tests {
         assert!(banned_somewhere(424242));
         forget(u, 424242);
         assert!(active(u, 424242).is_none());
+    }
+
+    /// Un banni ne garde que la suppression de sa fiche parmi les boutons, et n'est pas emmené
+    /// par son groupe (C2).
+    #[test]
+    fn a_banned_player_gets_no_button_and_no_access_on_arrival() {
+        assert!(open_component("create_character__delete_character"));
+        for closed in ["create_character__submit_character", "item_consume:select:a:b:0", "travel_destination_select", "inv:next:a:b:0", "theft:stop:1"] {
+            assert!(!open_component(closed), "{closed}");
+        }
+        let mut b = ban(None);
+        b.user_id = "434343".into();
+        let u = b.universe_id;
+        remember(b);
+        assert_eq!(not_banned(u, &[1, 434343, 2]), vec![1, 2]);
+        assert_eq!(not_banned(ObjectId::new(), &[434343]), vec![434343], "another universe");
+        forget(u, 434343);
     }
 }

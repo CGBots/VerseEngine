@@ -126,7 +126,7 @@ fn trade_error(e: &Error) -> ApiError {
 
 async fn side_dto(trade: &Trade, side: logic::Side) -> Result<TradeSideDto, Error> {
     let s = logic::side(trade, side);
-    let items = service::describe(&s.items)
+    let items = service::describe(trade.universe_id, &s.items)
         .await?
         .into_iter()
         .map(|v| TradeItemDto { item_id: v.item_id.to_hex(), name: v.name, amount: v.amount, image_url: v.image_url })
@@ -178,7 +178,7 @@ pub(crate) async fn trade_state(s: &Session) -> ApiResult<Json<TradeStateDto>> {
 }
 
 /// Avis Discord au partenaire (si le bot est connecté), sans retarder la réponse.
-fn tell_partner(state: &AppState, s: &Session, trade: &Trade, key: &'static str) {
+pub(crate) fn tell_partner(state: &AppState, s: &Session, trade: &Trade, key: &'static str) {
     let Some(http) = state.bot_http.clone() else { return };
     let (trade, actor, locale) = (trade.clone(), s.user_id, s.locale);
     tokio::spawn(async move { crate::trade::notify::partner(&http, &trade, actor, key, locale).await });

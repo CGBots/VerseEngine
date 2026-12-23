@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use mongodb::bson::{doc, to_document};
 use mongodb::bson::oid::ObjectId;
 use mongodb::results::{DeleteResult, InsertOneResult, UpdateResult};
@@ -86,6 +87,73 @@ pub async fn get_group_of_user(universe_id: ObjectId, user_id: u64) -> mongodb::
         .await
 }
 
+/// Groupe par son identifiant, dans son univers.
+pub async fn get_group_by_id(universe_id: ObjectId, id: ObjectId) -> mongodb::error::Result<Option<TravelGroup>> {
+    get_db_client().await
+        .database(VERSEENGINE_DB_NAME)
+        .collection::<TravelGroup>(TRAVELS_COLLECTION_NAME)
+        .find_one(doc! {"_id": id, "universe_id": universe_id})
+        .await
+}
+
+fn members_bson(members: &[u64]) -> Vec<String> {
+    members.iter().map(|m| m.to_string()).collect()
+}
+
+async fn travels() -> mongodb::Collection<mongodb::bson::Document> {
+    get_db_client().await.database(VERSEENGINE_DB_NAME).collection(TRAVELS_COLLECTION_NAME)
+}
+
+/// Supprime le groupe s'il a encore **exactement** ces membres (son dernier membre en rejoint un
+/// autre). Faux si le groupe a changé entre-temps.
+pub async fn delete_if_members_with_session(session: &mut mongodb::ClientSession, universe_id: ObjectId, id: ObjectId, members: &[u64]) -> mongodb::error::Result<bool> {
+    let filter = doc! {"_id": id, "universe_id": universe_id, "members": members_bson(members)};
+    Ok(travels().await.delete_one(filter).session(session).await?.deleted_count == 1)
+}
+
+/// Ajoute des membres au groupe, s'il est toujours à l'endroit attendu. Seule la liste des membres
+/// change, jamais réécrite en entier : un départ simultané du groupe n'est pas effacé.
+pub async fn add_members_with_session(session: &mut mongodb::ClientSession, expected: &TravelGroup, members: &[u64]) -> mongodb::error::Result<bool> {
+    let filter = doc! {
+        "_id": expected._id,
+        "universe_id": expected.universe_id,
+        "actual_space_id": expected.actual_space_id as i64,
+        "actual_space_type": mongodb::bson::to_bson(&expected.actual_space_type)?,
+    };
+    let update = doc! {"$addToSet": {"members": {"$each": members_bson(members)}}};
+    Ok(travels().await.update_one(filter, update).session(session).await?.matched_count == 1)
+}
+
+/// Retire `user_id` du groupe s'il y est encore avec au moins un autre membre.
+pub async fn pull_member_with_session(session: &mut mongodb::ClientSession, universe_id: ObjectId, id: ObjectId, user_id: u64) -> mongodb::error::Result<bool> {
+    let filter = doc! {"_id": id, "universe_id": universe_id, "members": user_id.to_string(), "members.1": {"$exists": true}};
+    let update = doc! {"$pull": {"members": user_id.to_string()}};
+    Ok(travels().await.update_one(filter, update).session(session).await?.matched_count == 1)
+}
+
+/// Retire des groupes en trop les joueurs qui sont dans plusieurs groupes d'un même univers (créés
+/// avant l'index `one_group_per_player`). Le groupe gardé est le premier, celui que lisait
+/// [`get_group_of_user`] ; un groupe vidé disparaît. Rend le nombre de joueurs corrigés.
+pub async fn merge_duplicates() -> mongodb::error::Result<u64> {
+    let coll = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(TRAVELS_COLLECTION_NAME);
+    let pipeline = [
+        doc! {"$project": {"universe_id": 1, "members": 1}},
+        doc! {"$unwind": "$members"},
+        doc! {"$group": {"_id": {"universe_id": "$universe_id", "member": "$members"}, "groups": {"$addToSet": "$_id"}}},
+        doc! {"$match": {"groups.1": {"$exists": true}}},
+    ];
+    let found: Vec<mongodb::bson::Document> = coll.aggregate(pipeline).allow_disk_use(true).await?.try_collect().await?;
+    for d in &found {
+        let Ok(id) = d.get_document("_id") else { continue };
+        let (Some(universe_id), Some(member)) = (id.get("universe_id"), id.get("member")) else { continue };
+        let Some(kept) = coll.find_one(doc! {"universe_id": universe_id, "members": member}).await? else { continue };
+        let others = doc! {"universe_id": universe_id, "members": member, "_id": {"$ne": kept.get("_id")}};
+        coll.update_many(others, doc! {"$pull": {"members": member}}).await?;
+        coll.delete_many(doc! {"universe_id": universe_id, "members": []}).await?;
+    }
+    Ok(found.len() as u64)
+}
+
 impl TravelGroup {
     pub async fn insert(self) -> mongodb::error::Result<InsertOneResult> {
         let db_client = get_db_client().await;
@@ -102,6 +170,17 @@ impl TravelGroup {
             .insert_one(self)
             .session(session)
             .await
+    }
+
+    /// Écrit ce groupe d'un seul joueur, après l'avoir retiré de celui où il était dans cet univers
+    /// (l'index `one_group_per_player` refuse d'en avoir deux).
+    pub async fn insert_alone(&self) -> mongodb::error::Result<()> {
+        let coll = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<TravelGroup>(TRAVELS_COLLECTION_NAME);
+        for user_id in self.members.iter().map(u64::to_string) {
+            coll.delete_many(doc! {"universe_id": self.universe_id, "members": [user_id.clone()]}).await?;
+            coll.update_many(doc! {"universe_id": self.universe_id, "members": user_id.clone()}, doc! {"$pull": {"members": user_id}}).await?;
+        }
+        self.upsert().await.map(|_| ())
     }
 
     pub async fn remove(&self) -> Result<DeleteResult, mongodb::error::Error> {
@@ -123,35 +202,57 @@ impl TravelGroup {
             .await
     }
 
-    pub async fn upsert(&self) -> mongodb::error::Result<UpdateResult> {
+    /// Mise à jour de tout le groupe, **sauf ses membres** : ils ne sont écrits qu'à la création.
+    /// Une copie lue plus tôt ne peut donc ni ramener un joueur parti, ni effacer un arrivant
+    /// (audit n°6, V1 et V2). Les membres changent par [`add_members_with_session`] et
+    /// [`pull_member_with_session`].
+    fn update_document(&self) -> mongodb::error::Result<mongodb::bson::Document> {
         let mut doc = to_document(self)?;
         doc.remove("_id");
-        let filter = doc! {"_id": self._id};
-        let update = doc! {"$set": doc};
-        let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
+        let members = doc.remove("members").unwrap_or_default();
+        Ok(doc! {"$set": doc, "$setOnInsert": {"members": members}})
+    }
 
-        let db_client = get_db_client().await;
-        let db = db_client.database(VERSEENGINE_DB_NAME);
-        db.collection::<TravelGroup>(TRAVELS_COLLECTION_NAME)
-            .update_one(filter, update)
-            .with_options(options)
-            .await
+    pub async fn upsert(&self) -> mongodb::error::Result<UpdateResult> {
+        travels().await.update_one(doc! {"_id": self._id}, self.update_document()?).upsert(true).await
     }
 
     pub async fn upsert_with_session(&self, session: &mut mongodb::ClientSession) -> mongodb::error::Result<UpdateResult> {
-        let mut doc = to_document(self)?;
-        doc.remove("_id");
-        let filter = doc! {"_id": self._id};
-        let update = doc! {"$set": doc};
-        let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
+        travels().await.update_one(doc! {"_id": self._id}, self.update_document()?).upsert(true).session(session).await
+    }
 
-        let db_client = get_db_client().await;
-        let db = db_client.database(VERSEENGINE_DB_NAME);
-        db.collection::<TravelGroup>(TRAVELS_COLLECTION_NAME)
-            .update_one(filter, update)
-            .with_options(options)
-            .session(session)
+    /// Écrit ce groupe s'il existe encore et vérifie `expected` ; le rend tel qu'il est en base
+    /// (ses membres sont ceux de la base). `None` : il a disparu ou changé, rien n'est écrit.
+    async fn save_if(&self, expected: mongodb::bson::Document) -> mongodb::error::Result<Option<TravelGroup>> {
+        let mut filter = doc! {"_id": self._id, "universe_id": self.universe_id};
+        filter.extend(expected);
+        let mut set = to_document(self)?;
+        set.remove("_id");
+        set.remove("members");
+        get_db_client().await
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<TravelGroup>(TRAVELS_COLLECTION_NAME)
+            .find_one_and_update(filter, doc! {"$set": set})
+            .return_document(mongodb::options::ReturnDocument::After)
             .await
+    }
+
+    /// Étape d'un voyage : le groupe doit être encore en route sur cette route.
+    pub async fn save_step(&self) -> mongodb::error::Result<Option<TravelGroup>> {
+        self.save_if(doc! {"is_in_move": true, "road_id": self.road_id.map(|r| r as i64)}).await
+    }
+
+    /// Déplacement d'un groupe arrêté au lieu `category_id` (téléportation).
+    pub async fn save_from_place(&self, category_id: u64) -> mongodb::error::Result<Option<TravelGroup>> {
+        self.save_if(doc! {"is_in_move": false, "actual_space_type": "Place", "actual_space_id": category_id as i64}).await
+    }
+
+    /// Départ : le groupe doit être à l'arrêt, au lieu d'où part la route ou déjà dessus.
+    pub async fn save_departure(&self) -> mongodb::error::Result<Option<TravelGroup>> {
+        self.save_if(doc! {"is_in_move": false, "$or": [
+            {"actual_space_type": "Place", "actual_space_id": self.source_id.map(|s| s as i64)},
+            {"actual_space_type": "Road", "actual_space_id": self.road_id.map(|r| r as i64)},
+        ]}).await
     }
 
     pub async fn get_active_moves(universe_id: ObjectId) -> mongodb::error::Result<Vec<TravelGroup>> {

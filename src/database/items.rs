@@ -28,6 +28,18 @@ pub struct Item {
     pub value: u64,
 }
 
+/// Index unique : un nom par univers (audit n°3, E6). S'il existe déjà des homonymes, l'index
+/// n'est pas créé (journalisé) ; la vérification avant insertion reste en place.
+pub async fn ensure_indexes() {
+    let index = mongodb::IndexModel::builder()
+        .keys(doc! {"universe_id": 1, "item_name": 1})
+        .options(mongodb::options::IndexOptions::builder().unique(true).name("one_name_per_universe".to_string()).build())
+        .build();
+    if let Err(e) = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Item>(ITEM_COLLECTION_NAME).create_index(index).await {
+        eprintln!("Could not create the unique index on `{ITEM_COLLECTION_NAME}` (duplicate names?): {e:?}");
+    }
+}
+
 pub async fn get_item_by_name(universe_id: ObjectId, item_name: &str) -> mongodb::error::Result<Option<Item>> {
     let db_client = get_db_client().await;
     let filter = doc! {"universe_id": universe_id, "item_name": item_name};
@@ -38,9 +50,10 @@ pub async fn get_item_by_name(universe_id: ObjectId, item_name: &str) -> mongodb
         .await
 }
 
-pub async fn get_item_by_id(item_id: ObjectId) -> mongodb::error::Result<Option<Item>> {
+/// Objet de l'univers (jamais par son seul identifiant).
+pub async fn get_item_by_id(universe_id: ObjectId, item_id: ObjectId) -> mongodb::error::Result<Option<Item>> {
     let db_client = get_db_client().await;
-    let filter = doc! {"_id": item_id};
+    let filter = doc! {"_id": item_id, "universe_id": universe_id};
     db_client
         .database(VERSEENGINE_DB_NAME)
         .collection::<Item>(ITEM_COLLECTION_NAME)
@@ -100,6 +113,20 @@ impl Item {
     }
 
     /// Remplace l'objet de même `_id` (éditeur d'objets de l'activité).
+    /// Change seulement les champs donnés, si le document est encore tel que `expected` le dit
+    /// (filtre en plus de l'identifiant et de l'univers). Vrai si l'objet a été modifié.
+    pub async fn set_fields(universe_id: ObjectId, id: ObjectId, expected: mongodb::bson::Document, set: mongodb::bson::Document) -> mongodb::error::Result<bool> {
+        let mut filter = doc! {"_id": id, "universe_id": universe_id};
+        filter.extend(expected);
+        Ok(get_db_client().await
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<Item>(ITEM_COLLECTION_NAME)
+            .update_one(filter, doc! {"$set": set})
+            .await?
+            .matched_count == 1)
+    }
+
+    #[allow(dead_code)]
     pub async fn replace(self) -> mongodb::error::Result<mongodb::results::UpdateResult> {
         get_db_client().await
             .database(VERSEENGINE_DB_NAME)

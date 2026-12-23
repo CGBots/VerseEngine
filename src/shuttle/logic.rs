@@ -24,6 +24,8 @@ pub const MAX_SPEED_KMH: f64 = 100_000.0;
 pub const MAX_FARE: u64 = 1_000_000_000;
 /// Une course dure au plus 7 jours de l'univers (sinon trop de navettes se superposent).
 pub const MAX_RUN_RP_SECS: f64 = 7.0 * DAY_SECS;
+/// Routes parcourues par une course, aller et retour compris, au plus (audit n°5, N1).
+pub const MAX_RUN_ROADS: usize = 1_000;
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -297,6 +299,10 @@ pub fn timetable(line: &ShuttleLine, edges: &HashMap<u64, Edge>) -> Result<Timet
     if line.paths.len() != expected {
         return Err("shuttle__road_missing");
     }
+    let roads: usize = line.paths.iter().map(Vec::len).sum();
+    if roads * if line.mode == LineMode::Loop { 1 } else { 2 } > MAX_RUN_ROADS {
+        return Err("shuttle__too_long");
+    }
     // Tronçons de la course : l'aller, puis le retour (inverse de l'aller) ou la fermeture de la boucle.
     let mut legs: Vec<Vec<(u64, u64, u64, f64)>> = Vec::new();
     for i in 0..n - 1 {
@@ -496,6 +502,8 @@ pub fn events_between(clock: &Clock, departures: &[u32], tt: &Timetable, extra: 
     runs.extend(extra);
     runs.sort_unstable();
     runs.dedup();
+    // Les évènements d'une course ne sont listés que si l'un d'eux tombe dans l'intervalle.
+    runs.retain(|r| next_of_run(clock, tt, *r, after).is_some_and(|at| at <= upto));
     let mut out: Vec<RunEvent> = runs.into_iter().flat_map(|r| events_of_run(clock, tt, r)).filter(|e| e.at > after && e.at <= upto).collect();
     // Tri stable : à instant égal, l'ordre de la course est gardé.
     out.sort_by_key(|e| e.at);
@@ -504,19 +512,35 @@ pub fn events_between(clock: &Clock, departures: &[u32], tt: &Timetable, extra: 
 
 /// Prochain évènement après `t` (dans la journée de l'univers qui suit).
 pub fn next_event_after(clock: &Clock, departures: &[u32], tt: &Timetable, extra: &[i64], t: i64) -> Option<i64> {
-    events_between(clock, departures, tt, extra, t, t + clock.day.max(1) + 1).first().map(|e| e.at)
+    let upto = t + clock.day.max(1) + 1;
+    let runs = runs_between(clock, departures, tt, t, upto);
+    runs.iter().chain(extra).filter_map(|r| next_of_run(clock, tt, *r, t)).min().filter(|at| *at <= upto)
+}
+
+/// Premier évènement de la course `run` après `t`, sans les lister tous : les instants d'une
+/// course sont croissants.
+fn next_of_run(clock: &Clock, tt: &Timetable, run: i64, t: i64) -> Option<i64> {
+    let stop = tt.stops.partition_point(|s| clock.at(run, s.arrive) <= t);
+    let arrive = tt.stops.get(stop).map(|s| clock.at(run, s.arrive));
+    let left = tt.stops.partition_point(|s| s.depart.is_some_and(|d| clock.at(run, d) <= t));
+    let depart = tt.stops.get(left).and_then(|s| s.depart).map(|d| clock.at(run, d));
+    let road = tt.segments.partition_point(|s| clock.at(run, s.start) <= t);
+    let enter = tt.segments.get(road).map(|s| clock.at(run, s.start));
+    [arrive, depart, enter].into_iter().flatten().min()
 }
 
 /// Prochains départs depuis `place` après `now` : `(course, indice de l'arrêt, départ)`.
 pub fn next_departures(clock: &Clock, departures: &[u32], tt: &Timetable, place: u64, now: i64, limit: usize) -> Vec<(i64, usize, i64)> {
-    events_between(clock, departures, tt, &[], now, now + clock.day.max(1))
+    let upto = now + clock.day.max(1);
+    let stops: Vec<(usize, f64)> = tt.stops.iter().enumerate().filter(|(_, s)| s.place == place).filter_map(|(i, s)| Some((i, s.depart?))).collect();
+    let mut out: Vec<(i64, usize, i64)> = runs_between(clock, departures, tt, now, upto)
         .into_iter()
-        .filter_map(|e| match e.kind {
-            EventKind::Depart(i) if tt.stops[i].place == place => Some((e.run, i, e.at)),
-            _ => None,
-        })
-        .take(limit)
-        .collect()
+        .flat_map(|run| stops.iter().map(move |&(i, d)| (run, i, clock.at(run, d))))
+        .filter(|(_, _, at)| *at > now && *at <= upto)
+        .collect();
+    out.sort_by_key(|(_, _, at)| *at);
+    out.truncate(limit);
+    out
 }
 
 /// Navette à l'arrêt à `place` pour qu'on y monte : `(arrêt, départ)`.
@@ -733,6 +757,23 @@ mod tests {
                 (4200, EventKind::Arrive(2)),
             ]
         );
+    }
+
+    /// Audit n°5, N1 : une course trop longue est refusée, et le prochain évènement se trouve sans
+    /// lister toute la course.
+    #[test]
+    fn long_runs_are_refused_and_the_next_event_is_found_directly() {
+        let g = by_id(&[edge(12, 1, 2, 10.0), edge(23, 2, 3, 20.0)]);
+        let endless = line(vec![1, 2], vec![vec![12; MAX_RUN_ROADS / 2 + 1]], LineMode::RoundTrip);
+        assert_eq!(timetable(&endless, &g).unwrap_err(), "shuttle__too_long");
+        for mode in [LineMode::RoundTrip, LineMode::Loop] {
+            let paths = if mode == LineMode::Loop { vec![vec![12, 23], vec![23, 12]] } else { vec![vec![12, 23]] };
+            let tt = timetable(&line(vec![1, 3], paths, mode), &g).unwrap();
+            for t in (-700..5_000).step_by(50).chain([-601, -600, -599, 599, 600, 601]) {
+                let listed = events_of_run(&REAL, &tt, 0).iter().map(|e| e.at).filter(|at| *at > t).min();
+                assert_eq!(next_of_run(&REAL, &tt, 0, t), listed, "{mode:?} at {t}");
+            }
+        }
     }
 
     #[test]

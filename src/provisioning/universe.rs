@@ -115,11 +115,14 @@ async fn insert_universe_documents(universe: &Universe, server: &Server, speed: 
 }
 
 /// Rattache le serveur `guild_id` à l'univers `universe_id`, puis l'installe. En cas d'échec, le
-/// rattachement est annulé.
-pub async fn add_server(p: &mut Provisioner, universe_id: ObjectId, guild_id: u64, setup: SetupType, locale: &str) -> Result<Server, ProvisionError> {
+/// rattachement est annulé. `creator` : l'auteur de `/universe add_server`, qui doit être le
+/// créateur de l'univers ; `None` pour l'import de l'activité, qui a déjà exigé d'être
+/// administrateur de l'univers et du serveur ajouté.
+pub async fn add_server(p: &mut Provisioner, universe_id: ObjectId, guild_id: u64, creator: Option<u64>, setup: SetupType, locale: &str) -> Result<Server, ProvisionError> {
     let fail = |key: &'static str| ProvisionError { key, left_over: vec![] };
     match get_universe_by_id(universe_id).await {
-        Ok(Some(_)) => {}
+        Ok(Some(u)) if creator.is_none_or(|c| c == u.creator_id) => {}
+        Ok(Some(_)) => return Err(fail("add_server_to_universe__not_creator")),
         Ok(None) => return Err(fail("create_character__no_universe_found")),
         Err(_) => return Err(fail("create_character__database_error")),
     }
@@ -165,6 +168,28 @@ mod tests {
 
     /// Tests contre l'API REST Discord et MongoDB, sur `VERSEENGINE_TEST_GUILD_ID` (qui ne doit
     /// pas être relié à un univers dans la base de test).
+    /// Rattacher un serveur à l'univers d'un autre est refusé avant tout appel à Discord (C1).
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn only_the_creator_can_add_a_server() {
+        use crate::database::db_client::get_db_client;
+        use crate::database::db_namespace::{UNIVERSES_COLLECTION_NAME, VERSEENGINE_DB_NAME};
+        use crate::test_support::{block_on, random_id};
+        use mongodb::bson::doc;
+        block_on(async {
+            let (u, creator, attacker, guild) = (ObjectId::new(), random_id(), random_id(), random_id());
+            let coll = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(UNIVERSES_COLLECTION_NAME);
+            coll.insert_one(doc! {"_id": u, "name": "Victime", "creator_id": creator.to_string(), "global_time_modifier": "100", "time_origin_timestamp": "0", "creation_timestamp": "0"}).await.unwrap();
+            // Aucun appel réseau : le refus vient avant l'installation.
+            let mut p = Provisioner::new(std::sync::Arc::new(serenity::all::Http::new("x")));
+            let refused = add_server(&mut p, u, guild, Some(attacker), SetupType::PartialSetup, "fr").await;
+            let linked = get_server_by_id(guild).await.unwrap();
+            crate::erasure::erase_universe(u).await.unwrap();
+            assert_eq!(refused.err().map(|e| e.key), Some("add_server_to_universe__not_creator"));
+            assert!(linked.is_none(), "the attacker's server stays unlinked");
+        });
+    }
+
     mod discord_integration {
         use super::*;
         use crate::database::db_client::get_db_client;

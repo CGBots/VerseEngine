@@ -174,26 +174,54 @@ fn craft_job() -> timer::Job {
     timer::job(process_due_crafts)
 }
 
-/// Finalise les crafts échus et retourne le délai avant le prochain.
+/// Un univers finalise ses crafts un par un, sans jamais retarder ceux des autres (audit n°6, V6).
+static TURNS: crate::utility::keyed::Locks<mongodb::bson::oid::ObjectId> = crate::utility::keyed::Locks::new();
+
+/// Confie les crafts échus à une tâche par univers et retourne le délai avant le prochain.
 async fn process_due_crafts() -> Option<u64> {
-    let completed = {
-        let mut crafts = CRAFTS.lock().await;
-        let (finished, pending) = split_finished(std::mem::take(&mut *crafts), now_secs());
-        *crafts = pending;
-        finished
-    };
-
-    for craft in completed {
-        if let Err(e) = finalize_craft(craft, false).await {
-            eprintln!("[craft] cannot finalize a craft: {e:?}");
-        }
+    let mut crafts = CRAFTS.lock().await;
+    let (finished, pending) = split_finished(std::mem::take(&mut *crafts), now_secs());
+    *crafts = pending;
+    let mut by_universe: std::collections::HashMap<_, Vec<PlayerCraft>> = Default::default();
+    for craft in finished {
+        by_universe.entry(craft.universe_id).or_default().push(craft);
     }
-
-    let crafts = CRAFTS.lock().await;
+    for (universe_id, due) in by_universe {
+        tokio::spawn(async move {
+            let _turn = TURNS.lock(universe_id).await;
+            finalize_all(due).await;
+        });
+    }
     next_wakeup_delay(&crafts, now_secs())
 }
 
-async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), crate::discord::poise_structs::Error> {
+async fn requeue(craft: PlayerCraft) {
+    let delay = craft.end_timestamp.saturating_sub(now_secs());
+    CRAFTS.lock().await.push(craft);
+    CRAFT_TIMER.schedule(delay, craft_job());
+}
+
+async fn finalize_all(due: Vec<PlayerCraft>) {
+    for craft in due {
+        match finalize_craft(craft.clone()).await {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("[craft] cannot finalize a craft: {e:?}");
+                // Erreur de la base (passagère) : remis en file un peu plus tard, sans retarder les
+                // autres. Les autres refus (déjà livré, recette disparue) ne se répètent pas.
+                if e.downcast_ref::<mongodb::error::Error>().is_some() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(timer::RETRY_SECS)).await;
+                        requeue(craft).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn finalize_craft(mut craft: PlayerCraft) -> Result<(), crate::discord::poise_structs::Error> {
+    let is_late = timer::is_late(craft.end_timestamp, now_secs());
     let recipe = Recipe::get_by_universe(craft.universe_id).await?
         .into_iter().find(|r| r._id == Some(craft.recipe_id))
         .ok_or("recipe__not_found")?;
@@ -245,7 +273,10 @@ async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), cra
     if crate::activity::online::is_online(craft.universe_id, craft.user_id) {
         return Ok(());
     }
-    if let Some(http) = HTTP_CLIENT.lock().await.as_ref() {
+    // Message privé en tâche de fond : les crafts suivants n'attendent pas Discord.
+    let Some(http) = HTTP_CLIENT.lock().await.clone() else { return Ok(()) };
+    tokio::spawn(async move {
+        let http = &http;
         let mut universe_name = String::new();
         if let Ok(Some(u)) = get_universe_by_id(craft.universe_id).await {
             universe_name = u.name;
@@ -265,11 +296,13 @@ async fn finalize_craft(mut craft: PlayerCraft, is_late: bool) -> Result<(), cra
             .color(Color::from_rgb(0, 255, 0));
 
         let _ = UserId::new(craft.user_id).direct_message(http, CreateMessage::new().embed(embed)).await;
-    }
+    });
 
     Ok(())
 }
 
+/// Met en file un craft **déjà enregistré** par la transaction de départ : le réécrire ici ferait
+/// renaître un craft arrêté entre-temps (audit n°5, E3).
 pub async fn add_craft(http: Arc<Http>, player_craft: PlayerCraft) -> Result<(), crate::discord::poise_structs::Error> {
     {
         let mut http_client = HTTP_CLIENT.lock().await;
@@ -277,8 +310,6 @@ pub async fn add_craft(http: Arc<Http>, player_craft: PlayerCraft) -> Result<(),
             *http_client = Some(http);
         }
     }
-
-    let _ = player_craft.clone().upsert().await;
 
     let mut crafts = CRAFTS.lock().await;
     crafts.push(player_craft.clone());
@@ -303,6 +334,8 @@ pub struct CraftStopped {
 /// ingrédients des autres sont rendus, dans une seule transaction. `None` s'il n'y avait aucun
 /// craft (ou s'il vient de se terminer : l'ordonnanceur l'a déjà livré).
 pub async fn stop_craft(universe_id: ObjectId, user_id: u64) -> Result<Option<CraftStopped>, crate::discord::poise_structs::Error> {
+    // Un départ en cours se termine d'abord.
+    let _lock = crate::occupation::lock(universe_id, user_id).await;
     let from_queue = {
         let mut crafts = CRAFTS.lock().await;
         crafts
@@ -342,6 +375,10 @@ pub async fn stop_craft(universe_id: ObjectId, user_id: u64) -> Result<Option<Cr
 /// Supprime le craft, livre les exemplaires finis et rend les ingrédients des autres, dans une
 /// transaction. `Ok(None)` si le craft n'était plus en base (déjà finalisé).
 async fn settle_stopped_craft(craft: &PlayerCraft, now: u64) -> Result<Option<(u64, u64)>, crate::discord::poise_structs::Error> {
+    crate::database::db_client::retrying(|| settle_once(craft, now)).await
+}
+
+async fn settle_once(craft: &PlayerCraft, now: u64) -> Result<Option<(u64, u64)>, crate::discord::poise_structs::Error> {
     let recipe = Recipe::get_by_id(craft.universe_id, craft.recipe_id).await?;
     let character = crate::database::characters::get_character_by_user_id(craft.universe_id, craft.user_id).await?
         .ok_or("recipe__character_not_found")?;
@@ -381,7 +418,7 @@ async fn settle_stopped_craft(craft: &PlayerCraft, now: u64) -> Result<Option<(u
             Ok(Some((delivered, refunded)))
         }
         Ok(false) => {
-            session.abort_transaction().await?;
+            let _ = session.abort_transaction().await;
             Ok(None)
         }
         Err(e) => {
@@ -394,49 +431,30 @@ async fn settle_stopped_craft(craft: &PlayerCraft, now: u64) -> Result<Option<(u
 /// Recharge la file des crafts depuis la base. Appelé à chaque `ready` Discord, donc aussi après
 /// une reconnexion : l'ancien minuteur est arrêté, le traitement éventuellement en cours se termine
 /// d'abord, et chaque craft n'est finalisé qu'une fois.
-pub async fn setup() {
+pub async fn setup() -> bool {
     // Plus aucun nouveau traitement ne démarre ; on attend celui qui serait en cours.
     CRAFT_TIMER.stop();
     let _exclusive = CRAFT_TIMER.exclusive().await;
     // Gardé jusqu'au remplacement de la file : un craft lancé pendant la relecture n'est pas perdu.
     let mut crafts = CRAFTS.lock().await;
 
-    let universes = match crate::database::universe::Universe::get_all_universes().await {
-        Ok(u) => u,
+    let all = match PlayerCraft::get_all_active().await {
+        Ok(all) => all,
         Err(e) => {
-            eprintln!("Impossible d'initialiser la file de craft : erreur lors de la récupération des univers : {:?}", e);
+            eprintln!("Impossible d'initialiser la file de craft : {:?}", e);
             // On reprend la file en mémoire telle quelle plutôt que de tout arrêter.
             CRAFT_TIMER.restart(next_wakeup_delay(&crafts, now_secs()), craft_job());
-            return;
+            return false;
         }
     };
 
-    let mut all_active_crafts = Vec::new();
-    for universe in universes {
-        match PlayerCraft::get_active_crafts(universe.universe_id).await {
-            Ok(active_crafts) => all_active_crafts.extend(active_crafts),
-            Err(e) => {
-                eprintln!("Impossible d'initialiser la file de craft : erreur lors de la récupération des crafts pour l'univers {:?} : {:?}", universe.universe_id, e);
-                CRAFT_TIMER.restart(next_wakeup_delay(&crafts, now_secs()), craft_job());
-                return;
-            }
-        }
-    }
-
-    let now = now_secs();
-    let (finished, pending) = split_finished(all_active_crafts, now);
-
-    // Crafts terminés pendant que le bot était éteint (ou déconnecté).
-    for craft in finished {
-        if let Err(e) = finalize_craft(craft, true).await {
-            eprintln!("[craft] cannot finalize a recovered craft: {e:?}");
-        }
-    }
-
-    *crafts = pending;
+    // Ceux terminés pendant que le bot était éteint sont échus : le minuteur les finalise tout de
+    // suite, univers par univers, comme les autres.
+    *crafts = all;
     let next_delay = next_wakeup_delay(&crafts, now_secs());
     CRAFT_TIMER.restart(next_delay, craft_job());
     println!("File de craft initialisée ({} craft(s) en attente).", crafts.len());
+    true
 }
 
 #[cfg(test)]
@@ -729,9 +747,16 @@ mod reconnect_integration {
 
             // Trois `ready` rapprochés (reconnexions) qui relancent chacun le setup.
             tokio::join!(setup(), setup(), setup());
+            // Le minuteur relancé finalise le craft échu dans une tâche de son univers.
+            for _ in 0..100 {
+                if PlayerCraft::get_active_crafts(universe_id).await.unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
 
             // L'ancien minuteur se réveille ensuite et finalise sa copie : rien ne doit être donné.
-            let late = finalize_craft(stale_copy.into_iter().next().unwrap(), false).await;
+            let late = finalize_craft(stale_copy.into_iter().next().unwrap()).await;
             assert!(late.is_err(), "a craft already finalized is refused");
 
             let inventory = Inventory::get_by_character_id(universe_id, character_id).await.unwrap();
@@ -750,6 +775,46 @@ mod reconnect_integration {
             let given: u64 = inventory.iter().filter(|i| i.item_id == item_id).map(|i| i.quantity).sum();
             assert_eq!(given, 3, "the recipe result is given exactly once");
             assert!(remaining.is_empty(), "the craft is removed");
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    use crate::item::eco_test_support::{item, player, total, universe};
+    use crate::test_support::{block_on, random_id};
+
+    /// E3 (audit n°3) : un craft échu, en attente de son tour, est arrêté (et livré) puis remplacé
+    /// par un nouveau craft. Son tour venu, il ne doit ni effacer le nouveau ni livrer une seconde
+    /// fois.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_stopped_craft_is_not_delivered_again_nor_erases_the_next_one() {
+        block_on(async {
+            let (u, _) = universe().await;
+            let user = random_id();
+            player(u, user, 5).await;
+            let (wood, plank) = (item(u, "Bois").await, item(u, "Planche").await);
+            let recipe_id = ObjectId::new();
+            Recipe { _id: Some(recipe_id), universe_id: u, tool_id: None, ingredients: vec![(1, wood)], result: vec![(1, plank)], tools_needed: vec![], delay: 1,
+                raw_text: String::new(), recipe_name: "Lot".into(), wiki_posts_id: None }.save().await.unwrap();
+
+            // Craft de 5 déjà échu, sorti de la file par l'ordonnanceur (copie en mémoire).
+            let now = now_secs();
+            let old = new_player_craft(u, user, 1, recipe_id, 1, 5, vec![(1, wood)], now - 10);
+            old.upsert().await.unwrap();
+            // Le joueur l'arrête : 5 planches livrées.
+            assert_eq!(stop_craft(u, user).await.unwrap().map(|s| s.delivered), Some(5));
+            // Puis lance un petit craft.
+            let new = new_player_craft(u, user, 1, recipe_id, 60, 1, vec![(1, wood)], now);
+            new.upsert().await.unwrap();
+
+            // Tour de l'ancien craft : refusé (déjà livré).
+            assert!(finalize_craft(old).await.is_err());
+            assert_eq!(total(u, plank).await, 5, "jamais 10");
+            let left = PlayerCraft::get_by_user_id(u, user).await.unwrap().expect("le nouveau craft est toujours en base");
+            assert_eq!((left.quantity, left.start_timestamp), (1, now));
         });
     }
 }

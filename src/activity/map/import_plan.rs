@@ -30,6 +30,10 @@ use crate::activity::map::partition::{partition, Edge, Node, PartitionError, Par
 /// Distance maximale (pixels) entre un bourg et le point de route le plus proche pour l'y relier.
 pub const SNAP_PX: f64 = 6.0;
 
+/// Bourgs retenus au plus par un import : 50 serveurs de 60 lieux. Au-delà, l'admin choisit une
+/// zone ou des bourgs (audit n°3, M2 : le calcul des routes croît vite avec leur nombre).
+pub const MAX_PLAN_BURGS: usize = 3000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportMode {
@@ -393,6 +397,8 @@ pub enum PlanError {
     /// Trop de lieux existants sur un serveur pour la limite de lieux.
     ServerOverflow(u64),
     NoBurg,
+    /// Plus de [`MAX_PLAN_BURGS`] bourgs retenus.
+    TooManyBurgs(usize),
 }
 
 impl PlanError {
@@ -403,6 +409,7 @@ impl PlanError {
             PlanError::PlaceAttachedTwice(_) => "activity__import_place_attached_twice",
             PlanError::ServerOverflow(_) => "activity__import_server_overflow",
             PlanError::NoBurg => "activity__import_no_burg",
+            PlanError::TooManyBurgs(_) => "activity__import_too_many_burgs",
         }
     }
 }
@@ -427,6 +434,9 @@ pub fn build_plan(map: &AzgaarMap, options: &ImportOptions, existing_places: &[E
         .collect();
     if burgs.is_empty() {
         return Err(PlanError::NoBurg);
+    }
+    if burgs.len() > MAX_PLAN_BURGS {
+        return Err(PlanError::TooManyBurgs(burgs.len()));
     }
     let burg_ids: Vec<u64> = burgs.iter().map(|b| b.id).collect();
     let retained: HashSet<u64> = burg_ids.iter().copied().collect();
@@ -677,6 +687,41 @@ mod tests {
 
     fn opts() -> ImportOptions {
         ImportOptions { servers: vec![server(100)], ..Default::default() }
+    }
+
+    /// Audit n°3 (carte M2) : plan d'une carte en étoile (avant : 48 s pour 500 bourgs, sans fin
+    /// pour 1 500) ; au-delà de [`MAX_PLAN_BURGS`], refusé tout de suite.
+    #[test]
+    fn a_star_map_plan_is_bounded() {
+        use crate::activity::heavy::with_budget;
+        use std::time::{Duration, Instant};
+        // Sous le budget de l'import : fini ou abandonné, mais vite.
+        let m = crate::activity::map::network::tests::star(1500);
+        let start = Instant::now();
+        let r = with_budget(Duration::from_secs(5), || build_plan(&m, &opts(), &[], &[]));
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+        if let Ok(p) = r {
+            assert_eq!(p.unwrap().places.len(), 1500);
+        }
+        // Témoin : 1 500 bourgs en grille, comme une carte ordinaire, passent dans le budget.
+        let mut grid = crate::activity::map::network::tests::star(1500);
+        let at = |i: usize| (10.0 + ((i - 1) % 40) as f64 * 20.0, 10.0 + ((i - 1) / 40) as f64 * 20.0);
+        for b in &mut grid.burgs {
+            (b.x, b.y) = at(b.id as usize);
+        }
+        grid.routes = (1..=1500usize)
+            .flat_map(|i| [(i % 40 != 0 && i < 1500).then_some(i + 1), (i + 40 <= 1500).then_some(i + 40)].into_iter().flatten().map(move |j| (i, j)))
+            .map(|(i, j)| crate::activity::map::azgaar::Route {
+                id: None,
+                group: None,
+                length: None,
+                points: vec![crate::activity::map::azgaar::RoutePoint { x: at(i).0, y: at(i).1, cell: Some(i) }, crate::activity::map::azgaar::RoutePoint { x: at(j).0, y: at(j).1, cell: Some(j) }],
+            })
+            .collect();
+        let p = with_budget(crate::activity::heavy::PLAN_BUDGET, || build_plan(&grid, &opts(), &[], &[])).expect("within budget").unwrap();
+        assert_eq!(p.places.len(), 1500);
+        let big = crate::activity::map::network::tests::star(MAX_PLAN_BURGS + 1);
+        assert_eq!(build_plan(&big, &opts(), &[], &[]), Err(PlanError::TooManyBurgs(MAX_PLAN_BURGS + 1)));
     }
 
     fn road<'a>(p: &'a ImportPlan, a: u64, b: u64) -> Option<&'a PlannedRoad> {

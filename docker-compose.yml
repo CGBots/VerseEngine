@@ -28,6 +28,8 @@ services:
       MONGODB_AUTH_SOURCE: ${MONGODB_AUTH_SOURCE:-admin}
       MONGODB_HOST: ${MONGODB_HOST:-mongo}
       MONGODB_PORT: ${MONGODB_PORT:-27017}
+      # Connexions ouvertes au plus vers MongoDB.
+      MONGODB_MAX_POOL: ${MONGODB_MAX_POOL:-50}
       # Activité Discord (désactivée par défaut). Voir docs/activity/DEPLOY.md.
       ACTIVITY_ENABLED: ${ACTIVITY_ENABLED:-false}
       # Dans le conteneur, on écoute sur toutes les interfaces : c'est la publication du port
@@ -61,11 +63,13 @@ services:
       - no-new-privileges:true
 
   mongo:
-    image: mongo:8
+    image: mongo:8@sha256:34be06c7f5c32c92e765027e9a06b6dd7765906e724a809e3e988155695bf236
     logging: *logging
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USER:?Renseignez MONGODB_USER dans .env}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:?Renseignez MONGODB_PASSWORD dans .env}
+      # Compte root : à part de celui du bot si MONGO_ROOT_* est renseigné (docs/activity/DEPLOY.md,
+      # « Compte MongoDB du bot »), sinon le même.
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-${MONGODB_USER}}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-${MONGODB_PASSWORD}}
     # Un replica set avec authentification exige un keyFile : il est généré au premier démarrage
     # et conservé dans un volume.
     command:
@@ -94,6 +98,20 @@ services:
       retries: 12
       start_period: 30s
     restart: unless-stopped
+    # Ce que demande le démarrage : prendre possession des volumes, puis quitter root.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    # MongoDB règle son cache d'après cette limite (la moitié environ).
+    mem_limit: ${MONGO_MEMORY:-4g}
+    pids_limit: 2048
     # Le port n'est volontairement pas publié : seul le bot y accède, via le réseau Docker.
     # Pour inspecter la base depuis la machine hôte, ajouter temporairement :
     # ports:

@@ -94,6 +94,7 @@ pub async fn set_place_publication(universe_id: ObjectId, category_id: u64, publ
 }
 
 impl Place{
+    #[allow(dead_code)] // plus utilisé par `resolve_detailed` (retrait ciblé des modificateurs expirés)
     pub async fn update(&self) -> mongodb::error::Result<mongodb::results::UpdateResult> {
         self.update_with_optional_session(None).await
     }

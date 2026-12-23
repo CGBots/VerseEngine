@@ -23,9 +23,62 @@ use serde_json::Value;
 
 use super::azgaar::{num, parse_burg, parse_route, replace_lone_surrogates, AzgaarError, AzgaarMap};
 
-/// Taille maximale du texte décompressé : une grande carte fait quelques dizaines de Mo ; au-delà,
-/// c'est une « bombe » de compression.
-pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Taille maximale du texte décompressé : la plus grande carte d'Azgaar (100 000 cellules) fait
+/// une quinzaine de Mo ; au-delà, c'est une « bombe » de compression. Appliquée pendant la lecture.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Limites d'une sauvegarde, vérifiées **avant** de construire quoi que ce soit (audits n°3, A2,
+/// et n°5, C3) : mémoire des lignes JSON une fois lues, estimée par `json_memory`. Une carte
+/// Azgaar de 10 000 cellules en prend 45 Mio au plus.
+pub const MAX_JSON_MEMORY: usize = 384 * 1024 * 1024;
+/// Cellules de la grille (Azgaar : 100 000 au plus).
+pub const MAX_GRID_POINTS: usize = 150_000;
+/// Valeurs d'une ligne de nombres (grille ou pack : le pack a au plus deux fois la grille).
+pub const MAX_CSV_VALUES: usize = 2 * MAX_GRID_POINTS;
+/// Bourgs (une grande carte d'Azgaar en a quelques milliers).
+pub const MAX_BURGS: usize = 10_000;
+/// Routes, et points de toutes les routes.
+pub const MAX_ROUTES: usize = 20_000;
+pub const MAX_ROUTE_POINTS: usize = 500_000;
+/// Plus grand côté de la carte (pixels ; Azgaar : quelques milliers).
+pub const MAX_MAP_SIDE: f64 = 1_000_000.0;
+
+/// Lignes lues en JSON (ici, dans `azgaar_style` et `relief`) et lignes de nombres.
+const JSON_RECORDS: [usize; 10] = [1, 3, 6, 13, 14, 15, 32, 36, 37, 49];
+const CSV_RECORDS: [usize; 7] = [7, 8, 9, 10, 11, 16, 25];
+
+fn too_large(what: impl Into<String>) -> AzgaarError {
+    AzgaarError::TooLarge(what.into())
+}
+
+/// Vérifie les tailles avant toute lecture : mémoire de toutes les lignes JSON lues, et valeurs
+/// des lignes de nombres. Linéaire, sans allocation.
+fn check_records(records: &[&str]) -> Result<(), AzgaarError> {
+    let mut memory = 0usize;
+    for i in JSON_RECORDS {
+        if let Some(r) = records.get(i).filter(|r| r.trim_start().starts_with(['[', '{'])) {
+            memory += super::azgaar::json_memory(r.as_bytes());
+        }
+    }
+    if memory > MAX_JSON_MEMORY {
+        return Err(too_large(format!("JSON: {memory} bytes in memory")));
+    }
+    for i in CSV_RECORDS {
+        let n = records.get(i).map_or(0, |r| r.bytes().filter(|&b| b == b',').count() + 1);
+        if n > MAX_CSV_VALUES {
+            return Err(too_large(format!("record {i}: {n} values")));
+        }
+    }
+    Ok(())
+}
+
+/// Une ligne JSON d'une sauvegarde déjà en base (renommage, route ajoutée) : bornée comme à l'envoi.
+fn bounded_record(record: &str) -> Result<Value, AzgaarError> {
+    if super::azgaar::json_memory(record.as_bytes()) > MAX_JSON_MEMORY {
+        return Err(too_large("record"));
+    }
+    serde_json::from_str(&replace_lone_surrogates(record)).map_err(|e| AzgaarError::InvalidJson(e.to_string()))
+}
 
 const SEP: &str = "\r\n";
 
@@ -46,7 +99,7 @@ pub fn decode(bytes: &[u8]) -> Result<String, AzgaarError> {
             .read_to_end(&mut out)
             .map_err(|e| AzgaarError::InvalidJson(format!("gzip: {e}")))?;
         if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
-            return Err(AzgaarError::InvalidJson("decompressed file too large".into()));
+            return Err(too_large("decompressed file"));
         }
         String::from_utf8(out).map_err(|_| AzgaarError::InvalidJson("not UTF-8".into()))?
     } else {
@@ -92,35 +145,48 @@ pub fn parse_map_file(bytes: &[u8]) -> Result<MapFile, AzgaarError> {
     if version.is_empty() || records.len() < 16 {
         return Err(AzgaarError::InvalidJson("not an Azgaar .map file".into()));
     }
-    let size = |i: usize| params.get(i).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0);
+    check_records(&records)?;
+    let size = |i: usize| params.get(i).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
 
     let settings = json(records.get(1));
     let burgs: Vec<_> = json(records.get(15)).as_array().map(|a| a.iter().filter_map(parse_burg).collect()).unwrap_or_default();
     if burgs.is_empty() {
         return Err(AzgaarError::NoBurgs);
     }
-    let routes = json(records.get(37)).as_array().map(|a| a.iter().filter_map(parse_route).collect()).unwrap_or_default();
+    if burgs.len() > MAX_BURGS {
+        return Err(too_large(format!("{} burgs", burgs.len())));
+    }
+    let routes: Vec<_> = json(records.get(37)).as_array().map(|a| a.iter().filter_map(parse_route).collect()).unwrap_or_default();
+    let route_points: usize = routes.iter().map(|r: &super::azgaar::Route| r.points.len()).sum();
+    if routes.len() > MAX_ROUTES || route_points > MAX_ROUTE_POINTS {
+        return Err(too_large(format!("{} routes, {route_points} points", routes.len())));
+    }
 
-    // Hauteurs : cellules de la grille (points de la ligne 6, hauteurs de la ligne 7).
-    let grid = json(records.get(6));
-    let heights: Vec<u8> = records.get(7).map(|r| r.split(',').map(|h| h.trim().parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0) as u8).collect()).unwrap_or_default();
-    let cells: Vec<(f64, f64, u8)> = grid
-        .get("points")
-        .and_then(Value::as_array)
-        .map(|pts| {
-            pts.iter()
-                .zip(heights.iter())
-                .filter_map(|(p, h)| {
-                    let a = p.as_array()?;
-                    Some((num(a.first())?, num(a.get(1))?, *h))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Hauteurs : cellules de la grille (points de la ligne 6, hauteurs de la ligne 7). La grille
+    // lue est rendue avant le rendu, qui la relit.
+    let cells: Vec<(f64, f64, u8)> = {
+        let grid = json(records.get(6));
+        let points = grid.get("points").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        if points.len() > MAX_GRID_POINTS {
+            return Err(too_large(format!("{} grid points", points.len())));
+        }
+        let heights: Vec<u8> = records.get(7).map(|r| r.split(',').map(|h| h.trim().parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0) as u8).collect()).unwrap_or_default();
+        points
+            .iter()
+            .zip(heights.iter())
+            .filter_map(|(p, h)| {
+                let a = p.as_array()?;
+                Some((super::azgaar::coord(a.first())?, super::azgaar::coord(a.get(1))?, *h))
+            })
+            .collect()
+    };
 
     let units = settings.pointer("/units/distance");
     let width = size(4).unwrap_or_else(|| burgs.iter().map(|b| b.x).fold(1.0, f64::max));
     let height = size(5).unwrap_or_else(|| burgs.iter().map(|b| b.y).fold(1.0, f64::max));
+    if width > MAX_MAP_SIDE || height > MAX_MAP_SIDE {
+        return Err(too_large(format!("{width}×{height}")));
+    }
     let svg = records.get(5).filter(|r| r.trim_start().starts_with("<svg")).map(|r| r.to_string());
     let style = super::azgaar_style::build_style(&records, width, height);
 
@@ -153,7 +219,7 @@ pub fn rename_burgs(bytes: &[u8], renames: &std::collections::HashMap<u64, Strin
     let text = protect_svg(&text);
     let mut records: Vec<String> = text.split(SEP).map(str::to_string).collect();
     let Some(record) = records.get(15) else { return Err(AzgaarError::InvalidJson("not an Azgaar .map file".into())) };
-    let mut burgs: Value = serde_json::from_str(&replace_lone_surrogates(record)).map_err(|e| AzgaarError::InvalidJson(e.to_string()))?;
+    let mut burgs: Value = bounded_record(record)?;
     let mut changed = false;
     for b in burgs.as_array_mut().into_iter().flatten() {
         let Some(obj) = b.as_object_mut() else { continue };
@@ -183,7 +249,7 @@ pub fn placed_burgs(bytes: &[u8]) -> std::collections::HashMap<u64, u64> {
     let Ok(text) = decode(bytes) else { return Default::default() };
     let text = protect_svg(&text);
     let Some(record) = text.split(SEP).nth(15) else { return Default::default() };
-    let Ok(burgs) = serde_json::from_str::<Value>(&replace_lone_surrogates(record)) else { return Default::default() };
+    let Ok(burgs) = bounded_record(record) else { return Default::default() };
     burgs
         .as_array()
         .into_iter()
@@ -216,7 +282,7 @@ pub fn add_universe_road(bytes: &[u8], burg_a: u64, burg_b: u64, channel_id: u64
         if r.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&replace_lone_surrogates(r)).map_err(|e| AzgaarError::InvalidJson(e.to_string()))
+        bounded_record(r)
     };
     let burgs = parse(&records[15])?;
     let point = |id: u64| -> Option<(f64, f64, u64)> {
@@ -404,6 +470,38 @@ pub(crate) mod tests {
         let bomb = gz.finish().unwrap();
         assert!(bomb.len() < 2 << 20);
         assert!(parse_map_file(&bomb).is_err());
+    }
+
+    /// Audit n°3 (activite A2) : 16 Mio de `0,` dans une ligne JSON (16 Ko compressés) faisaient
+    /// monter la mémoire à près de 2 Gio. Refusé maintenant avant toute lecture, de même qu'une
+    /// ligne de nombres démesurée ; la petite sauvegarde témoin passe.
+    #[test]
+    fn a_json_amplification_is_refused_before_reading() {
+        for (record, bomb) in [(1usize, format!("[{}0]", "0,".repeat(8 << 20))), (1, format!("[{}0]", r#"{"":0},"#.repeat(2 << 20))), (7, "0,".repeat(MAX_CSV_VALUES + 1))] {
+            let mut records: Vec<String> = protect_svg(&sample_map_text()).split(SEP).map(str::to_string).collect();
+            records[record] = bomb;
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gz.write_all(records.join(SEP).as_bytes()).unwrap();
+            let bytes = gz.finish().unwrap();
+            assert!(bytes.len() < 100_000);
+            let start = std::time::Instant::now();
+            let r = parse_map_file(&bytes).map(|f| f.version);
+            assert!(matches!(r, Err(AzgaarError::TooLarge(_))), "record {record}: {r:?}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        }
+        assert!(parse_map_file(sample_map_text().as_bytes()).is_ok());
+    }
+
+    /// Audit n°3 (carte M6) : des nombres non finis dans le fichier ne font pas paniquer la lecture.
+    #[test]
+    fn infinite_numbers_are_ignored() {
+        let text = sample_map_text()
+            .replace("|1600|1000|", "|inf|1000|")
+            .replace(r#""points":[[100,100],[900,500]]"#, r#""points":[["inf",100],[900,"NaN"],[1,1],[5,9],[1e300,2]],"spacing":"inf""#)
+            .replace(r#""x":130,"y":300"#, r#""x":"inf","y":300"#);
+        let f = parse_map_file(text.as_bytes()).unwrap();
+        assert!(f.map.width.is_finite() && f.map.burgs.len() == 1);
+        assert!(f.map.cells.iter().all(|c| c.0.is_finite() && c.1.is_finite()));
     }
 
     /// Vraie sauvegarde `.map` (fichier fourni par `AZGAAR_MAP_FILE`). Avec `AZGAAR_FULL_JSON`

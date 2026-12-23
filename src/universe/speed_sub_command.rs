@@ -8,6 +8,9 @@ use crate::utility::reply::reply_with_args;
 use chrono::Utc;
 use fluent::FluentArgs;
 
+/// Changements de vitesse par univers : deux de suite, puis un toutes les 10 secondes.
+static CHANGES: std::sync::LazyLock<crate::activity::ratelimit::RateLimiter> = std::sync::LazyLock::new(|| crate::activity::ratelimit::RateLimiter::new(2, 0.1));
+
 #[poise::command(slash_command, rename = "universe_speed", required_permissions = "ADMINISTRATOR", guild_only)]
 pub async fn speed(ctx: Context<'_>, #[min = 1] #[max = 10000] percent: u32) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or("travel__server_not_found")?.get();
@@ -33,6 +36,8 @@ async fn change_speed(before: Universe, percent: u32, by: u64) -> Result<Univers
     if percent == before.global_time_modifier {
         return Ok(before);
     }
+    // Chaque changement recalcule les voyages en cours : un par tranche de quelques secondes (D4).
+    CHANGES.check(&before.universe_id.to_hex()).map_err(|_| "universe_speed__too_fast")?;
     let mut after = before.clone();
     after.global_time_modifier = percent;
     set_time_settings(after.universe_id, percent, after.time_origin_timestamp).await?;

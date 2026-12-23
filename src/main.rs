@@ -95,6 +95,10 @@ async fn main() -> ExitCode {
     tokio::spawn(database::travel_attempts::ensure_indexes());
     // Tableau de bord : monnaie en circulation lue par index (inventaire par objet).
     tokio::spawn(dashboard::ensure_indexes());
+    // Inventaire : une seule ligne par porteur et par objet (doublons fusionnés d'abord).
+    tokio::spawn(database::inventory::ensure_indexes());
+    // Objets : un nom par univers.
+    tokio::spawn(database::items::ensure_indexes());
     // Navettes : un nom de ligne par univers, un groupe à bord d'une seule navette.
     tokio::spawn(database::shuttles::ensure_indexes());
     // Sauvegardes à chaud de la base (une par heure sans les fichiers audio, rétention 24 h / 15 j /

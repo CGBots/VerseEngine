@@ -70,6 +70,23 @@ pub struct RoadPath {
     pub points: Vec<[f64; 2]>,
 }
 
+/// Points d'un tracé gardés au plus à l'enregistrement (audit n°3, M1 : un tracé de dizaines de
+/// milliers de points coûtait à chaque affichage de la carte). Au-delà, le tracé est échantillonné.
+pub const MAX_ROAD_PATH_POINTS: usize = 512;
+
+/// Tracé ramené à `max` points au plus, le premier et le dernier gardés.
+pub fn cap_path(points: &mut Vec<[f64; 2]>, max: usize) {
+    if points.len() <= max.max(2) {
+        return;
+    }
+    let max = max.max(2);
+    let last = points[points.len() - 1];
+    // `max - 1` points pris à intervalles réguliers, puis le dernier.
+    let n = points.len() - 1;
+    let kept: Vec<[f64; 2]> = (0..max - 1).map(|i| points[i * n / (max - 1)]).chain(std::iter::once(last)).collect();
+    *points = kept;
+}
+
 /// Informations d'Azgaar gardées à l'import (choix du créateur) : imposées, certaines peuvent
 /// brider la créativité. Ce qui n'est pas gardé n'est ni stocké ni montré (carte, fiches des
 /// lieux). Absent des univers importés avant : tout est gardé.
@@ -337,6 +354,9 @@ pub async fn get_universe_map(universe_id: ObjectId) -> mongodb::error::Result<O
 /// Remplace (ou crée) la carte de l'univers en une écriture atomique.
 pub async fn save_universe_map(map: &UniverseMap) -> mongodb::error::Result<()> {
     let mut stored = map.clone();
+    for path in &mut stored.road_paths {
+        cap_path(&mut path.points, MAX_ROAD_PATH_POINTS);
+    }
     if let Some(existing) = get_universe_map(map.universe_id).await? {
         stored.id = existing.id;
     }
@@ -350,6 +370,19 @@ pub async fn save_universe_map(map: &UniverseMap) -> mongodb::error::Result<()> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn long_road_paths_are_capped_when_saved() {
+        let mut long: Vec<[f64; 2]> = (0..200_000).map(|i| [i as f64, 0.0]).collect();
+        cap_path(&mut long, MAX_ROAD_PATH_POINTS);
+        assert_eq!(long.len(), MAX_ROAD_PATH_POINTS);
+        assert_eq!((long[0], long[long.len() - 1]), ([0.0, 0.0], [199_999.0, 0.0]), "both ends kept");
+        assert!(long.windows(2).all(|w| w[0][0] < w[1][0]), "in order");
+        let mut short: Vec<[f64; 2]> = (0..10).map(|i| [i as f64, 1.0]).collect();
+        let before = short.clone();
+        cap_path(&mut short, MAX_ROAD_PATH_POINTS);
+        assert_eq!(short, before, "an ordinary path is untouched");
+    }
 
     #[test]
     fn unkept_azgaar_information_is_removed() {

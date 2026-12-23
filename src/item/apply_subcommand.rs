@@ -97,7 +97,7 @@ pub async fn item_action(ctx: Context<'_>, #[autocomplete = "autocomplete_any_it
     let universe_id = universe_of(&ctx).await?;
     let locale = locale_of(&ctx);
     let found = match ObjectId::from_str(&item) {
-        Ok(id) => crate::database::items::get_item_by_id(id).await?.filter(|i| i.universe_id == universe_id),
+        Ok(id) => crate::database::items::get_item_by_id(universe_id, id).await?.filter(|i| i.universe_id == universe_id),
         Err(_) => crate::database::items::get_item_by_name(universe_id, &item).await?,
     };
     let Some(item) = found else {
@@ -158,6 +158,7 @@ async fn text_modal(ctx: poise::ApplicationContext<'_, Data, Error>, title: &str
     ctx.has_sent_initial_response.store(true, std::sync::atomic::Ordering::SeqCst);
     let id = custom_id.clone();
     let Some(m) = serenity::collector::ModalInteractionCollector::new(ctx.serenity_context)
+        .author_id(ctx.interaction.user.id)
         .filter(move |m| m.data.custom_id == id)
         .timeout(std::time::Duration::from_secs(600))
         .await

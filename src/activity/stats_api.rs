@@ -104,8 +104,9 @@ async fn list_stats(State(state): State<AppState>, Authed(s): Authed) -> ApiResu
 }
 
 async fn create_stat(State(state): State<AppState>, Authed(s): Authed, body: Result<Json<StatBody>, axum::extract::rejection::JsonRejection>) -> ApiResult<Json<serde_json::Value>> {
-    let draft = body_draft(&json_body(body)?)?;
+    // Droits d'abord : rien du corps n'est examiné pour qui ne peut pas modifier (audit n°3, A3).
     let (universe_id, _) = require(&state, &s, Need::Edit).await?;
+    let draft = body_draft(&json_body(body)?)?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let stat = service::create(universe_id, s.user_id, draft).await.map_err(|e| stat_error(&e))?;
     Ok(Json(serde_json::json!({ "id": stat._id.to_hex(), "result": "activity_ui__stats_created" })))
@@ -118,8 +119,9 @@ async fn update_stat(
     body: Result<Json<StatBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let stat_id = parse_object_id(&id)?;
-    let draft = body_draft(&json_body(body)?)?;
+    // Droits d'abord : rien du corps n'est examiné pour qui ne peut pas modifier (audit n°3, A3).
     let (universe_id, _) = require(&state, &s, Need::Edit).await?;
+    let draft = body_draft(&json_body(body)?)?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let updated = service::update(universe_id, s.user_id, stat_id, draft).await.map_err(|e| stat_error(&e))?;
     Ok(Json(serde_json::json!({ "id": stat_id.to_hex(), "result": "activity_ui__stats_saved", "impact": updated.impact.as_ref().map(impact_dto) })))
@@ -178,8 +180,8 @@ async fn set_value(
 ) -> ApiResult<Json<serde_json::Value>> {
     let stat_id = parse_object_id(&id)?;
     let user_id: u64 = user.parse().map_err(|_| ApiError::bad_request("activity__invalid_request"))?;
-    let body = json_body(body)?;
     let (universe_id, _) = require(&state, &s, Need::Edit).await?;
+    let body = json_body(body)?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let stat = service::stat_of(universe_id, stat_id).await.map_err(|e| stat_error(&e))?;
     let value = value_from_json(StatKind::of(&stat.base_value), &body.value).map_err(ApiError::bad_request)?;
@@ -239,5 +241,28 @@ mod tests {
         assert_eq!(e("stat_admin__speed_protected"), StatusCode::CONFLICT);
         assert_eq!(e("stat_admin__invalid_name"), StatusCode::BAD_REQUEST);
         assert_eq!(e("stat_admin__not_found"), StatusCode::NOT_FOUND);
+    }
+}
+
+/// Audit n°3, constat 1 : un JSON imbriqué par la clé interne de serde_json débordait la pile et
+/// arrêtait tout le bot (RUSTSEC-2026-0650, corrigé en serde_json 1.0.157).
+#[cfg(test)]
+mod nested_json {
+    fn payload(layers: usize) -> String {
+        let mut s = "[]".to_string();
+        for _ in 0..layers {
+            let esc = s.replace('\\', "\\u005c").replace('"', "\\u0022");
+            s = format!("{{\"$serde_json::private::RawValue\":\"{esc}\"}}");
+        }
+        s
+    }
+
+    #[test]
+    fn a_nested_body_is_refused_without_stopping_the_bot() {
+        let body = format!("{{\"base\":{}}}", payload(60));
+        assert!(body.len() < 64 * 1024, "fits in a request body");
+        // Même pile que les tâches de tokio : avant le correctif, ce fil arrêtait tout le processus.
+        let parsed = std::thread::Builder::new().stack_size(2 << 20).spawn(move || serde_json::from_str::<serde_json::Value>(&body).is_ok()).unwrap().join();
+        assert!(parsed.is_ok(), "no stack overflow");
     }
 }

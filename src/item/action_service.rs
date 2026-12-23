@@ -123,12 +123,40 @@ fn show_value(v: &StatValue) -> String {
 }
 
 /// Copie de la statistique sur la fiche (ajoutée si la fiche est plus ancienne que la statistique).
-fn sheet_stat<'a>(ch: &'a mut Character, stat: &Stat) -> &'a mut Stat {
+pub(crate) fn sheet_stat<'a>(ch: &'a mut Character, stat: &Stat) -> &'a mut Stat {
     if let Some(i) = ch.stats.iter().position(|s| s._id == stat._id) {
         return &mut ch.stats[i];
     }
     ch.stats.push(Stat { modifiers: vec![], ..stat.clone() });
     ch.stats.last_mut().expect("pushed")
+}
+
+/// Changement d'une statistique d'une fiche, rejoué sur la fiche relue dans la transaction.
+enum SheetChange {
+    Assign(StatValue),
+    Add(f64),
+    Modifier(Modifier),
+}
+
+impl SheetChange {
+    /// Renvoie la variation réelle (immédiat), bornes comprises.
+    fn apply(&self, ch: &mut Character, stat: &Stat) -> f64 {
+        let copy = sheet_stat(ch, stat);
+        match self {
+            SheetChange::Assign(v) => copy.base_value = v.clone(),
+            SheetChange::Add(v) => {
+                let before = copy.base_value.as_f64();
+                let after = bounded(stat, before + v);
+                copy.base_value = match stat.base_value {
+                    StatValue::I64(_) => StatValue::I64(after.round() as i64),
+                    _ => StatValue::F64(after),
+                };
+                return copy.base_value.as_f64() - before;
+            }
+            SheetChange::Modifier(m) => copy.modifiers.push(m.clone()),
+        }
+        0.0
+    }
 }
 
 fn bounded(stat: &Stat, v: f64) -> f64 {
@@ -142,10 +170,13 @@ fn bounded(stat: &Stat, v: f64) -> f64 {
 pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, target: Option<u64>, spot: crate::item::spot::UseSpot) -> Result<UseOutcome, Error> {
     use crate::database::characters::get_character_by_user_id;
 
+    // Un usage à la fois pour le lanceur et la cible : la condition et les montants sont calculés sur
+    // des fiches que personne d'autre ne change avant l'écriture (audit n°6, E2).
+    let locks = crate::occupation::lock_pair(universe_id, caster, target.unwrap_or(caster)).await;
     let mut caster_ch = get_character_by_user_id(universe_id, caster).await?.ok_or("item_action__no_character")?;
     crate::trade::service::ensure_not_trading(universe_id, caster).await?;
     crate::theft::service::ensure_not_stealing(universe_id, caster).await?;
-    let item = crate::database::items::get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item_action__no_item")?;
+    let item = crate::database::items::get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("item_action__no_item")?;
     let action = item_actions::get(item_id).await?.ok_or("item_action__not_usable")?;
     let held: u64 = Inventory::get_by_holder(universe_id, caster_ch._id, HolderType::Character).await?.iter().filter(|i| i.item_id == item_id).map(|i| i.quantity).sum();
     if held == 0 {
@@ -218,6 +249,8 @@ pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, tar
 
     let mut applied = Vec::new();
     let mut universe_mods: Vec<Modifier> = Vec::new();
+    // Changements des fiches (`true` : la cible), rejoués dans la transaction.
+    let mut sheet_changes: Vec<(bool, &Stat, SheetChange)> = Vec::new();
     for e in effects {
         let Some(stat) = universe_stats.iter().find(|s| s._id == e.stat_id) else { continue };
         let computed = run(&e.amount, &mut roll, &mut rolls)?;
@@ -247,25 +280,21 @@ pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, tar
         let mut shown = value;
         let character = match e.target {
             ActionTarget::Target | ActionTarget::Caster => {
-                let ch = match (e.target, target_ch.as_mut()) {
-                    (ActionTarget::Target, Some(c)) => c,
-                    _ => &mut caster_ch,
+                let (ch, on_target) = match (e.target, target_ch.as_mut()) {
+                    (ActionTarget::Target, Some(c)) => (c, true),
+                    _ => (&mut caster_ch, false),
                 };
                 let name = ch.name.clone();
-                let copy = sheet_stat(ch, stat);
-                if e.mode == EffectMode::Assign {
-                    copy.base_value = set_value.clone().expect("imposed value");
-                } else if e.mode == EffectMode::Instant {
-                    let before = copy.base_value.as_f64();
-                    let after = bounded(stat, before + value);
-                    copy.base_value = match stat.base_value {
-                        StatValue::I64(_) => StatValue::I64(after.round() as i64),
-                        _ => StatValue::F64(after),
-                    };
-                    shown = copy.base_value.as_f64() - before;
-                } else {
-                    copy.modifiers.push(modifier(ModifierLevel::Player));
+                let change = match e.mode {
+                    EffectMode::Assign => SheetChange::Assign(set_value.clone().expect("imposed value")),
+                    EffectMode::Instant => SheetChange::Add(value),
+                    _ => SheetChange::Modifier(modifier(ModifierLevel::Player)),
+                };
+                let varied = change.apply(ch, stat);
+                if e.mode == EffectMode::Instant {
+                    shown = varied;
                 }
+                sheet_changes.push((on_target, stat, change));
                 Some(name)
             }
             ActionTarget::Place | ActionTarget::Area | ActionTarget::Salon => {
@@ -286,43 +315,62 @@ pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, tar
     }
 
     let cooldown_until = (action.cooldown_secs > 0).then_some(t + action.cooldown_secs);
-    let touched_caster = effects.iter().any(|e| e.target == ActionTarget::Caster || (e.target == ActionTarget::Target && target_ch.is_none()));
-    let touched_target = target_ch.is_some() && effects.iter().any(|e| e.target == ActionTarget::Target);
     let client = crate::database::db_client::get_db_client().await;
     let mut session = client.start_session().await?;
-    session.start_transaction().await?;
-    let written: Result<(), Error> = async {
-        if action.consumed && !Inventory::remove_item_from_holder_with_session(&mut session, universe_id, caster_ch._id, HolderType::Character, item_id, 1).await? {
-            return Err("item_action__no_item".into());
-        }
-        if let Some(until) = cooldown_until {
-            item_actions::set_cooldown_with_session(&mut session, universe_id, caster, item_id, until).await?;
-        }
-        if touched_caster {
-            caster_ch.clone().update_with_session(&mut session).await?;
-        }
-        if let (true, Some(c)) = (touched_target, target_ch.clone()) {
-            c.update_with_session(&mut session).await?;
-        }
-        position.save(&mut session).await?;
-        let stats = client.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(STATS_COLLECTION_NAME);
-        for m in &universe_mods {
-            let m = mongodb::bson::to_bson(m)?;
-            let found = stats.update_one(doc! {"_id": match &m { mongodb::bson::Bson::Document(d) => d.get_object_id("stat_id")?, _ => unreachable!() }, "universe_id": universe_id}, doc! {"$push": {"modifiers": m}}).session(&mut session).await?;
-            if found.matched_count == 0 {
-                return Err("item_action__broken".into());
+    let mut attempt = 1;
+    loop {
+        session.start_transaction().await?;
+        let written: Result<(), Error> = async {
+            if action.consumed && !Inventory::remove_item_from_holder_with_session(&mut session, universe_id, caster_ch._id, HolderType::Character, item_id, 1).await? {
+                return Err("item_action__no_item".into());
             }
+            // Recharge relue dans la transaction : la règle a pu laisser passer d'autres usages
+            // entre-temps (audit n°3, J8).
+            if cooldown_until.is_some() && item_actions::cooldown_until_with_session(&mut session, universe_id, caster, item_id).await?.is_some_and(|u| u > t) {
+                return Err("item_action__cooldown".into());
+            }
+            if let Some(until) = cooldown_until {
+                item_actions::set_cooldown_with_session(&mut session, universe_id, caster, item_id, until).await?;
+            }
+            for (on_target, character) in [(false, Some(&caster_ch)), (true, target_ch.as_ref())] {
+                let Some(id) = character.map(|c| c._id).filter(|_| sheet_changes.iter().any(|(t, ..)| *t == on_target)) else { continue };
+                let changes = || sheet_changes.iter().filter(|(t, ..)| *t == on_target);
+                let found = Character::change_with_session(&mut session, id, |c| changes().for_each(|(_, stat, change)| { change.apply(c, stat); })).await?;
+                if !found {
+                    return Err("item_action__target_not_found".into());
+                }
+            }
+            position.save(&mut session).await?;
+            let stats = client.database(VERSEENGINE_DB_NAME).collection::<mongodb::bson::Document>(STATS_COLLECTION_NAME);
+            for m in &universe_mods {
+                let m = mongodb::bson::to_bson(m)?;
+                let found = stats.update_one(doc! {"_id": match &m { mongodb::bson::Bson::Document(d) => d.get_object_id("stat_id")?, _ => unreachable!() }, "universe_id": universe_id}, doc! {"$push": {"modifiers": m}}).session(&mut session).await?;
+                if found.matched_count == 0 {
+                    return Err("item_action__broken".into());
+                }
+            }
+            Ok(())
         }
-        Ok(())
-    }
-    .await;
-    match written {
-        Ok(()) => crate::trade::service::commit(&mut session).await?,
-        Err(e) => {
-            let _ = session.abort_transaction().await;
-            return Err(e);
+        .await;
+        let written = match written {
+            Ok(()) => crate::trade::service::commit(&mut session).await.map_err(Error::from),
+            Err(e) => {
+                let _ = session.abort_transaction().await;
+                Err(e)
+            }
+        };
+        match written {
+            Ok(()) => break,
+            // Une fiche ou un lieu a changé en même temps : on recommence sur le nouvel état.
+            Err(e) if crate::database::db_client::is_transient(&e) && attempt < crate::trade::service::TRANSACTION_ATTEMPTS => {
+                crate::database::db_client::before_retry(attempt as u32).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
         }
     }
+
+    drop(locks);
 
     let target_name = target_ch.as_ref().map(|c| c.name.clone());
     let mut audit = crate::audit::Audit::new(universe_id, "item.use_on")
@@ -342,7 +390,7 @@ pub async fn use_item(universe_id: ObjectId, caster: u64, item_id: ObjectId, tar
     people.extend(target.filter(|_| target_ch.is_some()));
     let everyone_moves = !universe_mods.is_empty() || touched_spot;
     for u in &people {
-        if let Err(e) = crate::travel::logic::refresh_moving_group(*u).await {
+        if let Err(e) = crate::travel::logic::refresh_moving_group(universe_id, *u).await {
             tracing::warn!(user = u, error = %e, "objet utilisé : vitesse du groupe non recalculée");
         }
     }
@@ -681,6 +729,75 @@ mod tests {
             }
             let _ = coll(UNIVERSES_COLLECTION_NAME).await.delete_one(doc! {"_id": u}).await;
             result
+        });
+    }
+
+    /// Audit n°5, E11 : des coups simultanés comptent tous.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn simultaneous_blows_all_count() {
+        block_on(async {
+            crate::database::item_actions::ensure_indexes().await;
+            let u = ObjectId::new();
+            coll(UNIVERSES_COLLECTION_NAME).await.insert_one(doc! {"_id": u, "name": "A5", "creator_id": "1", "global_time_modifier": "100", "time_origin_timestamp": "0", "creation_timestamp": "0"}).await.unwrap();
+            let vie = stat(u, "vie", StatValue::I64(100), Some(0), Some(100), false);
+            coll(STATS_COLLECTION_NAME).await.insert_one(mongodb::bson::to_document(&vie).unwrap()).await.unwrap();
+            let (here, users) = (random_id(), [random_id(), random_id(), random_id(), random_id()]);
+            let club = item(u, "Gourdin", "consommé: non\ncible vie: -1 immédiat", std::slice::from_ref(&vie)).await;
+            for user in users {
+                let ch = Character { _id: ObjectId::new(), user_id: user, universe_id: u, name: "T".into(), stats: vec![vie.clone()], description: None, image: None };
+                coll(CHARACTERS_COLLECTION_NAME).await.insert_one(mongodb::bson::to_document(&ch).unwrap()).await.unwrap();
+                Inventory::add_item_to_inventory(u, ch._id, HolderType::Character, club, 1).await.unwrap();
+                group(u, here, &[user]).await;
+            }
+            let mut landed = 0;
+            for _ in 0..4 {
+                let blows = users[1..].iter().map(|by| use_item(u, *by, club, Some(users[0]), Default::default()));
+                landed += futures::future::join_all(blows).await.iter().filter(|r| r.is_ok()).count() as i64;
+            }
+            let left = sheet(u, users[0]).await.stats[0].base_value.clone();
+            crate::erasure::erase_universe(u).await.unwrap();
+            assert!(landed >= 8, "{landed}");
+            assert_eq!(left, StatValue::I64(100 - landed));
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit6_tests {
+    use super::*;
+    use crate::database::characters::get_character_by_user_id;
+    use crate::database::stats::{Stat, StatValue};
+    use crate::item::eco_test_support as eco;
+    use crate::test_support::{block_on, random_id};
+
+    /// Audit n°6, E2 : des usages simultanés d'un objet non consommé relisent la condition ; 10 mana à
+    /// 5 par usage en permettent deux.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn simultaneous_uses_check_the_condition_again() {
+        block_on(async {
+            let (u, _) = eco::universe().await;
+            let mana = Stat {
+                _id: ObjectId::new(), universe_id: u, name: "mana".into(), base_value: StatValue::I64(10), formula: None, min: Some(StatValue::I64(0)),
+                max: Some(StatValue::I64(100)), modifiers: vec![], hidden: false,
+            };
+            mana.insert_stat().await.unwrap();
+            let stats = vec![mana];
+            let wand = eco::item(u, "Baguette").await;
+            let action = crate::item::action::parse_action("consommé: non\ncondition: lanceur.mana >= 5\nlanceur mana: -5 immédiat", wand, u, &stats, &[]).unwrap();
+            crate::database::item_actions::set(u, wand, action.as_ref()).await.unwrap();
+            let user = random_id();
+            let me = eco::player(u, user, 5).await;
+            Inventory::add_item_to_inventory(u, me, HolderType::Character, wand, 1).await.unwrap();
+            let mut sheet = get_character_by_user_id(u, user).await.unwrap().unwrap();
+            sheet.stats = stats;
+            sheet.update_with_optional_session(None).await.unwrap();
+            let nowhere = crate::item::spot::UseSpot { command_channel: None, salon: None };
+            let uses = (0..5).map(|_| tokio::spawn(async move { use_item(u, user, wand, None, nowhere).await.is_ok() }));
+            let accepted = futures::future::join_all(uses).await.into_iter().filter(|r| *r.as_ref().unwrap()).count();
+            let sheet = get_character_by_user_id(u, user).await.unwrap().unwrap();
+            assert_eq!((accepted, &sheet.stats[0].base_value), (2, &StatValue::I64(0)));
         });
     }
 }

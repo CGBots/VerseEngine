@@ -241,6 +241,19 @@ pub fn to_raw_text(entries: &[LootTableEntry]) -> String {
     lines.join("\n")
 }
 
+/// Bornes de l'éditeur, pour une table saisie en texte (ses objets ont déjà été cherchés).
+pub fn check_entries(entries: &[LootTableEntry], rate_limit: Option<u64>, delay: Option<u64>) -> Result<(), Invalid> {
+    let known = entries
+        .iter()
+        .flat_map(|e| match e {
+            LootTableEntry::Item(i) => std::slice::from_ref(i),
+            LootTableEntry::Set(s) => &s.items[..],
+        })
+        .map(|i| i.name.clone())
+        .collect();
+    validate(&TableInput { entries: to_input(entries), rate_limit, delay }, &known).map(|_| ())
+}
+
 /// Enregistre la table du salon (ou de la catégorie) `channel_id`, en gardant les dernières
 /// fouilles de chaque personnage. `rate_limit` et `delay` à `None` reprennent ceux de la table
 /// existante (comportement de la commande slash, dont les options sont facultatives).

@@ -133,7 +133,7 @@ fn audit(theft: &Theft, kind: &str, actor: Option<u64>) -> Audit {
 pub async fn target_name(theft: &Theft) -> String {
     match theft.target {
         TheftTarget::Player { user_id } => player_name(theft.universe_id, user_id).await.unwrap_or_else(|_| format!("<@{user_id}>")),
-        TheftTarget::Container { tool_id } => Tool::get_by_id(tool_id).await.ok().flatten().map(|t| t.name).unwrap_or_else(|| "?".into()),
+        TheftTarget::Container { tool_id } => Tool::get_by_id(theft.universe_id, tool_id).await.ok().flatten().map(|t| t.name).unwrap_or_else(|| "?".into()),
     }
 }
 
@@ -304,7 +304,7 @@ pub async fn start(universe_id: ObjectId, thief: u64, target: TheftTarget, now: 
             logic::check_player_target(thief, user_id, place, place_of(universe_id, user_id).await?)?;
         }
         TheftTarget::Container { tool_id } => {
-            let tool = Tool::get_by_id(tool_id).await?.filter(|t| t.universe_id == universe_id).ok_or("theft__target_not_found")?;
+            let tool = Tool::get_by_id(universe_id, tool_id).await?.ok_or("theft__target_not_found")?;
             logic::check_container_target(&tool, universe_id, place)?;
         }
     }
@@ -414,7 +414,7 @@ async fn holder_of(theft: &Theft) -> Result<(ObjectId, bool), Error> {
             Ok((c._id, false))
         }
         TheftTarget::Container { tool_id } => {
-            let tool = Tool::get_by_id(tool_id).await?.filter(|t| t.universe_id == theft.universe_id && t.category_id == theft.place_id);
+            let tool = Tool::get_by_id(theft.universe_id, tool_id).await?.filter(|t| t.category_id == theft.place_id);
             tool.ok_or("theft__target_gone")?;
             Ok((tool_id, true))
         }
@@ -467,6 +467,7 @@ pub async fn take(universe_id: ObjectId, user_id: u64, id: ObjectId, lines: Vec<
             // Terminé entre-temps (opposition, abandon, validation concurrente) : rien n'a bougé ici.
             Ok(None) => return Err("theft__not_found".into()),
             Err(TakeError::ItemsMissing) => return Err("theft__items_missing".into()),
+            Err(TakeError::Protected) => return Err("theft__protected_container".into()),
             Err(TakeError::Db(e)) if e.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) && attempt < TRANSACTION_ATTEMPTS => {
                 tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
             }
@@ -478,12 +479,23 @@ pub async fn take(universe_id: ObjectId, user_id: u64, id: ObjectId, lines: Vec<
 
 enum TakeError {
     ItemsMissing,
+    /// Contenant protégé par un admin depuis le début du vol.
+    Protected,
     Db(mongodb::error::Error),
 }
 
 impl From<mongodb::error::Error> for TakeError {
     fn from(e: mongodb::error::Error) -> Self {
         TakeError::Db(e)
+    }
+}
+
+/// Le contenant visé est encore là et n'a pas été protégé depuis le départ (audit n°5, E8).
+async fn check_still_open(session: &mut mongodb::ClientSession, theft: &Theft, tool_id: ObjectId) -> Result<(), TakeError> {
+    match Tool::claim_with_session(session, theft.universe_id, tool_id).await? {
+        Some(t) if t.protected => Err(TakeError::Protected),
+        Some(t) if t.category_id == theft.place_id => Ok(()),
+        _ => Err(TakeError::ItemsMissing),
     }
 }
 
@@ -506,6 +518,9 @@ async fn run_take(
             "opens_at": {"$lte": now as i64}, "closes_at": {"$gt": now as i64},
         };
         let Some(done) = thefts::delete_if_with_session(&mut session, filter).await? else { return Ok(None) };
+        if container {
+            check_still_open(&mut session, theft, holder).await?;
+        }
 
         for (item, amount) in lines {
             if !Inventory::remove_item_from_holder_with_session(&mut session, theft.universe_id, holder, holder_type(container), *item, *amount).await? {
@@ -569,7 +584,7 @@ pub async fn cancel_targeting(universe_id: ObjectId, user_id: u64) -> Result<(),
 
 /// Protège (ou non) un contenant (admin `admin` : droits vérifiés par l'appelant).
 pub async fn set_container_protected(universe_id: ObjectId, admin: u64, tool_id: ObjectId, protected: bool) -> Result<Tool, Error> {
-    let tool = Tool::get_by_id(tool_id).await?.filter(|t| t.universe_id == universe_id).ok_or("theft__target_not_found")?;
+    let tool = Tool::get_by_id(universe_id, tool_id).await?.ok_or("theft__target_not_found")?;
     if tool.inventory_id.is_none() {
         return Err("theft__not_a_container".into());
     }
@@ -592,23 +607,76 @@ pub async fn set_container_protected(universe_id: ObjectId, admin: u64, tool_id:
 /// dépassée. Les documents sont en base : un vol en attente depuis des jours survit à un
 /// redémarrage et reprend ici.
 pub async fn sweep(now: u64) -> mongodb::error::Result<()> {
-    sweep_in(None, now).await
+    // Sans attendre la fin : un vol lent n'empêche pas le balayage suivant (les vols encore en
+    // cours y sont sautés).
+    start_sweep(None, now).await.map(drop)
 }
 
-/// Balayage, limité à un univers (tests : ne pas toucher aux vols des autres tests).
+/// Vols en cours de traitement, et vols en erreur mis de côté jusqu'à un instant.
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<ObjectId>>> = std::sync::LazyLock::new(Default::default);
+static RETRY_AT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<ObjectId, u64>>> = std::sync::LazyLock::new(Default::default);
+/// Un vol en erreur est repris après ce délai (secondes).
+const RETRY_SECS: u64 = 60;
+/// Un vol ne retient pas le balayage plus longtemps que ceci.
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Balayage, limité à un univers (tests : ne pas toucher aux vols des autres tests). Chaque vol est
+/// traité à part et en même temps que les autres : un vol en erreur est repris une minute plus
+/// tard, un vol lent ne retarde pas ceux des autres univers (audit n°3, U6).
 async fn sweep_in(universe_id: Option<ObjectId>, now: u64) -> mongodb::error::Result<()> {
+    futures::future::join_all(start_sweep(universe_id, now).await?).await;
+    Ok(())
+}
+
+/// Lance le travail de chaque vol dû, chacun dans sa tâche.
+async fn start_sweep(universe_id: Option<ObjectId>, now: u64) -> mongodb::error::Result<Vec<tokio::task::JoinHandle<()>>> {
+    let mut steps = vec![];
     for t in thefts::opening(universe_id, now).await? {
-        let filter = doc! {"_id": t._id, "status": TheftStatus::Waiting.as_str()};
-        if let Some(opened) = thefts::update_if(filter, doc! {"$set": {"status": TheftStatus::Open.as_str()}}).await? {
-            publish(&opened).await;
-            announce_open(&opened).await;
-            audit(&opened, "theft.open", None).detail("reason", "delay").record();
-        }
+        steps.push(step(t, now, false));
     }
     for t in thefts::overdue(universe_id, now).await? {
-        expire(&t, now).await?;
+        steps.push(step(t, now, true));
     }
-    Ok(())
+    Ok(steps.into_iter().flatten().map(tokio::spawn).collect())
+}
+
+/// Le travail d'un vol (ouverture ou fin), ou rien s'il est déjà en cours ou mis de côté.
+fn step(t: Theft, now: u64, overdue: bool) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    {
+        let mut retry = RETRY_AT.lock().unwrap_or_else(|e| e.into_inner());
+        retry.retain(|_, at| *at > now);
+        if retry.contains_key(&t._id) {
+            return None;
+        }
+    }
+    if !IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(t._id) {
+        return None;
+    }
+    Some(async move {
+        let id = t._id;
+        let work = async {
+            if overdue {
+                return expire(&t, now).await.map(|_| ());
+            }
+            let filter = doc! {"_id": t._id, "status": TheftStatus::Waiting.as_str()};
+            if let Some(opened) = thefts::update_if(filter, doc! {"$set": {"status": TheftStatus::Open.as_str()}}).await? {
+                publish(&opened).await;
+                announce_open(&opened).await;
+                audit(&opened, "theft.open", None).detail("reason", "delay").record();
+            }
+            Ok(())
+        };
+        let failed = match tokio::time::timeout(STEP_TIMEOUT, work).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("timeout".to_string()),
+        };
+        if let Some(error) = failed {
+            tracing::warn!(theft = %id, error = %error, "theft: vol non traité, repris dans une minute");
+            RETRY_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(id, now + RETRY_SECS);
+        }
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    })
 }
 
 /// Le vol vient de s'ouvrir : le voleur reçoit en privé la commande pour choisir son butin.
@@ -866,6 +934,30 @@ mod integration {
                 abort(w.universe_id, w.thief, t._id, now + 86_400 * 8).await.unwrap();
             }
             .await;
+            cleanup(&w).await;
+            result
+        });
+    }
+
+    /// Audit n°3, U6 : un vol illisible n'empêche pas les autres de s'ouvrir.
+    #[test]
+    #[ignore = "integration test: needs a running MongoDB replica set (MONGODB_* env vars); run with --ignored"]
+    fn an_unreadable_theft_does_not_hold_the_others() {
+        block_on(async {
+            let w = setup(60).await;
+            let result = async {
+                let now = now_secs();
+                let t = start(w.universe_id, w.thief, TheftTarget::Player { user_id: w.victim }, now).await.unwrap();
+                get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Document>(THEFTS_COLLECTION_NAME)
+                    .insert_one(doc! {"universe_id": w.universe_id, "status": "waiting", "opens_at": 0_i64, "closes_at": 0_i64, "broken": true})
+                    .await
+                    .unwrap();
+                sweep_in(Some(w.universe_id), now + 61).await.unwrap();
+                assert_eq!(thefts::get(w.universe_id, t._id).await.unwrap().unwrap().status, TheftStatus::Open);
+                abort(w.universe_id, w.thief, t._id, now + 61).await.unwrap();
+            }
+            .await;
+            get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Document>(THEFTS_COLLECTION_NAME).delete_many(doc! {"universe_id": w.universe_id}).await.unwrap();
             cleanup(&w).await;
             result
         });

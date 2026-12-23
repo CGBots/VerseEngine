@@ -48,8 +48,10 @@ fn valid_extension_name(name: &str) -> bool {
 
 /// Taille max d'un fichier envoyé (comme une carte Azgaar).
 pub const MAX_FILE_BYTES: usize = crate::activity::admin_import::MAX_MAP_BYTES;
-/// Taille max une fois décompressé (protection contre les bombes gzip).
-pub const MAX_JSON_BYTES: u64 = 128 * 1024 * 1024;
+/// Taille max une fois décompressé (protection contre les bombes gzip), appliquée pendant la lecture.
+pub const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Mémoire du fichier une fois lu, estimée **avant** de le lire (audits n°3, A2, et n°5, C3).
+pub const MAX_JSON_MEMORY: usize = 256 * 1024 * 1024;
 /// Sauvegarde `.map` jointe à l'export au plus (X6).
 pub const MAX_EXPORTED_MAP_SOURCE: usize = 8 * 1024 * 1024;
 
@@ -108,9 +110,38 @@ pub struct UniverseFile {
     /// Ce que l'export n'a pas pu reprendre (information seulement).
     #[serde(default)]
     pub skipped: Skipped,
-    /// Sections propres à d'autres bots (voir l'en-tête du module) : ignorées si inconnues.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    /// Sections propres à d'autres bots (voir l'en-tête du module) : d'une section inconnue, seul
+    /// le nom est gardé (contenu `null`, jamais construit en mémoire).
+    #[serde(default, deserialize_with = "read_extensions", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Lit `extensions` : contenu des sections connues, nom seul des autres (audit n°5, C3).
+fn read_extensions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, serde_json::Value>, D::Error> {
+    struct Sections;
+    impl<'de> serde::de::Visitor<'de> for Sections {
+        type Value = std::collections::BTreeMap<String, serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of extension sections")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = Self::Value::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if out.len() > MAX_EXTENSIONS {
+                    return Err(serde::de::Error::custom("too many extensions"));
+                }
+                let content = if known_extension(&name) {
+                    map.next_value()?
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    serde_json::Value::Null
+                };
+                out.insert(name, content);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Sections)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -529,6 +560,10 @@ pub fn decode(bytes: &[u8]) -> Result<UniverseFile, FileError> {
     } else {
         bytes.to_vec()
     };
+    let memory = crate::activity::map::azgaar::json_memory(&json);
+    if memory > MAX_JSON_MEMORY {
+        return Err(err("activity__universe_file_too_big", format!("{memory} bytes in memory")));
+    }
     // La version d'abord : un fichier plus récent doit donner « version », pas « illisible ».
     #[derive(Deserialize)]
     struct Header {
@@ -677,7 +712,12 @@ fn check_map(m: &FileMap) -> Result<(), FileError> {
         let cells = s.cols as usize * s.rows as usize;
         let grid_ok = s.cols <= MAX_GRID_SIDE && s.rows <= MAX_GRID_SIDE && s.surface.len() == cells && (s.states.is_empty() || s.states.len() == cells);
         let pack_ok = |p: &FilePack| crate::database::universe_maps::PackCells { real: p.real, points: p.points.clone(), biome: p.biome.clone(), state: p.state.clone(), water: p.water.clone(), relief: p.relief.clone() }.is_consistent();
-        if !grid_ok || s.pack.as_ref().is_some_and(|p| !pack_ok(p)) {
+        // Autant de cellules qu'une carte d'Azgaar au plus, et des positions finies proches d'elle.
+        let near = |b: &[u8], side: f64| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_finite() && (f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64).abs() <= side * 2.0 + 1000.0;
+        let pack_bounded = |p: &FilePack| p.points.len() / 8 <= super::map::azgaar_file::MAX_CSV_VALUES
+            && p.relief.len() <= 32 * super::map::azgaar_file::MAX_CSV_VALUES
+            && p.points.chunks_exact(8).all(|c| near(&c[..4], m.width) && near(&c[4..], m.height));
+        if !grid_ok || s.pack.as_ref().is_some_and(|p| !pack_ok(p) || !pack_bounded(p)) {
             return Err(err("activity__universe_file_bad_map", "style grid"));
         }
         check_count("rivers", s.rivers.len(), MAX_RIVERS)?;
@@ -757,7 +797,9 @@ pub fn validate(f: &UniverseFile) -> Result<(), FileError> {
         }
         check_text("item description", it.description.as_deref(), crate::item::service::MAX_ITEM_DESCRIPTION)?;
         check_text("item secret", it.secret_informations.as_deref(), crate::item::service::MAX_ITEM_FIELD)?;
-        check_text("item image", it.image.as_deref(), crate::item::service::MAX_IMAGE_URL)?;
+        if it.image.as_deref().is_some_and(|u| !crate::item::service::valid_image_url(u)) {
+            return Err(err("activity__invalid_image_url", it.name.clone()));
+        }
         if it.inventory_size > MAX_QUANTITY || it.value > MAX_QUANTITY {
             return Err(err("activity__universe_file_bad_number", format!("item {}", it.name)));
         }
@@ -1117,7 +1159,7 @@ pub(crate) mod tests {
         assert_eq!(ignored_extensions(&f), vec!["other.weather".to_string(), "x".to_string()]);
         assert_eq!(summary(&f)["ignored_extensions"], serde_json::json!(["other.weather", "x"]));
         let back: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
-        assert_eq!(back["extensions"]["x"], 3, "kept as is");
+        assert_eq!(back["extensions"]["other.weather"], serde_json::Value::Null, "only the name is kept (audit n°5, C3)");
         assert!(serde_json::to_value(sample()).unwrap().get("extensions").is_none(), "absent when empty");
         v["extensions"] = serde_json::json!({ "Bad Name": 1 });
         assert_eq!(read(&serde_json::to_vec(&v).unwrap()).unwrap_err().key, "activity__universe_file_bad_name");
@@ -1135,6 +1177,29 @@ pub(crate) mod tests {
         assert!(bytes.len() < MAX_FILE_BYTES);
         assert_eq!(decode(&bytes).unwrap_err().key, "activity__universe_file_too_big");
         assert_eq!(decode(&vec![0u8; MAX_FILE_BYTES + 1]).unwrap_err().key, "activity__universe_file_too_big");
+    }
+
+    /// Audit n°3 (activite A2) : 16 Mio de `0,` sous `extensions`, compressés en quelques Ko,
+    /// faisaient monter la mémoire à des Gio avant tout refus. Refusé maintenant **avant** la
+    /// lecture ; un fichier honnête avec une extension passe toujours.
+    #[test]
+    fn a_json_amplification_is_refused_before_reading() {
+        use std::io::Write;
+        let text = format!(r#"{{"format":"verseengine.universe","format_version":1,"extensions":{{"a.b":[{}0]}}}}"#, "0,".repeat(8 << 20));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(text.as_bytes()).unwrap();
+        let bytes = gz.finish().unwrap();
+        assert!(bytes.len() < 100_000);
+        let start = std::time::Instant::now();
+        let e = decode(&bytes).unwrap_err();
+        assert_eq!(e.key, "activity__universe_file_too_big", "{}", e.detail);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Audit n°5, C3 : de petits objets coûtent bien plus que leur texte.
+        let objects = format!(r#"{{"format":"verseengine.universe","format_version":1,"extensions":{{"a.b":[{}0]}}}}"#, r#"{"":0},"#.repeat(1 << 20));
+        assert_eq!(decode(objects.as_bytes()).unwrap_err().key, "activity__universe_file_too_big");
+        let mut honest = serde_json::to_value(sample()).unwrap();
+        honest["extensions"] = serde_json::json!({ "other.thing": [1, 2, 3] });
+        assert!(read(&serde_json::to_vec(&honest).unwrap()).is_ok());
     }
 
     fn key_of(f: impl FnOnce(&mut UniverseFile)) -> &'static str {
@@ -1156,6 +1221,28 @@ pub(crate) mod tests {
     #[test]
     fn the_sample_is_valid() {
         validate(&sample()).unwrap();
+    }
+
+    /// Audit n°5, C4 et C1 : image d'objet en `https` seulement ; cellules de carte bornées.
+    #[test]
+    fn item_images_and_map_cells_are_checked() {
+        for bad in ["javascript:alert(1)", "http://127.0.0.1/a.png", "/api/me", "https://a b"] {
+            assert_eq!(key_of(|f| f.items[0].image = Some(bad.into())), "activity__invalid_image_url", "{bad}");
+        }
+        let pack = |points: Vec<(f64, f64)>| {
+            let n = points.len();
+            FilePack { real: n as u32, points: crate::database::universe_maps::PackCells::encode_points(&points), biome: vec![1; n], state: vec![0; n], water: vec![0; n], relief: vec![] }
+        };
+        let style = |p: FilePack| FileStyle { cols: 1, rows: 1, surface: vec![4], states: vec![], biome_colors: vec![], state_colors: vec![], rivers: vec![], burgs: vec![], exact: true, pack: Some(p) };
+        let with = |p: FilePack| {
+            let mut f = sample();
+            f.map.style = Some(style(p));
+            validate(&f).map_err(|e| e.key)
+        };
+        assert_eq!(with(pack(vec![(1.0, 1.0), (2.0, 3.0), (4.0, 1.0)])), Ok(()));
+        assert_eq!(with(pack(vec![(f64::NAN, 1.0), (2.0, 3.0)])), Err("activity__universe_file_bad_map"));
+        assert_eq!(with(pack(vec![(1e30, 1.0), (2.0, 3.0)])), Err("activity__universe_file_bad_map"));
+        assert_eq!(with(pack(vec![(1.0, 1.0); crate::activity::map::azgaar_file::MAX_CSV_VALUES + 1])), Err("activity__universe_file_bad_map"));
     }
 
     #[test]

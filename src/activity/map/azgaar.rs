@@ -63,6 +63,8 @@ pub enum AzgaarError {
     InvalidJson(String),
     MissingPack,
     NoBurgs,
+    /// Au-delà des limites d'une carte (taille, nombre d'éléments) : refusée avant tout calcul.
+    TooLarge(String),
 }
 
 impl AzgaarError {
@@ -72,6 +74,7 @@ impl AzgaarError {
             AzgaarError::InvalidJson(_) => "activity__azgaar_invalid_json",
             AzgaarError::MissingPack => "activity__azgaar_missing_pack",
             AzgaarError::NoBurgs => "activity__azgaar_no_burgs",
+            AzgaarError::TooLarge(_) => "activity__azgaar_too_large",
         }
     }
 }
@@ -83,12 +86,61 @@ struct RawRoot {
     pack: Option<Value>,
 }
 
+/// Nombre lu dans le fichier : fini seulement (`"inf"` et `"NaN"` sont des textes valides pour
+/// Rust, mais casseraient les tris et les calculs de distance).
 pub(crate) fn num(v: Option<&Value>) -> Option<f64> {
-    match v? {
+    let n = match v? {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
+    };
+    n.filter(|n| n.is_finite())
+}
+
+/// Coordonnée la plus éloignée acceptée (pixels de la carte) : les distances restent finies.
+pub const MAX_COORD: f64 = 10_000_000.0;
+
+/// Coordonnée lue dans le fichier : finie et dans [`MAX_COORD`].
+pub(crate) fn coord(v: Option<&Value>) -> Option<f64> {
+    num(v).filter(|c| c.abs() <= MAX_COORD)
+}
+
+/// Mémoire qu'occupera un texte JSON une fois lu en `serde_json::Value` (octets, estimation
+/// haute), calculée sans rien allouer : borne la lecture **avant** de la faire. Un objet coûte un
+/// nœud de table entier (plusieurs centaines d'octets) même pour une seule clé : compter les
+/// valeurs ne suffit pas (audit n°5, C3).
+pub fn json_memory(text: &[u8]) -> usize {
+    const OBJECT: usize = 640;
+    const ARRAY: usize = 160;
+    const KEY: usize = 96;
+    const VALUE: usize = 64;
+    const STRING: usize = 32;
+    let (mut n, mut in_string, mut escaped) = (VALUE, false, false);
+    for &b in text {
+        if in_string {
+            n += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        n += match b {
+            b'"' => {
+                in_string = true;
+                STRING
+            }
+            b'{' => OBJECT,
+            b'[' => ARRAY,
+            b':' => KEY,
+            b',' => VALUE,
+            _ => 0,
+        };
     }
+    n
 }
 
 /// Parse le JSON « Full » exporté par Azgaar.
@@ -193,9 +245,8 @@ pub(crate) fn parse_burg(v: &Value) -> Option<Burg> {
     if id == 0 { return None; } // l'élément 0 est toujours vide dans Azgaar
     let name = obj.get("name").and_then(Value::as_str)?.trim().to_owned();
     if name.is_empty() { return None; }
-    let x = num(obj.get("x"))?;
-    let y = num(obj.get("y"))?;
-    if !x.is_finite() || !y.is_finite() { return None; }
+    let x = coord(obj.get("x"))?;
+    let y = coord(obj.get("y"))?;
     Some(Burg {
         id,
         name,
@@ -208,7 +259,7 @@ pub(crate) fn parse_burg(v: &Value) -> Option<Burg> {
 
 fn parse_point(v: &Value) -> Option<(f64, f64)> {
     let a = v.as_array()?;
-    Some((num(a.first())?, num(a.get(1))?))
+    Some((coord(a.first())?, coord(a.get(1))?))
 }
 
 fn clamp_height(v: Option<&Value>) -> u8 { num(v).unwrap_or(0.0).clamp(0.0, 100.0) as u8 }
@@ -378,15 +429,20 @@ pub enum MatchStatus {
     None,
 }
 
-/// Propose un rattachement burg pour chaque lieu `(place_id, nom)`.
+/// Bourgs proposés au plus pour un lieu (ambigus ou partiels) : l'admin choisit parmi eux, et
+/// la réponse reste petite même si des milliers de bourgs portent un nom d'une lettre.
+pub const MAX_SUGGESTED_BURGS: usize = 5;
+
+/// Propose un rattachement burg pour chaque lieu `(place_id, nom)`. Calcul lourd sur une grande
+/// carte : à lancer hors de l'exécuteur (`activity::heavy`).
 pub fn match_places(places: &[(u64, String)], burgs: &[Burg]) -> Vec<(u64, MatchStatus)> {
     let normalized: Vec<(u64, String)> = burgs.iter().map(|b| (b.id, normalize_name(&b.name))).collect();
     places
         .iter()
         .map(|(pid, name)| {
             let n = normalize_name(name);
-            if n.is_empty() { return (*pid, MatchStatus::None); }
-            let exact: Vec<u64> = normalized.iter().filter(|(_, b)| *b == n).map(|(id, _)| *id).collect();
+            if n.is_empty() || crate::activity::heavy::over_budget() { return (*pid, MatchStatus::None); }
+            let exact: Vec<u64> = normalized.iter().filter(|(_, b)| *b == n).map(|(id, _)| *id).take(MAX_SUGGESTED_BURGS).collect();
             let status = match exact.len() {
                 1 => MatchStatus::Exact(exact[0]),
                 0 => {
@@ -394,6 +450,7 @@ pub fn match_places(places: &[(u64, String)], burgs: &[Burg]) -> Vec<(u64, Match
                         .iter()
                         .filter(|(_, b)| !b.is_empty() && (b.starts_with(&n) || n.starts_with(b.as_str())))
                         .map(|(id, _)| *id)
+                        .take(MAX_SUGGESTED_BURGS)
                         .collect();
                     if partial.is_empty() { MatchStatus::None } else { MatchStatus::Partial(partial) }
                 }
@@ -459,6 +516,43 @@ mod tests {
         assert!(matches!(parse("not json"), Err(AzgaarError::InvalidJson(_))));
         assert_eq!(parse(r#"{"info":{}}"#).unwrap_err(), AzgaarError::MissingPack);
         assert_eq!(parse(r#"{"pack":{"burgs":[{}]}}"#).unwrap_err(), AzgaarError::NoBurgs);
+    }
+
+    #[test]
+    fn json_memory_weighs_objects_and_ignores_strings() {
+        assert_eq!(json_memory(b"0"), 64);
+        assert_eq!(json_memory(b"[0,0,0]"), 64 + 160 + 2 * 64);
+        assert_eq!(json_memory(br#"{"a,[{":1}"#), 64 + 640 + 32 + 5 + 96, "commas and brackets inside strings do not count");
+        assert!(json_memory(br#"[{"":0},{"":0}]"#) > 1300);
+    }
+
+    #[test]
+    fn numbers_from_the_file_are_finite() {
+        assert_eq!(num(Some(&serde_json::json!("inf"))), None);
+        assert_eq!(num(Some(&serde_json::json!("NaN"))), None);
+        assert_eq!(num(Some(&serde_json::json!(" 2.5 "))), Some(2.5));
+        assert_eq!(coord(Some(&serde_json::json!(1e300))), None);
+        assert_eq!(coord(Some(&serde_json::json!(-12.0))), Some(-12.0));
+    }
+
+    /// Audit n°3 (carte M3) : un million de bourgs au nom d'une lettre ne donne que quelques
+    /// propositions par lieu (et non la liste de tous les bourgs).
+    #[test]
+    fn name_suggestions_are_capped() {
+        let burgs: Vec<Burg> = (1..=200_000).map(|i| Burg { id: i, name: "a".into(), x: 0.0, y: 0.0, cell: None, capital: false }).collect();
+        let places: Vec<(u64, String)> = (0..50).map(|i| (i, format!("a{i}"))).collect();
+        let start = std::time::Instant::now();
+        let out = match_places(&places, &burgs);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        for (_, status) in out {
+            match status {
+                MatchStatus::Partial(v) | MatchStatus::Ambiguous(v) => assert_eq!(v.len(), MAX_SUGGESTED_BURGS),
+                other => panic!("{other:?}"),
+            }
+        }
+        // Témoin : un seul bourg du même nom reste une correspondance exacte.
+        let one = vec![Burg { id: 9, name: "Élanor".into(), x: 0.0, y: 0.0, cell: None, capital: false }];
+        assert_eq!(match_places(&[(1, "elanor".into())], &one), vec![(1, MatchStatus::Exact(9))]);
     }
 
     #[test]

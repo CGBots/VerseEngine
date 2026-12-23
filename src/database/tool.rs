@@ -127,16 +127,27 @@ impl Tool {
         Ok(res.matched_count > 0)
     }
 
-    pub async fn get_by_id(tool_id: ObjectId) -> mongodb::error::Result<Option<Tool>> {
-        let db_client = get_db_client().await;
-        let collection = db_client
+    /// Objet posé de l'univers (jamais par son seul identifiant : un identifiant affiché ou
+    /// recopié ne doit pas ouvrir l'objet d'un autre univers).
+    pub async fn get_by_id(universe_id: ObjectId, tool_id: ObjectId) -> mongodb::error::Result<Option<Tool>> {
+        get_db_client()
+            .await
             .database(VERSEENGINE_DB_NAME)
-            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME);
+            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME)
+            .find_one(doc! { "_id": tool_id, "universe_id": universe_id })
+            .await
+    }
 
-        let filter = doc! {
-            "_id": tool_id,
-        };
-
-        collection.find_one(filter).await
+    /// Contenant relu dans une transaction **qui va en changer le contenu**. Le document est écrit :
+    /// deux changements simultanés (dépôt, prise, reprise, protection) entrent en conflit au lieu de
+    /// s'ignorer (audit n°5, E6 et E7).
+    pub async fn claim_with_session(session: &mut mongodb::ClientSession, universe_id: ObjectId, tool_id: ObjectId) -> mongodb::error::Result<Option<Tool>> {
+        get_db_client()
+            .await
+            .database(VERSEENGINE_DB_NAME)
+            .collection::<Tool>(PLACED_ITEMS_COLLECTION_NAME)
+            .find_one_and_update(doc! { "_id": tool_id, "universe_id": universe_id }, doc! { "$inc": { "changes": 1 } })
+            .session(&mut *session)
+            .await
     }
 }

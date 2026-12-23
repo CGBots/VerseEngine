@@ -60,9 +60,11 @@ async fn _lookup(
     id: String,
 ) -> Result<(), Error> {
     let oid = ObjectId::parse_str(&id).map_err(|_| "item__invalid_id")?;
-    let inventory_entry = Inventory::get_by_id(oid).await?.ok_or("item__not_found_in_inventory")?;
+    // Ligne d'inventaire de l'univers du serveur, jamais d'un autre.
+    let universe = get_universe_by_server_id(ctx.guild_id().ok_or("item__guild_only")?.get()).await?.ok_or("use__universe_not_found")?;
+    let inventory_entry = Inventory::get_by_id(universe.universe_id, oid).await?.ok_or("item__not_found_in_inventory")?;
 
-    let character = get_character_by_user_id(inventory_entry.universe_id, ctx.author().id.get())
+    let character = get_character_by_user_id(universe.universe_id, ctx.author().id.get())
         .await?
         .ok_or("loot_table__character_not_found")?;
 
@@ -70,7 +72,7 @@ async fn _lookup(
         return Err("item__not_your_item".into());
     }
 
-    let item = get_item_by_id(inventory_entry.item_id).await?.ok_or("item__not_found")?;
+    let item = get_item_by_id(universe.universe_id, inventory_entry.item_id).await?.ok_or("item__not_found")?;
 
     let embed = create_item_detail_embed(ctx.locale().unwrap_or("fr"), &item).await;
 
@@ -139,6 +141,8 @@ pub async fn create_lookup_carousel_page(
 
     let items_per_page = 5;
     let total_pages = (inventory.len() as f64 / items_per_page as f64).ceil() as usize;
+    // Page demandée par un vieux bouton : la liste a pu raccourcir depuis.
+    let page_idx = page_idx.min(total_pages.saturating_sub(1));
     let start_idx = page_idx * items_per_page;
     let end_idx = (start_idx + items_per_page).min(inventory.len());
     let page_inventory = &inventory[start_idx..end_idx];
@@ -147,7 +151,7 @@ pub async fn create_lookup_carousel_page(
     let mut options = Vec::new();
 
     for inv in page_inventory {
-        if let Ok(Some(item)) = get_item_by_id(inv.item_id).await {
+        if let Ok(Some(item)) = get_item_by_id(universe_id, inv.item_id).await {
             let inv_id = inv._id.unwrap_or_else(ObjectId::new);
             description.push_str(&format!("**{}** (x{}) - ID: `{}`\n", item.item_name, inv.quantity, inv_id));
             options.push(CreateSelectMenuOption::new(
@@ -208,8 +212,11 @@ pub async fn handle_lookup_interaction(
             if let serenity::all::ComponentInteractionDataKind::StringSelect { values } = &interaction.data.kind {
                 if let Some(inv_id_hex) = values.first() {
                     let inv_id = ObjectId::from_str(inv_id_hex)?;
-                    let inventory_entry = Inventory::get_by_id(inv_id).await?.ok_or("item__not_found_in_inventory")?;
-                    let item = get_item_by_id(inventory_entry.item_id).await?.ok_or("item__not_found")?;
+                    // Seulement une ligne du personnage du menu, dans son univers.
+                    let inventory_entry = Inventory::get_by_id(univ_id, inv_id).await?
+                        .filter(|e| e.holder.holder_id == char_id)
+                        .ok_or("item__not_found_in_inventory")?;
+                    let item = get_item_by_id(univ_id, inventory_entry.item_id).await?.ok_or("item__not_found")?;
 
                     let embed = create_item_detail_embed(locale, &item).await;
 

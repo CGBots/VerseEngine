@@ -319,9 +319,11 @@ impl Hub {
                 Ok(mut stream) => {
                     backoff = Duration::from_secs(1);
                     tracing::info!(collection, "activity: change stream ouvert");
+                    let mut moved = false;
                     while let Some(item) = stream.next().await {
                         match item {
                             Ok(change) => {
+                                moved = true;
                                 let change: ChangeStreamEvent<Document> = change;
                                 resume = Some(change.id.clone());
                                 let event = if collection == INVENTORY_COLLECTION_NAME {
@@ -339,6 +341,11 @@ impl Hub {
                             }
                             Err(e) => {
                                 tracing::warn!(collection, error = %e, "activity: change stream interrompu");
+                                // Rien de lu depuis la reprise : l'évènement suivant est illisible (trop
+                                // gros). Reprendre au même jeton le relirait sans fin (audit n°5, E1).
+                                if !moved && resume.take().is_some() {
+                                    self.publish(Event { kind: EventKind::Resync, universe_id: None, users: vec![] });
+                                }
                                 break;
                             }
                         }

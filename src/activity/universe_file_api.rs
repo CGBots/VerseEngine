@@ -157,8 +157,22 @@ pub async fn upload(State(state): State<AppState>, Authed(s): Authed, body: Byte
     if body.is_empty() {
         return Err(ApiError::bad_request("activity__universe_file_invalid"));
     }
-    let file = tokio::task::spawn_blocking(move || universe_file::read(&body)).await.map_err(|_| ApiError::internal())?.map_err(api_error)?;
-    let (map, roads) = universe_file::to_import_map(&file);
+    // Lecture et carte : un calcul lourd, dans la file des imports (audit n°3).
+    let read = crate::activity::heavy::run(s.user_id, crate::activity::heavy::READ_BUDGET, move || {
+        let file = universe_file::read(&body)?;
+        let (map, roads) = universe_file::to_import_map(&file);
+        let terrain = universe_file::preview_terrain(&file);
+        // Contours : une carte dont les cellules seraient trop longues à découper est refusée ici
+        // (le budget de lecture s'applique), pas à l'affichage chez les joueurs (audit n°5, C1).
+        if let Some(p) = file.map.style.as_ref().and_then(|s| s.pack.as_ref()) {
+            let cells = crate::database::universe_maps::PackCells { real: 0, points: p.points.clone(), biome: vec![], state: vec![], water: vec![], relief: vec![] };
+            crate::activity::map::delaunay::triangulate(&cells.points());
+        }
+        // Mémoire réelle du monde gardé en attente, pas la longueur de son texte (audit n°5, C3).
+        let bytes = serde_json::to_vec(&file).map_or(0, |v| crate::activity::map::azgaar::json_memory(&v)) + crate::activity::admin_import::map_bytes(&map) + roads.iter().map(|r| 64 + r.path.len() * 16).sum::<usize>();
+        Ok::<_, universe_file::FileError>((file, map, roads, terrain, bytes))
+    });
+    let (file, map, roads, terrain, bytes) = read.await?.map_err(api_error)?;
     let response = serde_json::json!({
         "name": file.universe_name,
         "version": format!("verseengine-{}", file.format_version),
@@ -167,7 +181,7 @@ pub async fn upload(State(state): State<AppState>, Authed(s): Authed, body: Byte
         "distance_unit": "km",
         "route_count": roads.len(),
         "burgs": map.burgs.iter().map(|b| serde_json::json!({ "id": b.id, "name": b.name, "x": b.x, "y": b.y, "capital": b.capital })).collect::<Vec<_>>(),
-        "terrain": universe_file::preview_terrain(&file),
+        "terrain": terrain,
         "suggestions": [],
         "has_universe": false,
         "universe_file": universe_file::summary(&file),
@@ -176,7 +190,7 @@ pub async fn upload(State(state): State<AppState>, Authed(s): Authed, body: Byte
     state.import_drafts.put(
         s.guild_id,
         s.user_id,
-        Draft { map: Arc::new(map), explicit_roads: Some(Arc::new(roads)), source, world: Some(Arc::new(file)), created: Instant::now() },
+        Draft { map: Arc::new(map), explicit_roads: Some(Arc::new(roads)), source, world: Some(Arc::new(file)), created: Instant::now(), bytes },
     );
     Ok(Json(response))
 }

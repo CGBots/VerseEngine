@@ -41,9 +41,14 @@ pub struct AppState {
     pub discord: Arc<dyn DiscordGateway>,
     /// /api/auth/token, par instance d'activité.
     pub auth_limiter: Arc<RateLimiter>,
+    /// /api/auth/token, par origine (adresse vue par le proxy, voir [`ClientSource`]) : un seul
+    /// poste ne peut plus vider le plafond global (audit n°3, A4).
+    pub auth_source_limiter: Arc<RateLimiter>,
     /// /api/auth/token, global (l'id d'instance est choisi par le client : sans ce plafond,
-    /// en changer à chaque requête contournerait la limite ci-dessus).
+    /// en changer à chaque requête contournerait la limite ci-dessus). Protège Discord.
     pub auth_global_limiter: Arc<RateLimiter>,
+    /// Instances d'activité où une connexion a réussi récemment (`KnownInstances`).
+    pub known_instances: Arc<KnownInstances>,
     /// Routes authentifiées, par utilisateur.
     pub api_limiter: Arc<RateLimiter>,
     /// Actions d'écriture (voyage…), par utilisateur : 1 req/s soutenu.
@@ -72,7 +77,9 @@ impl AppState {
             sessions: Arc::new(SessionStore::new(session_ttl)),
             discord,
             auth_limiter: Arc::new(RateLimiter::new(10, 10.0 / 60.0)),
-            auth_global_limiter: Arc::new(RateLimiter::new(120, 5.0)),
+            auth_source_limiter: Arc::new(RateLimiter::new(120, 5.0)),
+            auth_global_limiter: Arc::new(RateLimiter::new(300, 10.0)),
+            known_instances: Arc::default(),
             api_limiter: Arc::new(RateLimiter::new(20, 5.0)),
             write_limiter: Arc::new(RateLimiter::new(3, 1.0)),
             actions_in_flight: Arc::default(),
@@ -103,16 +110,26 @@ pub fn bot_invite_url(client_id: u64) -> String {
     format!("https://discord.com/oauth2/authorize?client_id={client_id}&scope=bot%20applications.commands&permissions=8")
 }
 
+const MAX_LOGGED_PATH: usize = 160;
+
+/// Refus journalisés : 60 d'affilée puis un par seconde, par origine.
+fn refusals_logged() -> &'static RateLimiter {
+    static L: std::sync::LazyLock<RateLimiter> = std::sync::LazyLock::new(|| RateLimiter::new(60, 1.0));
+    &L
+}
+
 /// Journalise chaque réponse en erreur de l'API (méthode, chemin, statut). Sans elle, les refus
 /// d'axum (corps JSON invalide, en-tête manquant…) et les erreurs sans `tracing` passent inaperçus :
 /// le front les affiche alors comme `activity__internal_error`.
-async fn log_api_errors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+async fn log_api_errors(source: ClientSource, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = req.method().clone();
+    // Chemin coupé et débit borné par origine : un anonyme ne remplit pas le journal (audit n°5, A5).
+    let path: String = req.uri().path().chars().take(MAX_LOGGED_PATH).collect();
     let res = next.run(req).await;
     let status = res.status();
     if status.is_server_error() {
         tracing::error!(%method, %path, %status, "activity: réponse en erreur");
-    } else if status.is_client_error() && status != StatusCode::UNAUTHORIZED {
+    } else if status.is_client_error() && status != StatusCode::UNAUTHORIZED && refusals_logged().check(&source.0).is_ok() {
         tracing::warn!(%method, %path, %status, "activity: requête refusée");
     }
     res
@@ -182,14 +199,55 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::activity::stats_api::routes())
         .merge(crate::activity::client_errors::routes())
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        .merge(upload.layer(RequestBodyLimitLayer::new(crate::activity::admin_import::MAX_MAP_BYTES)))
-        .merge(music_upload.layer(RequestBodyLimitLayer::new(crate::activity::music_api::MAX_UPLOAD_BODY)));
+        // Grands envois : droits vérifiés avant la lecture du corps (audit n°3, A3).
+        .merge(
+            upload
+                .layer(RequestBodyLimitLayer::new(crate::activity::admin_import::MAX_MAP_BYTES))
+                .route_layer(axum::middleware::from_fn_with_state(state.clone(), import_gate)),
+        )
+        .merge(
+            music_upload
+                .layer(RequestBodyLimitLayer::new(crate::activity::music_api::MAX_UPLOAD_BODY))
+                .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::activity::music_api::upload_gate)),
+        );
     Router::new()
         .nest("/api", api.layer(axum::middleware::from_fn(log_api_errors)).layer(api_compression()))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
         .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .with_state(state)
+}
+
+/// Corps dont la taille connue d'avance dépasse `max` : refusé sans rien vérifier d'autre.
+pub(crate) fn too_large(body: &axum::body::Body, max: usize) -> bool {
+    axum::body::HttpBody::size_hint(body).lower() > max as u64
+}
+
+/// Corps d'import gardés en mémoire : 256 Mio en tout, un fichier par compte et par serveur.
+fn import_bodies() -> &'static crate::activity::uploads::Pool {
+    static P: std::sync::LazyLock<crate::activity::uploads::Pool> =
+        std::sync::LazyLock::new(|| crate::activity::uploads::Pool::new(256 * 1024 * 1024, crate::activity::admin_import::MAX_MAP_BYTES, "activity__import_busy"));
+    &P
+}
+
+/// Envois d'import (carte, fichier d'univers ; 32 Mio) : session et droits d'import vérifiés
+/// **avant** la lecture du corps (audit n°3, A3). Le gestionnaire les revérifie (Discord en cache).
+async fn import_gate(State(state): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    if too_large(&body, crate::activity::admin_import::MAX_MAP_BYTES) {
+        return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "activity__payload_too_large").into_response();
+    }
+    let checked = async {
+        let Authed(s) = Authed::from_request_parts(&mut parts, &state).await?;
+        crate::activity::admin_import::require_importer(&state, &s).await?;
+        // Un envoi à la fois par compte, une part par serveur, un plafond commun (audit n°5, M1).
+        import_bodies().read(body, crate::activity::uploads::announced(&parts.headers), crate::activity::admin_import::MAX_MAP_BYTES, s.user_id, s.guild_id).await
+    };
+    match checked.await {
+        // La place est rendue à la fin du traitement.
+        Ok((bytes, _lease)) => next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +295,56 @@ impl FromRequestParts<AppState> for Authed {
 // ---------------------------------------------------------------------------
 // POST /api/auth/token
 // ---------------------------------------------------------------------------
+
+/// Instances d'activité où une connexion a réussi pendant la durée d'une session : les joueurs
+/// qui les rejoignent ne dépendent pas du plafond global des connexions (audit n°3, A4).
+#[derive(Default)]
+pub struct KnownInstances(std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>);
+
+/// Instances retenues au plus.
+const MAX_KNOWN_INSTANCES: usize = 50_000;
+
+impl KnownInstances {
+    pub fn contains(&self, instance_id: &str) -> bool {
+        let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(instance_id).is_some_and(|until| *until > std::time::Instant::now())
+    }
+
+    pub fn insert(&self, instance_id: &str, ttl: Duration) {
+        let now = std::time::Instant::now();
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_KNOWN_INSTANCES {
+            map.retain(|_, until| *until > now);
+        }
+        if map.len() < MAX_KNOWN_INSTANCES || map.contains_key(instance_id) {
+            map.insert(instance_id.to_string(), now + ttl);
+        }
+    }
+}
+
+/// Origine d'une requête, pour le plafond des connexions : la dernière adresse de
+/// `X-Forwarded-For` (celle qu'ajoute notre reverse proxy, que le client ne choisit pas), sinon
+/// l'adresse de la connexion. Derrière le proxy de Discord, plusieurs joueurs partagent la même :
+/// le plafond par origine reste donc large.
+pub struct ClientSource(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientSource {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let forwarded = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .rfind(|v| !v.is_empty())
+            .and_then(|v| v.parse::<std::net::IpAddr>().ok());
+        let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+        Ok(ClientSource(forwarded.or(peer).map_or_else(|| "unknown".to_string(), |ip| ip.to_string())))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,7 +416,7 @@ async fn extend_session(state: &AppState, token: &str, s: &Session) -> Option<Se
     Some(extended)
 }
 
-async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>) -> ApiResult<Response> {
+async fn auth_token(State(state): State<AppState>, source: ClientSource, body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>) -> ApiResult<Response> {
     let Json(req) = body.map_err(|r| {
         if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "activity__payload_too_large")
@@ -319,8 +427,15 @@ async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenReques
     if !valid_code(&req.code) || !valid_instance_id(&req.instance_id) {
         return Err(ApiError::bad_request("activity__invalid_request"));
     }
-    state.auth_global_limiter.check("global").map_err(ApiError::too_many)?;
     state.auth_limiter.check(&format!("instance:{}", req.instance_id)).map_err(ApiError::too_many)?;
+    // Audit n°3, A4 : avant, des codes bidons d'un seul poste, sur des instances inventées,
+    // vidaient le plafond global et plus personne ne pouvait ouvrir l'activité. Désormais une
+    // instance où quelqu'un est déjà connecté passe toujours (seule sa limite propre compte) ; les
+    // autres paient d'abord le plafond de leur origine, puis le plafond global.
+    if !state.known_instances.contains(&req.instance_id) {
+        state.auth_source_limiter.check(&format!("source:{}", source.0)).map_err(ApiError::too_many)?;
+        state.auth_global_limiter.check("global").map_err(ApiError::too_many)?;
+    }
 
     // 1. Échange du code (client secret côté serveur uniquement).
     let grant = state.discord.exchange_code(&req.code).await.map_err(map_discord)?;
@@ -362,6 +477,7 @@ async fn auth_token(State(state): State<AppState>, body: Result<Json<TokenReques
         access,
         expires_at: std::time::Instant::now(),
     });
+    state.known_instances.insert(&req.instance_id, state.sessions.ttl());
     // Gardée en base : un redémarrage du bot ne déconnecte pas le joueur.
     if let Some(s) = state.sessions.get(&session_token) {
         if let Err(e) = keep_session(&state, &session_token, &s).await {
@@ -593,41 +709,137 @@ fn api_compression() -> tower_http::compression::CompressionLayer<impl tower_htt
     CompressionLayer::new().compress_when(DefaultPredicate::new().and(NotForContentType::const_new("audio/")))
 }
 
+/// Fils pour les calculs de carte (placement, carte d'un joueur, brouillard), communs à tous les univers.
+fn map_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).max(2))))
+}
+
+/// Premier calcul des contours d'une carte : une file à part. Des cartes piégées, longues à calculer,
+/// n'y retardent que d'autres premiers calculs, jamais les cartes déjà prêtes (audit n°5, C1).
+fn contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get() / 4).max(1))))
+}
+
+/// File des cartes longues à calculer : elles ne retardent qu'elles-mêmes (audit n°6, C1n).
+fn long_contour_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+/// Temps accordé dans la file commune : une carte honnête en demande une fraction.
+const QUICK_CONTOURS: Duration = Duration::from_secs(1);
+/// Durée pendant laquelle un univers dont la carte a dépassé ce temps passe tout de suite par la
+/// file des cartes longues.
+const LONG_CONTOURS_KEPT: Duration = Duration::from_secs(1800);
+
+/// Univers dont une carte vient de dépasser [`QUICK_CONTOURS`].
+fn long_contours() -> std::sync::MutexGuard<'static, std::collections::HashMap<mongodb::bson::oid::ObjectId, std::time::Instant>> {
+    static U: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<mongodb::bson::oid::ObjectId, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+    let mut all = U.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|_, since| since.elapsed() < LONG_CONTOURS_KEPT);
+    all
+}
+
+/// Calcule `f(budget)` dans la file commune, en temps court ; `None` (pas fini) : recommencé avec
+/// `full` dans la file des cartes longues, où cet univers reste un moment.
+async fn quick_then_long<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, full: Duration, f: impl Fn(Duration) -> Option<T> + Clone + Send + 'static) -> ApiResult<Option<T>> {
+    let known_long = long_contours().contains_key(&universe_id);
+    if !known_long {
+        let quick = f.clone();
+        if let Some(done) = work_in(contour_permits(), universe_id, move || quick(QUICK_CONTOURS)).await? {
+            return Ok(Some(done));
+        }
+        long_contours().insert(universe_id, std::time::Instant::now());
+    }
+    work_in(long_contour_permits(), universe_id, move || f(full)).await
+}
+
+/// Prépare les contours de `map` s'ils ne le sont pas encore, puis rend la carte.
+async fn with_contours(universe_id: mongodb::bson::oid::ObjectId, map: crate::database::universe_maps::UniverseMap) -> ApiResult<crate::database::universe_maps::UniverseMap> {
+    use crate::activity::map::vector;
+    if map.style.as_ref().is_none_or(|s| s.pack.is_none()) || vector::is_ready(map.id, map.updated_at) {
+        return Ok(map);
+    }
+    let map = Arc::new(map);
+    let shared = map.clone();
+    quick_then_long(universe_id, vector::SOURCE_BUDGET, move |budget| match shared.style.as_ref().and_then(|s| s.pack.as_ref()) {
+        Some(pack) => vector::prepare(shared.id, shared.updated_at, pack, budget).then_some(()),
+        None => Some(()),
+    })
+    .await?;
+    Ok(Arc::unwrap_or_clone(map))
+}
+
+/// Un seul calcul de carte à la fois par univers.
+fn universe_map_lock(universe_id: mongodb::bson::oid::ObjectId) -> Arc<tokio::sync::Mutex<()>> {
+    static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<mongodb::bson::oid::ObjectId, Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let mut locks = L.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if locks.len() > 1024 {
+        locks.retain(|_, l| Arc::strong_count(l) > 1);
+    }
+    locks.entry(universe_id).or_default().clone()
+}
+
+/// Calcul de carte hors des fils de l'exécuteur async (communs à Discord, à la base et au web),
+/// sous deux plafonds : un calcul à la fois par univers, et au plus la moitié des cœurs pour tous.
+/// Un univers ne peut donc pas occuper tous les fils, ni ceux de l'exécuteur (audit n°3, M1).
+pub(crate) async fn map_work<T: Send + 'static>(universe_id: mongodb::bson::oid::ObjectId, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    work_in(map_permits(), universe_id, f).await
+}
+
+async fn work_in<T: Send + 'static>(places: &Arc<tokio::sync::Semaphore>, universe_id: mongodb::bson::oid::ObjectId, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    let lock = universe_map_lock(universe_id);
+    let universe = lock.lock_owned().await;
+    let permit = places.clone().acquire_owned().await.map_err(|_| ApiError::internal())?;
+    // Places gardées jusqu'à la fin du calcul, même si le joueur est parti (audit n°5, C1).
+    tokio::task::spawn_blocking(move || {
+        let _places = (universe, permit);
+        f()
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "activity: échec du calcul de la carte");
+        ApiError::internal()
+    })
+}
+
 pub(crate) async fn map(Authed(s): Authed, axum::extract::Query(q): axum::extract::Query<MapQuery>) -> ApiResult<Json<MapDto>> {
     use crate::database::places::{get_places_by_universe_id, Place};
     use crate::database::road::{get_roads_by_universe, Road};
     use crate::database::universe_maps::{get_universe_map, save_universe_map};
 
-    let places: Vec<Place> = get_places_by_universe_id(s.universe()?).await?.try_collect().await?;
-    let roads: Vec<Road> = get_roads_by_universe(s.universe()?).await?.try_collect().await?;
+    let universe_id = s.universe()?;
+    let places: Vec<Place> = get_places_by_universe_id(universe_id).await?.try_collect().await?;
+    let roads: Vec<Road> = get_roads_by_universe(universe_id).await?.try_collect().await?;
     let hash = graph_hash(&places, &roads);
-    let stored = get_universe_map(s.universe()?).await?;
+    let stored = get_universe_map(universe_id).await?;
     let universe_map = match stored {
         Some(m) if !needs_layout(Some(&m), &hash) => m,
         _ => {
             // Calcul O(n²) : hors des threads de l'exécuteur async.
-            let (universe_id, p, r, now) = (s.universe()?, places.clone(), roads.clone(), now_secs());
-            let computed = tokio::task::spawn_blocking(move || computed_map(universe_id, &p, &r, now)).await.map_err(|e| {
-                tracing::error!(error = %e, "activity: échec du placement");
-                ApiError::internal()
-            })?;
+            let (p, r, now) = (places.clone(), roads.clone(), now_secs());
+            let computed = map_work(universe_id, move || computed_map(universe_id, &p, &r, now)).await?;
             save_universe_map(&computed).await?;
             computed
         }
     };
+    let universe_map = with_contours(universe_id, universe_map).await?;
 
     // Spectateur : toute la carte, sauf les routes secrètes ; pas de brouillard.
     if spectator_view(&s, &q).await? {
         let visible: HashSet<u64> = roads.iter().filter(|r| !r.secret).map(|r| r.channel_id).collect();
         let always: Vec<u64> = places.iter().map(|p| p.category_id).collect();
-        let mut dto = build_map_dto(&universe_map, &places, &roads, &visible, &always, now_secs());
+        let now = now_secs();
+        let mut dto = map_work(universe_id, move || build_map_dto(&universe_map, &places, &roads, &visible, &always, now)).await?;
         if let Some(b) = dto.background.as_mut() {
             b.url.push_str("&view=spectator");
         }
         return Ok(Json(dto));
     }
-    let group = get_group_of_user(s.universe()?, s.user_id).await?;
-    let known = crate::database::known_roads::known_road_ids(s.universe()?, s.user_id).await?;
+    let group = get_group_of_user(universe_id, s.user_id).await?;
+    let known = crate::database::known_roads::known_road_ids(universe_id, s.user_id).await?;
     let current_road = group.as_ref().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| g.actual_space_id);
     let visible: HashSet<u64> =
         roads.iter().filter(|r| road_is_visible(r, &known, current_road)).map(|r| r.channel_id).collect();
@@ -639,19 +851,43 @@ pub(crate) async fn map(Authed(s): Authed, axum::extract::Query(q): axum::extrac
         })
         .flatten()
         .collect();
-    let mut dto = build_map_dto(&universe_map, &places, &roads, &visible, &always, now_secs());
     // Brouillard (E8) : les joueurs ne reçoivent que ce qu'ils ont découvert.
-    if fog_applies(&s, &q).await? {
+    let fog = if fog_applies(&s, &q).await? {
         let discovery = crate::activity::fog::Discovery {
             here: group.as_ref().filter(|g| g.actual_space_type == SpaceType::Place).map(|g| g.actual_space_id),
             trip: group.as_ref().filter(|g| g.actual_space_type == SpaceType::Road).map(|g| [g.source_id, g.destination_id].into_iter().flatten().collect()).unwrap_or_default(),
             current_road,
             known_roads: known,
         };
-        return Ok(Json(crate::activity::fog::apply_fog(dto, &discovery)));
-    }
+        // Clé du cache : la carte enregistrée, le graphe, les routes visibles et les découvertes.
+        let sorted = |set: &HashSet<u64>| {
+            let mut v: Vec<u64> = set.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let key = crate::activity::fog::cache_key((
+            universe_map.id,
+            universe_map.updated_at,
+            &hash,
+            sorted(&visible),
+            &always,
+            (discovery.here, &discovery.trip, discovery.current_road, sorted(&discovery.known_roads)),
+        ));
+        Some((key, discovery))
+    } else {
+        None
+    };
+    let (now, fogged) = (now_secs(), fog.is_some());
+    let mut dto = map_work(universe_id, move || {
+        let dto = build_map_dto(&universe_map, &places, &roads, &visible, &always, now);
+        match fog {
+            Some((key, discovery)) => crate::activity::fog::apply_fog_cached(universe_id, key, dto, &discovery),
+            None => dto,
+        }
+    })
+    .await?;
     // L'image de fond se demande dans la même vue que la carte.
-    if q.admin() {
+    if q.admin() && !fogged {
         if let Some(b) = dto.background.as_mut() {
             b.url.push_str("&view=admin");
         }
@@ -934,8 +1170,25 @@ fn present_people(mut people: Vec<(u64, String)>, me: u64) -> Vec<(u64, String)>
 }
 
 /// Tous les lieux de l'univers (tentative de voyage : on peut viser n'importe lequel), par nom.
+/// Carte telle que ce joueur la reçoit : vue joueur, brouillard compris (même pour un admin) ;
+/// la carte dévoilée pour un spectateur (sans personnage).
+pub(crate) async fn player_map(s: &Session) -> ApiResult<MapDto> {
+    let query = if crate::activity::spectator::is_spectator(s).await? { MapQuery::spectator_query() } else { MapQuery::default() };
+    let Json(map) = map(Authed(s.clone()), axum::extract::Query(query)).await?;
+    Ok(map)
+}
+
+/// Lieux où tenter un voyage. Sans brouillard : tous les lieux de l'univers (voulu : une route
+/// secrète se découvre en partant). Sous brouillard : seulement ceux de la carte du joueur, sans
+/// quoi la liste dévoilerait les noms des lieux encore cachés (audit n°3, A8).
 async fn travel_places(Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    // Vue joueur (on voyage avec un personnage : jamais la vue spectateur).
+    let Json(map) = map(Authed(s.clone()), axum::extract::Query(MapQuery::default())).await?;
     let mut places = crate::teleport::service::all_places(s.universe()?).await?;
+    if map.fog.is_some() {
+        let shown: HashSet<&str> = map.places.iter().map(|p| p.id.as_str()).collect();
+        places.retain(|p| shown.contains(p.category_id.to_string().as_str()));
+    }
     places.sort_by_key(|p| p.name.to_lowercase());
     let list: Vec<serde_json::Value> = places.iter().map(|p| serde_json::json!({ "id": p.category_id.to_string(), "name": p.name })).collect();
     Ok(Json(serde_json::json!({ "places": list })))
@@ -977,6 +1230,19 @@ pub struct StartRequest {
     destination_id: String,
 }
 
+/// Fait une action de voyage dans une tâche à part : si le joueur ferme la connexion, l'action va
+/// quand même au bout (audit n°6, V5). `guard` : une seule action à la fois, jusqu'à sa vraie fin.
+async fn travel_action<F>(guard: ActionGuard, action: F) -> ApiResult<&'static str>
+where
+    F: std::future::Future<Output = Result<&'static str, crate::discord::poise_structs::Error>> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        action.await
+    });
+    task.await.map_err(|_| ApiError::internal())?.map_err(|e| service_error(&e))
+}
+
 async fn travel_start(
     State(state): State<AppState>,
     Authed(s): Authed,
@@ -984,17 +1250,16 @@ async fn travel_start(
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
     let destination_id = parse_snowflake(&req.destination_id)?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
-    let key = crate::travel::service::start(&http, s.guild_id, actor(&s), destination_id, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::start(&http, who.guild_id, actor(&who), destination_id, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
 async fn travel_stop(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
-    let key = crate::travel::service::stop(s.guild_id, s.user_id).await.map_err(|e| service_error(&e))?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
+    let key = travel_action(guard, crate::travel::service::stop(s.guild_id, s.user_id)).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1011,12 +1276,11 @@ async fn travel_join(
 ) -> ApiResult<Json<TravelStateDto>> {
     let req = json_body(body)?;
     let target_id = parse_snowflake(&req.target_user_id)?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     let fallback = format!("<@{target_id}>");
-    let key = crate::travel::service::join(&http, s.guild_id, actor(&s), target_id, &fallback, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::join(&http, who.guild_id, actor(&who), target_id, &fallback, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1075,15 +1339,14 @@ async fn travel_invite_accept(
     let req = json_body(body)?;
     let from = parse_snowflake(&req.from_user_id)?;
     let universe_id = s.universe()?;
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     if !crate::activity::group_invites::take(universe_id, from, s.user_id, now_secs()) {
         return Err(ApiError::not_found("activity__group_invite_not_found"));
     }
     let http = bot_http(&state)?;
     let fallback = format!("<@{from}>");
-    let key = crate::travel::service::join(&http, s.guild_id, actor(&s), from, &fallback, Announce::AtPosition)
-        .await
-        .map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::join(&http, who.guild_id, actor(&who), from, &fallback, Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1099,9 +1362,10 @@ async fn travel_invite_decline(
 }
 
 async fn travel_leave(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<TravelStateDto>> {
-    let _guard = ActionGuard::acquire(&state, s.user_id)?;
+    let guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
-    let key = crate::travel::service::leave(&http, s.guild_id, actor(&s), Announce::AtPosition).await.map_err(|e| service_error(&e))?;
+    let who = s.clone();
+    let key = travel_action(guard, async move { crate::travel::service::leave(&http, who.guild_id, actor(&who), Announce::AtPosition).await }).await?;
     travel_state(&state, &s, Some(key)).await
 }
 
@@ -1216,11 +1480,17 @@ async fn inventory_apply(
     if let (Some(http), Some(channel)) = (state.bot_http.clone(), outcome.channel_id) {
         let text = crate::item::action_service::announcement(&outcome, "fr");
         tokio::spawn(async move {
-            let _ = serenity::all::ChannelId::new(channel).say(&*http, text).await;
+            let _ = serenity::all::ChannelId::new(channel).send_message(&*http, quiet_message(text)).await;
         });
     }
     let Json(inventory) = me_inventory(Authed(s)).await?;
     Ok(Json(serde_json::json!({ "inventory": inventory, "success": outcome.success, "summary": summary })))
+}
+
+/// Message public sans aucune mention active : le nom d'un personnage (`@everyone`, `<@&rôle>`)
+/// ne notifie personne (audit n°3, A7).
+pub fn quiet_message(text: impl Into<String>) -> serenity::all::CreateMessage {
+    serenity::all::CreateMessage::new().content(text).allowed_mentions(serenity::all::CreateAllowedMentions::new())
 }
 
 #[derive(Deserialize)]
@@ -1445,10 +1715,8 @@ enum ClientMessage {
 /// plus membre du serveur, la session est close ; une erreur de Discord garde la session telle
 /// quelle (les routes admin revérifient chacune).
 async fn recheck_access(state: &AppState, token: &str, s: &Session) -> Option<Session> {
-    let server = crate::database::server::get_server_by_id(s.guild_id).await.ok()?;
-    match state.discord.member(s.guild_id, s.user_id).await {
-        Ok(Some(m)) => {
-            let access = crate::activity::admin_import::member_level(s.guild_id, s.user_id, &m, server.as_ref());
+    match access_since(state, s, std::time::Instant::now()).await {
+        Ok(Some(access)) => {
             if access == s.access {
                 return Some(s.clone());
             }
@@ -1471,6 +1739,68 @@ async fn recheck_access(state: &AppState, token: &str, s: &Session) -> Option<Se
     }
 }
 
+/// Connexions `/api/ws` ouvertes en même temps par joueur, au plus.
+const MAX_SOCKETS: usize = 8;
+
+/// Une connexion ouverte d'un joueur, rendue à sa fermeture.
+struct SocketPlace(u64);
+
+impl SocketPlace {
+    fn open() -> &'static std::sync::Mutex<std::collections::HashMap<u64, usize>> {
+        static O: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> = std::sync::LazyLock::new(Default::default);
+        &O
+    }
+
+    fn take(user_id: u64) -> Option<Self> {
+        let mut open = Self::open().lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(user_id).or_default();
+        if *n >= MAX_SOCKETS {
+            return None;
+        }
+        *n += 1;
+        Some(Self(user_id))
+    }
+}
+
+impl Drop for SocketPlace {
+    fn drop(&mut self) {
+        let mut open = Self::open().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = open.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Une relecture chez Discord à la fois par joueur : les autres connexions du même joueur, qui
+/// attendent, reprennent ensuite le résultat posé sur la session.
+static DISCORD_CHECKS: crate::utility::keyed::Locks<u64> = crate::utility::keyed::Locks::new();
+
+/// Dernière relecture des droits par joueur et serveur : quand elle a commencé et ce qu'elle a
+/// donné (`None` : plus membre).
+type Rechecked = std::collections::HashMap<(u64, u64), (std::time::Instant, Option<AccessLevel>)>;
+static RECHECKED: std::sync::LazyLock<std::sync::Mutex<Rechecked>> = std::sync::LazyLock::new(Default::default);
+
+/// Droits du joueur chez Discord, relus après `since` : une seule lecture pour toutes ses
+/// connexions (audit n°5, A6). `Err` : Discord n'a pas répondu.
+async fn access_since(state: &AppState, s: &Session, since: std::time::Instant) -> Result<Option<AccessLevel>, ()> {
+    let _one = DISCORD_CHECKS.lock(s.user_id).await;
+    let key = (s.user_id, s.guild_id);
+    if let Some((_, access)) = RECHECKED.lock().unwrap_or_else(|p| p.into_inner()).get(&key).filter(|(at, _)| *at >= since) {
+        return Ok(*access);
+    }
+    let started = std::time::Instant::now();
+    let server = crate::database::server::get_server_by_id(s.guild_id).await.map_err(|_| ())?;
+    let member = state.discord.member(s.guild_id, s.user_id).await.map_err(|_| ())?;
+    let access = member.map(|m| crate::activity::admin_import::member_level(s.guild_id, s.user_id, &m, server.as_ref()));
+    let mut map = RECHECKED.lock().unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, (at, _)| started.duration_since(*at) < Duration::from_secs(60));
+    map.insert(key, (started, access));
+    Ok(access)
+}
+
 async fn ws_session(state: AppState, mut socket: WebSocket) {
     let auth = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let session = match auth {
@@ -1488,6 +1818,11 @@ async fn ws_session(state: AppState, mut socket: WebSocket) {
     if socket.send(Message::Text(json!({"type": "hello", "server_time": now_secs()}).to_string().into())).await.is_err() {
         return;
     }
+    // Plus de connexions que d'onglets raisonnables : refusée (audit n°5, A6).
+    let Some(_place) = SocketPlace::take(session.user_id) else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
     let mut events = state.hub.subscribe();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.tick().await;
@@ -1501,8 +1836,13 @@ async fn ws_session(state: AppState, mut socket: WebSocket) {
                 presence.beat();
                 // Dernier quart de la session : prolongée tant que le joueur est là et y a droit.
                 if session.expires_at.saturating_duration_since(std::time::Instant::now()) < state.sessions.ttl() / 4 {
-                    if let Some(s) = extend_session(&state, &token, &session).await {
-                        session = s;
+                    let _one = DISCORD_CHECKS.lock(session.user_id).await;
+                    // Déjà prolongée par une autre connexion du joueur ?
+                    match state.sessions.get(&token) {
+                        Some(s) if s.expires_at.saturating_duration_since(std::time::Instant::now()) >= state.sessions.ttl() / 4 => session = s,
+                        _ => if let Some(s) = extend_session(&state, &token, &session).await {
+                            session = s;
+                        }
                     }
                 }
                 if session.expires_at <= std::time::Instant::now() { break; }
@@ -1800,6 +2140,112 @@ mod tests {
         assert_eq!(b["error"], "activity__route_not_found");
     }
 
+    fn post_token_from(body: &str, source: &str) -> Request<Body> {
+        Request::post("/api/auth/token").header("content-type", "application/json").header("x-forwarded-for", source).body(Body::from(body.to_owned())).unwrap()
+    }
+
+    /// Audit n°3, A4 : des codes bidons envoyés d'un seul poste, sur des instances inventées, ne
+    /// bloquent plus les connexions des autres ; ni celles d'une instance où un joueur est déjà connecté.
+    #[tokio::test]
+    async fn junk_logins_from_one_source_do_not_lock_everyone_out() {
+        let fake = Arc::new(FakeDiscord { scope: "identify", instance_users: vec![42], guild: None, ..Default::default() });
+        let (app, state) = app_with(fake);
+        let legit = |instance: &str, source: &str| post_token_from(&format!(r#"{{"code":"good","instance_id":"{instance}"}}"#), source);
+        // Témoin : une connexion saine aboutit (refus `guild_only` du faux Discord, pas 429).
+        let (st, b, _) = call(app.clone(), legit("i-before", "203.0.113.9")).await;
+        assert_eq!((st, b["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__guild_only")));
+        state.known_instances.insert("i-open", Duration::from_secs(60));
+        let mut limited = 0;
+        for i in 0..200 {
+            let (st, _, _) = call(app.clone(), post_token_from(&format!(r#"{{"code":"junk","instance_id":"i-{i}"}}"#), "198.51.100.7, 10.0.0.1")).await;
+            limited += usize::from(st == StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert!(limited > 0, "the attacker is slowed down");
+        let (st, _, _) = call(app.clone(), legit("i-new", "10.0.0.1")).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "the same source stays limited");
+        let (st, b, _) = call(app.clone(), legit("i-after", "203.0.113.9")).await;
+        assert_eq!((st, b["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__guild_only")), "another source still logs in");
+        let (st, b, _) = call(app.clone(), legit("i-open", "10.0.0.1")).await;
+        assert_eq!((st, b["error"].as_str()), (StatusCode::FORBIDDEN, Some("activity__guild_only")), "an instance already open always gets in");
+    }
+
+    #[test]
+    fn known_instances_expire() {
+        let known = KnownInstances::default();
+        known.insert("a", Duration::from_secs(60));
+        known.insert("b", Duration::ZERO);
+        assert!(known.contains("a") && !known.contains("b") && !known.contains("c"));
+    }
+
+    /// Audit n°3, A7 : l'annonce d'un objet ne notifie personne, quel que soit le nom du personnage.
+    #[test]
+    fn item_announcements_mention_nobody() {
+        let msg = serde_json::to_value(quiet_message("@everyone a utilisé une potion <@&123>")).unwrap();
+        assert_eq!(msg["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(msg["content"], "@everyone a utilisé une potion <@&123>");
+    }
+
+    /// Audit n°3, M1 : un univers qui enchaîne des calculs de carte longs n'empêche pas ceux d'un
+    /// autre univers de passer (un calcul à la fois par univers, hors de l'exécuteur).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_universe_cannot_hold_every_map_worker() {
+        let (busy, other) = (mongodb::bson::oid::ObjectId::new(), mongodb::bson::oid::ObjectId::new());
+        let slow: Vec<_> = (0..8).map(|_| tokio::spawn(map_work(busy, || std::thread::sleep(Duration::from_millis(500))))).collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        map_work(other, || ()).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(400), "the other universe waited {:?}", t.elapsed());
+        // Témoin : les calculs du même univers passent l'un après l'autre.
+        let t = std::time::Instant::now();
+        map_work(busy, || ()).await.unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(1000), "queued behind its own universe");
+        for h in slow {
+            h.await.unwrap().unwrap();
+        }
+    }
+
+    /// Audit n°5, C1 : des premiers calculs de contours interminables n'occupent pas les places des
+    /// cartes déjà prêtes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_contours_do_not_hold_ready_maps() {
+        let slow: Vec<_> = (0..12)
+            .map(|_| tokio::spawn(work_in(contour_permits(), mongodb::bson::oid::ObjectId::new(), || std::thread::sleep(Duration::from_millis(500)))))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        map_work(mongodb::bson::oid::ObjectId::new(), || ()).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(400), "a ready map waited {:?}", t.elapsed());
+        for h in slow {
+            h.await.unwrap().unwrap();
+        }
+    }
+
+    /// Audit n°6, C1n : une carte trop longue passe dans une autre file ; elle ne retarde ni les
+    /// premiers calculs des autres univers, ni deux fois les siens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_contours_move_to_their_own_queue() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (quick_tries, trapped) = (Arc::new(AtomicU32::new(0)), mongodb::bson::oid::ObjectId::new());
+        let tries = quick_tries.clone();
+        let long = move |budget: Duration| {
+            if budget < Duration::from_secs(5) {
+                tries.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            Some(())
+        };
+        let full = Duration::from_secs(5);
+        let first = tokio::spawn(quick_then_long(trapped, full, long.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let t = std::time::Instant::now();
+        assert_eq!(quick_then_long(mongodb::bson::oid::ObjectId::new(), full, |_| Some(1)).await.unwrap(), Some(1));
+        assert!(t.elapsed() < Duration::from_millis(400), "another first map waited {:?}", t.elapsed());
+        assert_eq!(first.await.unwrap().unwrap(), Some(()));
+        assert_eq!(quick_then_long(trapped, full, long).await.unwrap(), Some(()));
+        assert_eq!(quick_tries.load(Ordering::SeqCst), 1, "known as long: straight to its queue");
+    }
+
     // ---- routes de voyage et carte ----
 
     fn authed(method: &str, uri: &str, token: &str, body: Option<&str>) -> Request<Body> {
@@ -2095,6 +2541,20 @@ mod tests {
 
             let (_, fogged, _) = call(app.clone(), authed("GET", "/api/map", &player, None)).await;
             assert_eq!(names(&fogged), vec!["A", "B"], "here and the next place only");
+            // Audit n°3, A8 : sous brouillard, la liste des voyages et les propriétés ne dévoilent
+            // pas les lieux cachés.
+            let (_, spectator, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{d}"), &player, None)).await;
+            assert!(spectator["properties"].is_array(), "without a character: the spectator's whole map");
+            let character = crate::database::characters::Character { _id: ObjectId::new(), user_id: 1, universe_id, name: "Testeur".into(), stats: vec![], description: None, image: None };
+            let db = crate::database::db_client::get_db_client().await.database(crate::database::db_namespace::VERSEENGINE_DB_NAME);
+            db.collection::<crate::database::characters::Character>(crate::database::db_namespace::CHARACTERS_COLLECTION_NAME).insert_one(&character).await.unwrap();
+            let (st, list, _) = call(app.clone(), authed("GET", "/api/travel/places", &player, None)).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(names(&list), vec!["A", "B"], "only the places of the player's map");
+            let (st, props, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{d}"), &player, None)).await;
+            assert_eq!((st, props["error"].as_str()), (StatusCode::NOT_FOUND, Some("activity__place_not_found")), "a hidden place shows nothing");
+            let (st, _, _) = call(app.clone(), authed("GET", &format!("/api/property/place/{a}"), &player, None)).await;
+            assert_eq!(st, StatusCode::OK, "the place where the player is");
             assert_eq!(fogged["fog"]["discovered"], serde_json::json!([a.to_string()]));
             assert_eq!(fogged["fog"]["glimpsed"], serde_json::json!([b.to_string()]));
             assert!(fogged["background"].is_null());
@@ -2110,6 +2570,8 @@ mod tests {
             assert_eq!(st, StatusCode::OK);
             let (_, clear, _) = call(app.clone(), authed("GET", "/api/map", &player, None)).await;
             assert_eq!(names(&clear), vec!["A", "B", "C", "D"]);
+            let (_, list, _) = call(app.clone(), authed("GET", "/api/travel/places", &player, None)).await;
+            assert_eq!(names(&list), vec!["A", "B", "C", "D"], "without fog: every place (travel attempts)");
             assert!(clear["fog"].is_null());
 
             // Suppression de l'univers : créateur seulement, avec son nom exact.
@@ -2123,7 +2585,7 @@ mod tests {
             assert!(after["universe"].is_null(), "the activity falls back to the screen without universe");
 
             let db = crate::database::db_client::get_db_client().await.database(crate::database::db_namespace::VERSEENGINE_DB_NAME);
-            for name in ["places", "roads", "travels", "universe_maps"] {
+            for name in ["places", "roads", "travels", "universe_maps", crate::database::db_namespace::CHARACTERS_COLLECTION_NAME] {
                 db.collection::<mongodb::bson::Document>(name).delete_many(doc! {"universe_id": universe_id}).await.unwrap();
             }
             db.collection::<mongodb::bson::Document>("universes").delete_one(doc! {"_id": universe_id}).await.unwrap();

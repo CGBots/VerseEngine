@@ -116,17 +116,29 @@ async fn ban_player(State(state): State<AppState>, Authed(s): Authed, Path(user)
     let body = json_body(body)?;
     let user_id = parse_snowflake(&user)?;
     let (universe_id, _) = require(&state, &s, Need::View).await?;
-    // Un modérateur ou un administrateur ne se bannit pas depuis l'activité.
-    let server = crate::database::server::get_server_by_id(s.guild_id).await?;
-    if let Ok(Some(member)) = state.discord.member(s.guild_id, user_id).await {
-        if crate::activity::admin_import::member_level(s.guild_id, user_id, &member, server.as_ref()).can_use_admin_mode() {
-            return Err(ApiError::forbidden("ban__staff"));
-        }
-    }
+    // Un modérateur ou un administrateur ne se bannit pas depuis l'activité, quel que soit le
+    // serveur de l'univers où il l'est (A6).
+    let servers: Vec<crate::database::server::Server> = crate::database::universe::get_servers_from_universe(&universe_id).await?.try_collect().await?;
+    ensure_not_staff(state.discord.as_ref(), &servers, user_id).await?;
     let _guard = ActionGuard::acquire(&state, s.user_id)?;
     let http = bot_http(&state)?;
     let result = ban::ban(&http, s.guild_id, universe_id, user_id, s.user_id, &body.reason, body.duration_secs, s.locale).await.map_err(|e| service_error(&e))?;
     Ok(Json(serde_json::json!({ "result": result })))
+}
+
+/// Refuse si `user_id` est modérateur ou administrateur d'un des serveurs, ou si Discord ne
+/// répond pas pour l'un d'eux (dans le doute, pas de bannissement).
+async fn ensure_not_staff(discord: &dyn crate::activity::discord_api::DiscordGateway, servers: &[crate::database::server::Server], user_id: u64) -> ApiResult<()> {
+    for server in servers {
+        match discord.member(server.server_id, user_id).await {
+            Ok(Some(member)) if crate::activity::admin_import::member_level(server.server_id, user_id, &member, Some(server)).can_use_admin_mode() => {
+                return Err(ApiError::forbidden("ban__staff"));
+            }
+            Ok(_) => {}
+            Err(_) => return Err(ApiError::upstream()),
+        }
+    }
+    Ok(())
 }
 
 async fn unban_player(State(state): State<AppState>, Authed(s): Authed, Path(user): Path<String>) -> ApiResult<Json<serde_json::Value>> {
@@ -146,4 +158,47 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/character_requests", get(list))
         .route("/admin/character_requests/{id}/accept", post(accept))
         .route("/admin/character_requests/{id}/refuse", post(refuse))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::discord_api::*;
+    use crate::database::server::Server;
+
+    /// Serveur 1 : le joueur y est simple membre ; serveur 2 : il y est propriétaire ; serveur 3 :
+    /// Discord ne répond pas.
+    struct Fake;
+
+    impl DiscordGateway for Fake {
+        fn exchange_code<'a>(&'a self, _c: &'a str) -> BoxFuture<'a, Result<TokenGrant, DiscordError>> { Box::pin(async { Err(DiscordError::Rejected) }) }
+        fn current_user<'a>(&'a self, _t: &'a str) -> BoxFuture<'a, Result<DiscordUser, DiscordError>> { Box::pin(async { Err(DiscordError::Rejected) }) }
+        fn activity_instance<'a>(&'a self, _i: &'a str) -> BoxFuture<'a, Result<ActivityInstance, DiscordError>> { Box::pin(async { Err(DiscordError::Rejected) }) }
+        fn member<'a>(&'a self, g: u64, u: u64) -> BoxFuture<'a, Result<Option<MemberInfo>, DiscordError>> {
+            Box::pin(async move {
+                match g {
+                    1 => Ok(Some(MemberInfo { roles: vec![], guild_owner_id: 999, guild_roles: vec![] })),
+                    2 => Ok(Some(MemberInfo { roles: vec![], guild_owner_id: u, guild_roles: vec![] })),
+                    _ => Err(DiscordError::Rejected),
+                }
+            })
+        }
+        fn bot_guilds<'a>(&'a self, _l: usize) -> BoxFuture<'a, Result<Vec<GuildSummary>, DiscordError>> { Box::pin(async { Ok(vec![]) }) }
+        fn guild_counts<'a>(&'a self, _g: u64) -> BoxFuture<'a, Result<GuildCounts, DiscordError>> { Box::pin(async { Ok(GuildCounts { channels: 0, roles: 0 }) }) }
+    }
+
+    fn servers(ids: &[u64]) -> Vec<Server> {
+        ids.iter().map(|&g| Server::default().server_id(g).clone()).collect()
+    }
+
+    /// L'admin d'un autre serveur de l'univers est protégé (A6), et un silence de Discord refuse.
+    #[test]
+    fn staff_of_any_server_of_the_universe_is_not_banned() {
+        crate::test_support::block_on(async {
+            assert!(ensure_not_staff(&Fake, &servers(&[1]), 42).await.is_ok(), "a plain member may be banned");
+            let staff = ensure_not_staff(&Fake, &servers(&[1, 2]), 42).await.unwrap_err();
+            assert_eq!(staff.key, "ban__staff");
+            assert!(ensure_not_staff(&Fake, &servers(&[1, 3]), 42).await.is_err(), "no answer from Discord: refused");
+        });
+    }
 }

@@ -185,7 +185,23 @@ pub async fn opening(universe_id: Option<ObjectId>, now: u64) -> mongodb::error:
     if let Some(u) = universe_id {
         filter.insert("universe_id", u);
     }
-    collection().await.find(filter).await?.try_collect().await
+    readable(filter).await
+}
+
+/// Vols qui correspondent à `filter`, tous univers confondus : un document illisible est signalé
+/// et sauté, il ne bloque pas les vols des autres univers (audit n°3, U6).
+async fn readable(filter: Document) -> mongodb::error::Result<Vec<Theft>> {
+    let docs: Vec<Document> = collection().await.clone_with_type::<Document>().find(filter).await?.try_collect().await?;
+    Ok(docs
+        .into_iter()
+        .filter_map(|d| match mongodb::bson::from_document::<Theft>(d.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!(id = ?d.get("_id"), error = %e, "theft: vol illisible ignoré");
+                None
+            }
+        })
+        .collect())
 }
 
 /// Vols arrivés au bout de leur phase `open`.
@@ -194,7 +210,7 @@ pub async fn overdue(universe_id: Option<ObjectId>, now: u64) -> mongodb::error:
     if let Some(u) = universe_id {
         filter.insert("universe_id", u);
     }
-    collection().await.find(filter).await?.try_collect().await
+    readable(filter).await
 }
 
 /// Applique `update` si le vol correspond encore à `filter` ; renvoie le document modifié.

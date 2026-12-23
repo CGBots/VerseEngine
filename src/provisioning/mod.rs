@@ -214,6 +214,8 @@ impl Provisioner {
     pub async fn with_job(http: Arc<Http>, kind: &str, universe_id: Option<ObjectId>, total: u32) -> mongodb::error::Result<Self> {
         let mut p = Self::new(http);
         let id = ObjectId::new();
+        // Avant l'écriture en base : une tâche vivante n'est jamais prise pour une interrompue.
+        started_here().insert(id);
         jobs().await
             .insert_one(Job { _id: id, kind: kind.into(), universe_id, status: JobStatus::Running, created: vec![], updated_at: now_secs() })
             .await?;
@@ -326,6 +328,15 @@ impl Provisioner {
         Ok(channel)
     }
 
+    /// Clôt la tâche dans la transaction qui la termine : à partir de là, un arrêt du bot ne défait
+    /// plus ce qui a été créé (les suppressions et renommages qui suivent ne s'annulent pas).
+    pub async fn finish_with_session(&self, session: &mut mongodb::ClientSession) -> mongodb::error::Result<()> {
+        if let Some(id) = self.job_id {
+            jobs().await.update_one(doc! {"_id": id}, doc! {"$set": {"status": "Done", "created": [], "updated_at": now_secs() as i64}}).session(session).await?;
+        }
+        Ok(())
+    }
+
     /// La tâche a réussi : le journal n'est plus nécessaire.
     pub async fn finish(&mut self) {
         self.progress.send_modify(|p| {
@@ -435,10 +446,17 @@ fn now_secs() -> u64 {
     chrono::Utc::now().timestamp() as u64
 }
 
-/// Défait les tâches interrompues par un arrêt du bot (statut `Running`). À appeler au démarrage,
-/// avant d'accepter de nouvelles tâches.
+/// Tâches commencées par ce processus.
+fn started_here() -> std::sync::MutexGuard<'static, std::collections::HashSet<ObjectId>> {
+    static IDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<ObjectId>>> = std::sync::LazyLock::new(Default::default);
+    IDS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Défait les tâches interrompues par un arrêt du bot (statut `Running`). Celles que ce processus a
+/// commencées sont vivantes : on n'y touche pas.
 pub async fn rollback_interrupted_jobs(http: &Http) -> mongodb::error::Result<usize> {
-    rollback_interrupted_jobs_where(http, doc! {}).await
+    let alive: Vec<ObjectId> = started_here().iter().copied().collect();
+    rollback_interrupted_jobs_where(http, doc! {"_id": {"$nin": alive}}).await
 }
 
 /// Comme [`rollback_interrupted_jobs`], limité aux tâches qui vérifient `filter` (tests).

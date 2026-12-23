@@ -61,6 +61,16 @@ impl Character {
         }
     }
 
+    /// Change une fiche relue **dans la transaction** : un changement simultané entre en conflit au
+    /// lieu d'être effacé (audit n°5, E11). `Ok(false)` : le personnage n'existe plus.
+    pub async fn change_with_session(session: &mut mongodb::ClientSession, character_id: ObjectId, change: impl FnOnce(&mut Character)) -> mongodb::error::Result<bool> {
+        let coll = get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Character>(CHARACTERS_COLLECTION_NAME);
+        let Some(mut character) = coll.find_one(doc! {"_id": character_id}).session(&mut *session).await? else { return Ok(false) };
+        change(&mut character);
+        character.update_with_session(session).await?;
+        Ok(true)
+    }
+
     pub async fn upsert(self) -> mongodb::error::Result<mongodb::results::UpdateResult> {
         self.upsert_with_optional_session(None).await
     }

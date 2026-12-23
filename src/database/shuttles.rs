@@ -163,6 +163,11 @@ async fn rides() -> Collection<ShuttleRide> {
     get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<ShuttleRide>(SHUTTLE_RIDES_COLLECTION_NAME)
 }
 
+#[cfg(test)]
+pub async fn rides_for_tests() -> Collection<ShuttleRide> {
+    rides().await
+}
+
 fn by_id(universe_id: ObjectId, id: ObjectId) -> Document {
     doc! {"_id": id, "universe_id": universe_id}
 }
@@ -218,9 +223,14 @@ pub async fn lines_of_universe(universe_id: ObjectId) -> mongodb::error::Result<
     Ok(out)
 }
 
-/// Toutes les lignes (démarrage du minuteur).
-pub async fn all_lines() -> mongodb::error::Result<Vec<ShuttleLine>> {
-    lines().await.find(doc! {}).await?.try_collect().await
+/// Univers qui ont des lignes ou des passagers.
+pub async fn universes() -> mongodb::error::Result<Vec<ObjectId>> {
+    let mut all = lines().await.distinct("universe_id", doc! {}).await?;
+    all.extend(rides().await.distinct("universe_id", doc! {}).await?);
+    let mut all: Vec<ObjectId> = all.iter().filter_map(|b| b.as_object_id()).collect();
+    all.sort();
+    all.dedup();
+    Ok(all)
 }
 
 pub async fn count_lines(universe_id: ObjectId) -> mongodb::error::Result<u64> {
@@ -257,8 +267,9 @@ pub async fn rides_of_universe(universe_id: ObjectId) -> mongodb::error::Result<
     rides().await.find(doc! {"universe_id": universe_id}).await?.try_collect().await
 }
 
-pub async fn all_rides() -> mongodb::error::Result<Vec<ShuttleRide>> {
-    rides().await.find(doc! {}).await?.try_collect().await
+/// Un membre quitte le groupe à bord ; les autres restent.
+pub async fn remove_rider(universe_id: ObjectId, id: ObjectId, user_id: u64) -> mongodb::error::Result<()> {
+    rides().await.update_one(by_id(universe_id, id), doc! {"$pull": {"members": user_id.to_string()}}).await.map(|_| ())
 }
 
 /// Groupe retiré de toute navette (téléportation, groupe disparu). Renvoie le nombre retiré.

@@ -114,12 +114,20 @@ pub async fn erase_again(universe_id: ObjectId, user_id: u64) -> Result<(), Erro
     for name in player_collections() {
         db.collection::<Document>(name).delete_many(mine.clone()).await?;
     }
+    // Craft et fouille en cours au moment de la sauvegarde.
+    for name in [CRAFTS_COLLECTION_NAME, LOOTS_COLLECTION_NAME] {
+        db.collection::<Document>(name).delete_many(mine.clone()).await?;
+    }
     db.collection::<Document>(TRADES_COLLECTION_NAME).delete_many(doc! {"universe_id": universe_id, "participants": user_id.to_string(), "active": false}).await?;
     Ok(())
 }
 
 /// Tout ou rien. Le groupe n'est touché que s'il est arrêté : s'il vient de partir, rien n'est fait.
 async fn erase(c: &Character) -> Result<(), Error> {
+    crate::database::db_client::retrying(|| erase_once(c)).await
+}
+
+async fn erase_once(c: &Character) -> Result<(), Error> {
     let client = get_db_client().await;
     let db = client.database(VERSEENGINE_DB_NAME);
     let coll = |name: &str| db.collection::<Document>(name);

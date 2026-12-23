@@ -19,13 +19,17 @@ use crate::database::shuttles::{self, ShuttleLine, ShuttleRide};
 use crate::database::travel::{SpaceType, TravelGroup};
 use crate::shuttle::logic::{self, Clock, EventKind, Position, RunEvent, Timetable};
 use crate::translation::get_by_locale;
+use crate::utility::keyed::Locks;
 
 /// Minuteur des navettes.
 pub static TIMER: Lazy<crate::utility::timer::Timer> = Lazy::new(|| crate::utility::timer::Timer::new("shuttle"));
 /// Dernier instant traité (secondes UNIX) : le réveil suivant traite `]curseur, maintenant]`.
 static CURSOR: Lazy<Mutex<Option<i64>>> = Lazy::new(|| Mutex::new(None));
-/// Sérialise les changements de passagers (montée, descente, évènements, suppression de ligne).
-pub static RIDES_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+/// Sérialise, dans chaque univers, les changements de passagers (montée, descente, évènements,
+/// suppression de ligne).
+pub static RIDES: Locks<ObjectId> = Locks::new();
+/// Univers traités en même temps à chaque réveil.
+const PARALLEL_UNIVERSES: usize = 8;
 
 /// Au plus tant de secondes entre deux réveils (prise en compte d'un changement de l'horloge de
 /// l'univers, d'une route supprimée…).
@@ -395,49 +399,71 @@ async fn enter(si: usize, ev: &RunEvent, line: &ShuttleLine, tt: &Timetable, dat
 
 /// Traite `]after, upto]` pour toutes les lignes. Renvoie l'instant du prochain évènement.
 async fn tick(after: i64, upto: i64) -> Result<Option<i64>, crate::discord::poise_structs::Error> {
-    let _rides = RIDES_LOCK.lock().await;
-    let lines = shuttles::all_lines().await?;
-    let rides = shuttles::all_rides().await?;
-    let mut universes: Vec<ObjectId> = lines.iter().map(|l| l.universe_id).chain(rides.iter().map(|r| r.universe_id)).collect();
-    universes.sort();
-    universes.dedup();
+    use futures::StreamExt;
+    let universes = shuttles::universes().await?;
+    Ok(futures::stream::iter(universes)
+        .map(|universe_id| async move {
+            tick_universe(universe_id, after, upto).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
+                Some(upto + 30)
+            })
+        })
+        .buffer_unordered(PARALLEL_UNIVERSES)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .min())
+}
+
+async fn tick_universe(universe_id: ObjectId, after: i64, upto: i64) -> Result<Option<i64>, crate::discord::poise_structs::Error> {
+    let _rides = RIDES.lock(universe_id).await;
+    let lines = shuttles::lines_of_universe(universe_id).await?;
+    let rides = shuttles::rides_of_universe(universe_id).await?;
+    // Temps de l'univers à l'arrêt : les navettes aussi.
+    let Some(data) = universe_data(universe_id).await? else { return Ok(None) };
     let mut effects = Effects::default();
     let mut places = Places::default();
     let mut next: Option<i64> = None;
-    for universe_id in universes {
-        let data = match universe_data(universe_id).await {
-            Ok(Some(d)) => d,
-            // Temps de l'univers à l'arrêt : les navettes aussi.
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible");
-                continue;
-            }
-        };
-        let mut served: HashSet<ObjectId> = HashSet::new();
-        for line in lines.iter().filter(|l| l.universe_id == universe_id && l.enabled) {
-            let Ok(tt) = logic::timetable(line, &data.edges) else { continue };
-            served.insert(line.id);
-            let riders: Vec<ShuttleRide> = rides.iter().filter(|r| r.line_id == line.id).cloned().collect();
-            let extra: Vec<i64> = riders.iter().map(|r| r.run_start).collect();
-            for ev in logic::events_between(&data.clock, &line.departures, &tt, &extra, after, upto) {
-                if let Err(e) = handle(&ev, line, &tt, &data, &riders, upto, &mut places, &mut effects).await {
-                    tracing::warn!(error = %e, line = %line.id, "navettes : évènement non appliqué");
-                }
-            }
-            if let Some(t) = logic::next_event_after(&data.clock, &line.departures, &tt, &extra, upto) {
-                next = Some(next.map_or(t, |n: i64| n.min(t)));
+    let mut served: HashSet<ObjectId> = HashSet::new();
+    for line in lines.iter().filter(|l| l.enabled) {
+        let Ok(tt) = logic::timetable(line, &data.edges) else { continue };
+        served.insert(line.id);
+        let riders: Vec<ShuttleRide> = rides.iter().filter(|r| r.line_id == line.id).cloned().collect();
+        let extra: Vec<i64> = riders.iter().map(|r| r.run_start).collect();
+        for ev in logic::events_between(&data.clock, &line.departures, &tt, &extra, after, upto) {
+            if let Err(e) = handle(&ev, line, &tt, &data, &riders, upto, &mut places, &mut effects).await {
+                tracing::warn!(error = %e, line = %line.id, "navettes : évènement non appliqué");
             }
         }
-        // Passagers d'une ligne supprimée, désactivée ou coupée (route supprimée) : ils descendent.
-        for ride in rides.iter().filter(|r| r.universe_id == universe_id && !served.contains(&r.line_id)) {
-            if let Err(e) = evict(ride, upto, "line_unavailable", &mut effects).await {
-                tracing::warn!(error = %e, "navettes : passager non déposé");
-            }
+        if let Some(t) = logic::next_event_after(&data.clock, &line.departures, &tt, &extra, upto) {
+            next = Some(next.map_or(t, |n: i64| n.min(t)));
+        }
+        // Un univers plein de longues lignes laisse passer le reste du bot entre deux.
+        tokio::task::yield_now().await;
+    }
+    // Passagers d'une ligne supprimée, désactivée ou coupée (route supprimée) : ils descendent.
+    for ride in rides.iter().filter(|r| !served.contains(&r.line_id)) {
+        if let Err(e) = evict(ride, upto, "line_unavailable", &mut effects).await {
+            tracing::warn!(error = %e, "navettes : passager non déposé");
         }
     }
     effects.apply();
     Ok(next)
+}
+
+/// Le joueur, banni, descend de sa navette : seul, il est déposé là où elle est ; dans un groupe,
+/// les autres continuent sans lui (son groupe se sépare ensuite, voir `characters::ban`).
+pub(crate) async fn put_off(universe_id: ObjectId, user_id: u64) -> mongodb::error::Result<()> {
+    let _rides = RIDES.lock(universe_id).await;
+    let Some(ride) = shuttles::ride_of_user(universe_id, user_id).await? else { return Ok(()) };
+    if ride.members.len() > 1 {
+        return shuttles::remove_rider(universe_id, ride.id, user_id).await;
+    }
+    let mut effects = Effects::default();
+    evict(&ride, now(), "banned", &mut effects).await?;
+    effects.apply();
+    Ok(())
 }
 
 async fn process() -> Option<u64> {
@@ -456,46 +482,114 @@ async fn process() -> Option<u64> {
 }
 
 /// Démarrage (et reconnexion) du bot : replace chaque groupe à bord, puis arme le minuteur.
-pub async fn setup() {
+pub async fn setup() -> bool {
     TIMER.stop();
     let _exclusive = TIMER.exclusive().await;
     let now = now();
-    let (lines, synced) = match resync(now).await {
-        Ok(counts) => counts,
-        Err(e) => {
-            eprintln!("Shuttle setup failed: {e:?}");
-            (0, 0)
-        }
-    };
+    let counts = resync(now).await.inspect_err(|e| eprintln!("Shuttle setup failed: {e:?}")).ok();
+    let (lines, synced) = counts.unwrap_or_default();
     *CURSOR.lock().await = Some(now);
     TIMER.restart(Some(0), job());
     println!("Shuttle system initialized: {lines} lines, {synced} groups aboard");
+    counts.is_some()
 }
 
 async fn resync(now: i64) -> Result<(usize, usize), crate::discord::poise_structs::Error> {
-    let _rides = RIDES_LOCK.lock().await;
-    let lines = shuttles::all_lines().await?;
-    let rides = shuttles::all_rides().await?;
-    let mut effects = Effects::default();
-    let mut places = Places::default();
-    let mut data_by_universe: HashMap<ObjectId, Option<UniverseData>> = HashMap::new();
-    let mut aboard = 0;
-    for ride in &rides {
-        if !data_by_universe.contains_key(&ride.universe_id) {
-            data_by_universe.insert(ride.universe_id, universe_data(ride.universe_id).await?);
-        }
-        let Some(data) = data_by_universe.get(&ride.universe_id).and_then(Option::as_ref) else { continue };
-        let line = lines.iter().find(|l| l.id == ride.line_id && l.enabled);
-        let tt = line.and_then(|l| logic::timetable(l, &data.edges).ok());
-        match (line, tt) {
-            (Some(line), Some(tt)) => {
-                if sync_ride(ride, line, &tt, &data.clock, now, &mut places, &mut effects).await? {
-                    aboard += 1;
-                }
-            }
-            _ => evict(ride, now, "line_unavailable", &mut effects).await?,
+    let (mut lines, mut aboard) = (0, 0);
+    for universe_id in shuttles::universes().await? {
+        match resync_universe(universe_id, now).await {
+            Ok((l, a)) => (lines, aboard) = (lines + l, aboard + a),
+            Err(e) => tracing::warn!(error = %e, universe = %universe_id, "navettes : univers illisible"),
         }
     }
-    effects.apply();
+    Ok((lines, aboard))
+}
+
+async fn resync_universe(universe_id: ObjectId, now: i64) -> Result<(usize, usize), crate::discord::poise_structs::Error> {
+    let _rides = RIDES.lock(universe_id).await;
+    let lines = shuttles::lines_of_universe(universe_id).await?;
+    let rides = shuttles::rides_of_universe(universe_id).await?;
+    let mut aboard = 0;
+    if !rides.is_empty() {
+        if let Some(data) = universe_data(universe_id).await? {
+            let mut effects = Effects::default();
+            let mut places = Places::default();
+            for ride in &rides {
+                let line = lines.iter().find(|l| l.id == ride.line_id && l.enabled);
+                let tt = line.and_then(|l| logic::timetable(l, &data.edges).ok());
+                match (line, tt) {
+                    (Some(line), Some(tt)) => {
+                        if sync_ride(ride, line, &tt, &data.clock, now, &mut places, &mut effects).await? {
+                            aboard += 1;
+                        }
+                    }
+                    _ => evict(ride, now, "line_unavailable", &mut effects).await?,
+                }
+            }
+            effects.apply();
+        }
+    }
     Ok((lines.len(), aboard))
+}
+
+#[cfg(test)]
+mod audit5 {
+    use super::*;
+    use crate::database::characters::Character;
+    use crate::database::db_client::get_db_client;
+    use crate::database::db_namespace::*;
+    use crate::database::universe::Universe;
+    use crate::shuttle::service::{board, create_line, edges_of, roads_of, LineInput};
+    use crate::test_support::{block_on, random_id};
+    use mongodb::bson::{doc, Document};
+
+    /// Audit n°5, D7 : un joueur banni descend ; dans un groupe, les autres restent à bord. Au
+    /// terminus, tout le monde descend.
+    #[test]
+    #[ignore = "needs MongoDB"]
+    fn a_banned_rider_is_put_off() {
+        block_on(async {
+            shuttles::ensure_indexes().await;
+            let db = get_db_client().await.database(VERSEENGINE_DB_NAME);
+            let universe_id = ObjectId::new();
+            let origin_ms = ((now() as u64 - (7 * 3600 + 58 * 60)) * 1000) as u128;
+            Universe { weather_climate: None, year_days: None, universe_id, name: "Terminus".into(), creator_id: 1, global_time_modifier: 100, time_origin_timestamp: origin_ms,
+                creation_timestamp: 0, fog_enabled: false, theft_delay_secs: 0, theft_ping_victim: false, currency_item_id: None, travel_attempt_cooldown_secs: 0 }
+                .insert_universe()
+                .await
+                .unwrap();
+            let (a, b, road, alice) = (random_id(), random_id(), random_id(), random_id());
+            for (id, name) in [(a, "A"), (b, "B")] {
+                Place { _id: ObjectId::new(), universe_id, server_id: 1, category_id: id, role: random_id(), name: name.into(), modifiers: vec![], central_channel_id: None, wiki: Default::default() }.insert().await.unwrap();
+            }
+            crate::travel::service::tests_support_road(universe_id, road, a, b, false).insert().await.unwrap();
+            let c = Character { _id: ObjectId::new(), user_id: alice, universe_id, name: "Alice".into(), stats: vec![], description: None, image: None };
+            db.collection::<Character>(CHARACTERS_COLLECTION_NAME).insert_one(&c).await.unwrap();
+            let group = TravelGroup { _id: ObjectId::new(), universe_id, actual_space_id: a, members: vec![alice], ..Default::default() };
+            group.clone().insert().await.unwrap();
+            let input = LineInput { name: "Bac".into(), kind: crate::database::shuttles::ShuttleKind::Sea, mode: crate::database::shuttles::LineMode::RoundTrip, stops: vec![a, b], departures: vec![480], dwell_minutes: 5, speed_kmh: 30.0, capacity: 4, fare: 0, avoid_secret: false, enabled: true };
+            let line = create_line(universe_id, 1, input).await.unwrap();
+            board(universe_id, alice, line.id, None).await.unwrap();
+
+            put_off(universe_id, alice).await.unwrap();
+            assert!(shuttles::ride_of_user(universe_id, alice).await.unwrap().is_none());
+            board(universe_id, alice, line.id, None).await.unwrap();
+            let ride = shuttles::ride_of_user(universe_id, alice).await.unwrap().unwrap();
+            shuttles::rides_for_tests().await.update_one(doc! {"_id": ride.id}, doc! {"$push": {"members": "42"}}).await.unwrap();
+            put_off(universe_id, 42).await.unwrap();
+            assert_eq!(shuttles::ride_of_user(universe_id, alice).await.unwrap().unwrap().members, vec![alice]);
+
+            let ride = shuttles::ride_of_user(universe_id, alice).await.unwrap().unwrap();
+            let tt = logic::timetable(&line, &edges_of(&roads_of(universe_id).await.unwrap())).unwrap();
+            terminus(&ride, &line, &tt, &mut Places::default(), &mut Effects::default()).await.unwrap();
+            assert!(shuttles::ride_of_user(universe_id, alice).await.unwrap().is_none(), "off the shuttle");
+            let g = get_group(universe_id, group._id).await.unwrap().unwrap();
+            assert_eq!((g.actual_space_type, g.actual_space_id), (SpaceType::Place, tt.stops[tt.last()].place), "in the terminus");
+
+            for name in [CHARACTERS_COLLECTION_NAME, TRAVELS_COLLECTION_NAME, PLACES_COLLECTION_NAME, ROADS_COLLECTION_NAME, SHUTTLE_LINES_COLLECTION_NAME, SHUTTLE_RIDES_COLLECTION_NAME, AUDIT_LOG_COLLECTION_NAME, KNOWN_ROADS_COLLECTION_NAME] {
+                db.collection::<Document>(name).delete_many(doc! {"universe_id": universe_id}).await.unwrap();
+            }
+            db.collection::<Document>(UNIVERSES_COLLECTION_NAME).delete_one(doc! {"_id": universe_id}).await.unwrap();
+        });
+    }
 }

@@ -29,7 +29,7 @@ use crate::trade::service::{commit, ensure_not_trading, now_secs, place_of, TRAN
 pub async fn currency_of(universe_id: ObjectId) -> Result<Option<Item>, Error> {
     let universe = get_universe_by_id(universe_id).await?.ok_or("shop__universe_not_found")?;
     match universe.currency_item_id {
-        Some(id) => Ok(get_item_by_id(id).await?.filter(|i| i.universe_id == universe_id)),
+        Some(id) => Ok(get_item_by_id(universe_id, id).await?.filter(|i| i.universe_id == universe_id)),
         None => Ok(None),
     }
 }
@@ -46,7 +46,7 @@ pub enum CurrencyChoice {
 pub async fn set_currency(ctx: &impl CacheHttp, universe_id: ObjectId, by: u64, choice: CurrencyChoice, locale: &str) -> Result<Item, Error> {
     let before = currency_of(universe_id).await?;
     let item = match choice {
-        CurrencyChoice::Existing(id) => get_item_by_id(id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?,
+        CurrencyChoice::Existing(id) => get_item_by_id(universe_id, id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?,
         CurrencyChoice::Named(name) => {
             let name = name.trim().to_string();
             match get_item_by_name(universe_id, &name).await? {
@@ -61,6 +61,8 @@ pub async fn set_currency(ctx: &impl CacheHttp, universe_id: ObjectId, by: u64, 
     if !crate::database::universe::set_currency(universe_id, item._id).await? {
         return Err("shop__universe_not_found".into());
     }
+    // La monnaie ne se vend pas : retirée des rayons où elle était un objet ordinaire.
+    admin_shops::remove_item_everywhere(universe_id, item._id).await?;
     Audit::new(universe_id, "shop.currency")
         .by(by)
         .named_item(Some(item._id), item.item_name.clone(), 0, None)
@@ -83,10 +85,12 @@ pub async fn set_value(universe_id: ObjectId, by: u64, item_id: ObjectId, value:
     if value > MAX_ITEM_VALUE {
         return Err("item_value__invalid".into());
     }
-    let mut item = get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?;
+    let mut item = get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?;
     let before = item.value;
     item.value = value;
-    item.clone().replace().await?;
+    if !Item::set_fields(universe_id, item._id, mongodb::bson::Document::new(), mongodb::bson::doc! {"value": value as i64}).await? {
+        return Err("shop__item_not_found".into());
+    }
     Audit::new(universe_id, "item.value").by(by).named_item(Some(item._id), item.item_name.clone(), 0, None).change("value", before as i64, value as i64).record();
     let no_currency = value > 0 && currency_of(universe_id).await?.is_none();
     Ok((item, no_currency))
@@ -169,7 +173,7 @@ pub async fn delete_shop(universe_id: ObjectId, by: u64, shop_id: ObjectId) -> R
 pub async fn set_entry(universe_id: ObjectId, by: u64, shop_id: ObjectId, entry: ShopEntry) -> Result<Vec<Arbitrage>, Error> {
     logic::check_entry(&entry)?;
     let shop = shop_of(universe_id, shop_id).await?;
-    let item = get_item_by_id(entry.item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?;
+    let item = get_item_by_id(universe_id, entry.item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__item_not_found")?;
     if currency_of(universe_id).await?.is_some_and(|c| c._id == item._id) {
         return Err("shop__currency_not_sellable".into());
     }
@@ -195,7 +199,7 @@ pub async fn remove_entry(universe_id: ObjectId, by: u64, shop_id: ObjectId, ite
     if !admin_shops::remove_entry(universe_id, shop_id, item_id).await? {
         return Err("shop__not_sold".into());
     }
-    let name = get_item_by_id(item_id).await?.map(|i| i.item_name).unwrap_or_default();
+    let name = get_item_by_id(universe_id, item_id).await?.map(|i| i.item_name).unwrap_or_default();
     Audit::new(universe_id, "shop.entry").by(by).at_place(shop.category_id).target("shop", shop_id.to_hex(), shop.name).named_item(Some(item_id), name, 0, Some(Dir::Out)).record();
     Ok(())
 }
@@ -251,6 +255,10 @@ pub async fn deal(universe_id: ObjectId, user_id: u64, shop_id: ObjectId, item_i
     let shop = shop_of(universe_id, shop_id).await?;
     let character = get_character_by_user_id(universe_id, user_id).await?.ok_or("shop__no_character")?;
     let currency = currency_of(universe_id).await?.ok_or("shop__no_currency")?;
+    // Un rayon enregistré avant que l'objet devienne la monnaie (audit n°5, E4).
+    if currency._id == item_id {
+        return Err("shop__currency_not_sellable".into());
+    }
 
     // Vérifications puis transaction sans qu'une autre action du joueur s'intercale.
     let _lock = crate::occupation::lock(universe_id, user_id).await;
@@ -259,7 +267,7 @@ pub async fn deal(universe_id: ObjectId, user_id: u64, shop_id: ObjectId, item_i
     }
     ensure_not_trading(universe_id, user_id).await?;
     let entry = shop.entry(item_id).ok_or("shop__not_sold")?.clone();
-    let item = get_item_by_id(item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__not_sold")?;
+    let item = get_item_by_id(universe_id, item_id).await?.filter(|i| i.universe_id == universe_id).ok_or("shop__not_sold")?;
     let unit_price = match side {
         Side::Buy => logic::buy_price(&entry, item.value),
         Side::Sell => logic::sell_price(&entry, item.value),
@@ -545,7 +553,10 @@ mod integration {
                 // La monnaie se change mais ne disparaît pas ; elle ne se supprime pas.
                 let renamed = set_currency(&http, u, 1, CurrencyChoice::Existing(w.bread), "fr").await.unwrap();
                 assert_eq!(renamed._id, w.bread);
-                assert_eq!(admin_shops::remove_entry(u, shop.id, w.bread).await.unwrap(), true);
+                // Devenu la monnaie, l'objet quitte les étals (audit n°5, E4) ; remis de force, il ne se vend pas.
+                assert!(admin_shops::get(u, shop.id).await.unwrap().unwrap().entry(w.bread).is_none());
+                admin_shops::set_entry(u, shop.id, &ShopEntry { item_id: w.bread, buy_price: Some(1), sell_price: Some(2), stock: None }).await.unwrap();
+                assert_eq!(super::deal(u, w.user, shop.id, w.bread, 1, None, Side::Sell).await.unwrap_err().to_string(), "shop__currency_not_sellable");
                 assert!(crate::audit::wait_for(u, "shop.buy").await.len() == 1);
                 assert!(crate::audit::wait_for(u, "shop.sell").await.len() == 1);
             }

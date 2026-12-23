@@ -104,12 +104,21 @@ pub async fn of_universe(universe_id: ObjectId) -> mongodb::error::Result<Vec<Pr
 }
 
 /// Toutes les propriétés possédées (balayage : propriétaire sans personnage).
-pub async fn owned(universe_id: Option<ObjectId>) -> mongodb::error::Result<Vec<Property>> {
-    let mut filter = doc! {"owner_id": {"$ne": null}};
-    if let Some(u) = universe_id {
-        filter.insert("universe_id", u);
+pub async fn owned(universe_id: ObjectId) -> mongodb::error::Result<Vec<Property>> {
+    properties().await.find(doc! {"universe_id": universe_id, "owner_id": {"$ne": null}}).await?.try_collect().await
+}
+
+/// Univers à balayer : effractions, présences et, si `with_owners`, propriétés possédées.
+pub async fn universes_to_sweep(with_owners: bool) -> mongodb::error::Result<Vec<ObjectId>> {
+    let mut all = intrusions().await.distinct("universe_id", doc! {}).await?;
+    all.extend(presence().await.distinct("universe_id", doc! {}).await?);
+    if with_owners {
+        all.extend(properties().await.distinct("universe_id", doc! {"owner_id": {"$ne": null}}).await?);
     }
-    properties().await.find(filter).await?.try_collect().await
+    let mut all: Vec<ObjectId> = all.iter().filter_map(|b| b.as_object_id()).collect();
+    all.sort();
+    all.dedup();
+    Ok(all)
 }
 
 pub async fn all() -> mongodb::error::Result<Vec<Property>> {
@@ -181,12 +190,8 @@ pub async fn presence_in(universe_id: ObjectId, property_id: ObjectId) -> mongod
     presence().await.find(doc! {"universe_id": universe_id, "property_id": property_id}).await?.try_collect().await
 }
 
-pub async fn all_presence(universe_id: Option<ObjectId>) -> mongodb::error::Result<Vec<Presence>> {
-    let filter = match universe_id {
-        Some(u) => doc! {"universe_id": u},
-        None => doc! {},
-    };
-    presence().await.find(filter).await?.try_collect().await
+pub async fn all_presence(universe_id: ObjectId) -> mongodb::error::Result<Vec<Presence>> {
+    presence().await.find(doc! {"universe_id": universe_id}).await?.try_collect().await
 }
 
 /// Place le joueur dans une propriété (remplace sa présence précédente).
@@ -295,12 +300,8 @@ pub async fn intrusions_on_properties(universe_id: ObjectId, ids: &[ObjectId]) -
 }
 
 /// Effractions (d'un univers ou de tous) : toutes, pour le balayage (fin du délai, intrus parti).
-pub async fn all_intrusions(universe_id: Option<ObjectId>) -> mongodb::error::Result<Vec<Intrusion>> {
-    let filter = match universe_id {
-        Some(u) => doc! {"universe_id": u},
-        None => doc! {},
-    };
-    intrusions().await.find(filter).await?.try_collect().await
+pub async fn all_intrusions(universe_id: ObjectId) -> mongodb::error::Result<Vec<Intrusion>> {
+    intrusions().await.find(doc! {"universe_id": universe_id}).await?.try_collect().await
 }
 
 pub async fn update_intrusion_if(filter: Document, update: Document) -> mongodb::error::Result<Option<Intrusion>> {

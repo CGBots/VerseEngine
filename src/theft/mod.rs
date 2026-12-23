@@ -95,9 +95,9 @@ fn target_args(target: &str) -> FluentArgs<'static> {
 }
 
 /// Lignes `- quantité × nom`.
-async fn lines_text(lines: &[(ObjectId, u64)], locale: &str) -> String {
+async fn lines_text(universe_id: ObjectId, lines: &[(ObjectId, u64)], locale: &str) -> String {
     let as_trade: Vec<_> = lines.iter().map(|(item_id, amount)| crate::database::trades::TradeLine { item_id: *item_id, amount: *amount }).collect();
-    match crate::trade::service::describe(&as_trade).await {
+    match crate::trade::service::describe(universe_id, &as_trade).await {
         Ok(views) if !views.is_empty() => views.iter().map(|v| format!("- {} × {}", v.amount, v.name)).collect::<Vec<_>>().join("\n"),
         Ok(_) => get_by_locale(locale, "theft__recap", Some("empty"), None),
         Err(_) => "?".into(),
@@ -237,10 +237,10 @@ async fn panel(theft: &Theft, me: u64, page: usize, locale: &str) -> (CreateEmbe
     let lines = cart(id, me);
     let page = components::clamp_page(page, loot.len());
     let (item_id, available) = loot[page];
-    let item = crate::database::items::get_item_by_id(item_id).await.ok().flatten();
+    let item = crate::database::items::get_item_by_id(theft.universe_id, item_id).await.ok().flatten();
     let name = item.as_ref().map(|i| i.item_name.clone()).unwrap_or_else(|| "?".into());
     let chosen = lines.iter().find(|(i, _)| *i == item_id).map(|(_, a)| *a).unwrap_or(0);
-    let selection = lines_text(&lines, locale).await;
+    let selection = lines_text(theft.universe_id, &lines, locale).await;
     let mut embed = create_carousel_embed(CarouselPage {
         title,
         description: format!("{intro}\n\n### {name}\n{}", label("open")),
@@ -449,7 +449,7 @@ async fn loot_click(click: &ComponentInteraction, action: LootAction, id: Object
                 Ok(()) => {
                     set_cart(id, me, vec![]);
                     let target = service::target_name(&theft).await;
-                    let taken = lines_text(&lines, locale).await;
+                    let taken = lines_text(universe_id, &lines, locale).await;
                     return Ok(Reply::Update(simple_embed(locale, "theft__done", Some(&target_args(&target)), Some(taken), GREEN), vec![]));
                 }
                 Err(e) if e.to_string() == "theft__items_missing" || e.to_string() == "theft__not_enough" => {

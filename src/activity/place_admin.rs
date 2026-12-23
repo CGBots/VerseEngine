@@ -28,7 +28,7 @@ use mongodb::bson::oid::ObjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::error::{ApiError, ApiResult};
-use crate::activity::http::{bot_http, json_body, now_secs, parse_snowflake, ActionGuard, AppState, Authed, MapQuery};
+use crate::activity::http::{bot_http, json_body, now_secs, parse_snowflake, ActionGuard, AppState, Authed};
 use crate::activity::permissions::AccessLevel;
 use crate::activity::session::Session;
 use crate::database::loot_tables::get_loot_table_by_channel_id;
@@ -501,8 +501,7 @@ async fn get_lore(Authed(s): Authed, Path(id): Path<String>) -> ApiResult<Json<L
     let universe_id = s.universe()?;
     // La carte telle que le joueur la reçoit (vue joueur, brouillard compris, même pour un admin).
     // Spectateur (sans personnage) : la carte dévoilée qu'il voit.
-    let query = if crate::activity::spectator::is_spectator(&s).await? { MapQuery::spectator_query() } else { MapQuery::default() };
-    let Json(map) = crate::activity::http::map(Authed(s.clone()), Query(query)).await?;
+    let map = crate::activity::http::player_map(&s).await?;
     // Inconnu ou caché : même réponse qu'un lieu inexistant (rien ne fuit).
     if !lore_visible(&map, &category_id.to_string()) {
         return Err(ApiError::not_found("activity__place_not_found"));

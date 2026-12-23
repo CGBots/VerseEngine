@@ -81,7 +81,7 @@ Une sauvegarde est **gardée** si au moins une règle la garde :
 | Horaire | c'est la **plus ancienne** sauvegarde de son heure UTC, et cette heure fait partie des **24 dernières heures** (l'heure en cours et les 23 précédentes). |
 | Quotidienne | c'est la plus ancienne sauvegarde de son jour UTC, et ce jour fait partie des **15 derniers jours** (aujourd'hui et les 14 précédents). |
 | Mensuelle | c'est la plus ancienne sauvegarde de son mois UTC, et ce mois fait partie des **12 derniers mois** (1 an : le mois en cours et les 11 précédents). |
-| Annotée | c'est une sauvegarde `before_import` / `after_import` (ou `before_map_edit` / `after_map_edit`, édition de la carte) de **moins de 30 jours**. |
+| Annotée | c'est une sauvegarde `before_import` / `after_import` (ou `before_map_edit` / `after_map_edit`, édition de la carte) de **moins de 30 jours**, parmi les 6 plus récentes de son univers et les 40 plus récentes en tout. |
 | Sécurité | c'est la **plus récente** des sauvegardes régulières (jamais supprimée, même si l'horloge a reculé). |
 | Sécurité | sa date est **dans le futur** (horloge déréglée) : on ne supprime pas ce qu'on ne comprend pas. |
 

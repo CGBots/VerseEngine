@@ -26,7 +26,7 @@
 
 use serde_json::Value;
 
-use crate::activity::map::azgaar::num;
+use crate::activity::map::azgaar::{coord, num};
 use crate::activity::map::delaunay::{triangulate, voronoi_neighbors};
 use crate::database::universe_maps::{BurgDetails, BurgStyle, MapStyle, PackCells, StyleRiver, PACK_LAKE, PACK_LAND, PACK_OCEAN, SURFACE_LAKE, SURFACE_OCEAN};
 
@@ -99,7 +99,7 @@ fn json(record: Option<&&str>) -> Value {
 
 fn point(v: &Value) -> Option<(f64, f64)> {
     let a = v.as_array()?;
-    Some((num(a.first())?, num(a.get(1))?))
+    Some((coord(a.first())?, coord(a.get(1))?))
 }
 
 /// Couleurs des biomes : JSON récent ou ancien texte ; à défaut, celles d'Azgaar.
@@ -136,59 +136,55 @@ pub fn biome_colors(record: Option<&&str>) -> Vec<String> {
 #[path = "relief.rs"]
 pub mod relief;
 
-/// Index spatial : points rangés par case carrée, pour trouver le plus proche.
-struct Buckets {
-    size: f64,
-    cols: usize,
-    rows: usize,
-    items: Vec<Vec<u32>>,
+/// Index spatial (arbre k-d) : le point le plus proche en temps logarithmique, quelle que soit la
+/// répartition des points. Un index en cases carrées réglé par l'espacement du fichier pouvait
+/// tourner sans fin (espacement minuscule, ou points entassés dans une case : audit n°3, A1 et M4).
+struct PointIndex {
+    /// Arbre implicite : le nœud d'une tranche est son milieu, coupé en x puis en y.
+    order: Vec<u32>,
 }
 
-impl Buckets {
-    fn new(points: &[(f64, f64)], size: f64, width: f64, height: f64) -> Self {
-        let size = size.max(1e-6);
-        let cols = ((width / size).ceil() as usize).clamp(1, 4096);
-        let rows = ((height / size).ceil() as usize).clamp(1, 4096);
-        let mut items = vec![vec![]; cols * rows];
-        for (i, &(x, y)) in points.iter().enumerate() {
-            let c = ((x / size).floor().max(0.0) as usize).min(cols - 1);
-            let r = ((y / size).floor().max(0.0) as usize).min(rows - 1);
-            items[r * cols + c].push(i as u32);
+impl PointIndex {
+    fn new(points: &[(f64, f64)]) -> Self {
+        fn build(ids: &mut [u32], points: &[(f64, f64)], depth: usize) {
+            if ids.len() <= 1 {
+                return;
+            }
+            let mid = ids.len() / 2;
+            let at = |i: u32| if depth.is_multiple_of(2) { points[i as usize].0 } else { points[i as usize].1 };
+            ids.select_nth_unstable_by(mid, |&a, &b| at(a).total_cmp(&at(b)).then(a.cmp(&b)));
+            let (left, right) = ids.split_at_mut(mid);
+            build(left, points, depth + 1);
+            build(&mut right[1..], points, depth + 1);
         }
-        Self { size, cols, rows, items }
+        let mut order: Vec<u32> = (0..points.len() as u32).collect();
+        build(&mut order, points, 0);
+        Self { order }
     }
 
     fn nearest(&self, points: &[(f64, f64)], x: f64, y: f64) -> Option<usize> {
-        let c0 = ((x / self.size).floor().max(0.0) as isize).min(self.cols as isize - 1);
-        let r0 = ((y / self.size).floor().max(0.0) as isize).min(self.rows as isize - 1);
-        let mut best: Option<(usize, f64)> = None;
-        for ring in 0..(self.cols.max(self.rows) as isize) {
-            // Au-delà de ce cercle, aucune case ne peut contenir plus proche.
-            if let Some((_, d)) = best {
-                let reach = (ring as f64 - 1.0).max(0.0) * self.size;
-                if reach * reach > d {
-                    break;
-                }
+        fn search(ids: &[u32], points: &[(f64, f64)], x: f64, y: f64, depth: usize, best: &mut Option<(f64, u32)>) {
+            if ids.is_empty() {
+                return;
             }
-            for r in (r0 - ring)..=(r0 + ring) {
-                for c in (c0 - ring)..=(c0 + ring) {
-                    if (r - r0).abs() != ring && (c - c0).abs() != ring {
-                        continue;
-                    }
-                    if r < 0 || c < 0 || r >= self.rows as isize || c >= self.cols as isize {
-                        continue;
-                    }
-                    for &i in &self.items[r as usize * self.cols + c as usize] {
-                        let (px, py) = points[i as usize];
-                        let d = (px - x).powi(2) + (py - y).powi(2);
-                        if best.is_none_or(|(_, b)| d < b) {
-                            best = Some((i as usize, d));
-                        }
-                    }
-                }
+            let mid = ids.len() / 2;
+            let i = ids[mid];
+            let (px, py) = points[i as usize];
+            let d = (px - x).powi(2) + (py - y).powi(2);
+            if best.is_none_or(|(b, _)| d < b) {
+                *best = Some((d, i));
+            }
+            let diff = if depth.is_multiple_of(2) { x - px } else { y - py };
+            let (near, far) = if diff < 0.0 { (&ids[..mid], &ids[mid + 1..]) } else { (&ids[mid + 1..], &ids[..mid]) };
+            search(near, points, x, y, depth + 1, best);
+            // L'autre côté ne peut contenir plus proche que si la coupe est plus près que le meilleur.
+            if best.is_none_or(|(b, _)| diff * diff < b) {
+                search(far, points, x, y, depth + 1, best);
             }
         }
-        best.map(|(i, _)| i)
+        let mut best = None;
+        search(&self.order, points, x, y, 0, &mut best);
+        best.map(|(_, i)| i as usize)
     }
 }
 
@@ -439,13 +435,16 @@ pub fn build_style(records: &[&str], width: f64, height: f64) -> Option<MapStyle
     let cell = (grid.spacing / 3.0).max(width.max(height) / MAX_SURFACE_SIDE as f64);
     let cols = ((width / cell).ceil() as usize).clamp(1, MAX_SURFACE_SIDE);
     let rows = ((height / cell).ceil() as usize).clamp(1, MAX_SURFACE_SIDE);
-    let grid_index = Buckets::new(&grid.points, grid.spacing, width, height);
-    let pack_index = pack.as_ref().map(|p| Buckets::new(&p.points, grid.spacing, width, height));
+    let grid_index = PointIndex::new(&grid.points);
+    let pack_index = pack.as_ref().map(|p| PointIndex::new(&p.points));
     let states_used = exact && pack_state.iter().any(|&s| s > 0);
     let ocean = |g: usize| if grid.is_lake(g) { SURFACE_LAKE } else { SURFACE_OCEAN + (-grid.t[g]).clamp(1, 9) as u8 };
     let mut surface = vec![0u8; cols * rows];
     let mut states = if states_used { vec![0u8; cols * rows] } else { vec![] };
     for r in 0..rows {
+        if crate::activity::heavy::over_budget() {
+            return None;
+        }
         for c in 0..cols {
             let (x, y) = ((c as f64 + 0.5) * width / cols as f64, (r as f64 + 0.5) * height / rows as f64);
             let Some(g) = grid_index.nearest(&grid.points, x, y) else { continue };
@@ -612,10 +611,85 @@ pub(crate) mod tests {
     #[test]
     fn the_nearest_point_is_found_across_buckets() {
         let pts = vec![(1.0, 1.0), (9.0, 9.0), (5.2, 4.9), (30.0, 2.0)];
-        let b = Buckets::new(&pts, 2.0, 40.0, 10.0);
+        let b = PointIndex::new(&pts);
         assert_eq!(b.nearest(&pts, 5.0, 5.0), Some(2));
         assert_eq!(b.nearest(&pts, 25.0, 9.0), Some(3), "far from any point");
         assert_eq!(b.nearest(&pts, 0.0, 0.0), Some(0));
+        assert_eq!(PointIndex::new(&[]).nearest(&[], 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn the_index_finds_the_same_distance_as_a_full_search() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10_000) as f64 / 10.0
+        };
+        // Points épars, un amas serré et des doublons.
+        let mut pts: Vec<(f64, f64)> = (0..500).map(|_| (rnd(), rnd())).collect();
+        pts.extend((0..300).map(|_| (500.0 + rnd() / 1000.0, 500.0 + rnd() / 1000.0)));
+        pts.extend([(3.0, 3.0); 20]);
+        let index = PointIndex::new(&pts);
+        for _ in 0..2000 {
+            let (x, y) = (rnd() * 1.2 - 100.0, rnd() * 1.2 - 100.0);
+            let d = |i: usize| (pts[i].0 - x).powi(2) + (pts[i].1 - y).powi(2);
+            let brute = (0..pts.len()).map(d).fold(f64::INFINITY, f64::min);
+            assert_eq!(d(index.nearest(&pts, x, y).unwrap()), brute);
+        }
+    }
+
+    /// Audit n°3 (activite A1) : `.map` de 229 octets, espacement 0,25 sur une carte 1000 × 1000 et
+    /// trois points dans un coin. Avant : plus de 60 s sans finir. Témoin : espacement 100.
+    fn tiny_map(spacing: &str) -> Vec<u8> {
+        let mut r = vec![String::new(); 56];
+        r[0] = "1.158.0|x|x|1|1000|1000|1".into();
+        r[1] = "{}".into();
+        r[6] = format!(r#"{{"spacing":{spacing},"points":[[0,0],[0.1,0],[0,0.1]]}}"#);
+        r[7] = "50,50,50".into();
+        r[15] = r#"[{},{"i":1,"name":"A","x":1,"y":1}]"#.into();
+        r.join("\r\n").into_bytes()
+    }
+
+    #[test]
+    fn a_tiny_spacing_does_not_hang_the_import() {
+        for spacing in ["100", "0.25", "1e-300"] {
+            let start = std::time::Instant::now();
+            let f = crate::activity::map::azgaar_file::parse_map_file(&tiny_map(spacing)).unwrap();
+            assert!(f.map.style.is_some());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "spacing {spacing}: {:?}", start.elapsed());
+        }
+    }
+
+    /// Audit n°3 (carte M4) : icônes de relief et points de grille entassés dans une même petite
+    /// zone (espacement normal) : chaque icône parcourait tous les points de sa case.
+    #[test]
+    fn piled_up_points_and_relief_icons_stay_fast() {
+        let n = 20_000;
+        let mut r = vec![String::new(); 50];
+        r[0] = "1.158|l|d|42|1000|1000|id".into();
+        r[1] = "{}".into();
+        let pts: Vec<String> = (0..n).map(|i| format!("[{},{}]", 100.0 + (i % 400) as f64 * 0.1, 100.0 + (i / 400) as f64 * 0.1)).collect();
+        r[6] = format!(r#"{{"spacing":100,"points":[{}],"boundary":[[-50,-50],[1050,-50],[1050,1050],[-50,1050]]}}"#, pts.join(","));
+        r[7] = vec!["30"; n].join(",");
+        r[15] = r#"[0,{"i":1,"name":"A","x":100,"y":100,"cell":0}]"#.into();
+        r[16] = vec!["4"; n].join(",");
+        r[49] = format!("[{}]", vec![r#"{"type":"grass","x":110,"y":110,"s":1}"#; n].join(","));
+        let start = std::time::Instant::now();
+        let f = crate::activity::map::azgaar_file::parse_map_file(r.join("\r\n").as_bytes()).unwrap();
+        let pack = f.map.style.and_then(|s| s.pack).expect("exact pack");
+        assert_eq!(pack.relief.len(), n * relief::ICON_BYTES, "every icon is placed");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+
+    /// Le calcul du rendu s'arrête dès que le budget de l'import est dépassé.
+    #[test]
+    fn the_style_stops_when_the_budget_is_spent() {
+        let records = island_records();
+        let recs: Vec<&str> = records.iter().map(String::as_str).collect();
+        assert!(crate::activity::heavy::with_budget(std::time::Duration::ZERO, || build_style(&recs, 120.0, 80.0)).is_err());
+        assert!(crate::activity::heavy::with_budget(std::time::Duration::from_secs(30), || build_style(&recs, 120.0, 80.0)).unwrap().is_some());
     }
 
     /// Petite sauvegarde cohérente : grille carrée 12 × 8, une île au milieu, un lac, deux États.

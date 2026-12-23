@@ -1,14 +1,12 @@
 use futures::TryStreamExt;
-use crate::database::items::{get_item_by_name, Item};
+use crate::database::items::get_item_by_name;
 use poise::{CreateReply, ChoiceParameter};
-use serenity::all::{Attachment, Colour, CreateEmbed, CreateForumPost, CreateMessage, CreateActionRow, CreateButton, ButtonStyle, Color, ComponentInteraction};
+use serenity::all::{Attachment, CreateEmbed, CreateMessage, CreateActionRow, CreateButton, ButtonStyle, Color, ComponentInteraction};
 use serenity::prelude::Context as SerenityContext;
 use crate::database::server::{get_server_by_id, Server};
-use crate::discord::channels::ITEM_TAG;
 use crate::discord::poise_structs::{Context, Error};
 use crate::item::{ItemUsage, execute_item_effect_modal};
 use crate::item::service::{create_item, ItemFields};
-use crate::utility::effect_parser::EffectParser;
 use crate::utility::reply::{reply, reply_with_args, reply_with_args_and_ephemeral};
 use crate::utility::loot_table_parser::VALID_NAME_RE;
 use fluent::FluentArgs;
@@ -223,75 +221,19 @@ pub async fn approve_item(ctx: SerenityContext, component_interaction: Component
     let effects_raw = embed.fields.iter().find(|f| f.name.contains("Effet") || f.name.contains("Effect"))
         .map(|f| f.value.clone()).unwrap_or_default();
 
-    let effects = if !effects_raw.is_empty() {
-        EffectParser::parse(&effects_raw, server.universe_id, server.universe_id).await.map_err(|e| Error::from(e.to_string()))?
-    } else {
-        vec![]
-    };
-
-    let item = Item {
-        _id: Default::default(),
-        universe_id: server.universe_id,
-        item_name: name.clone(),
-        item_usage: usage.clone(),
-        effects,
-        description: description.clone(),
-        image: image.clone(),
-        wiki_post_id: None,
-        secret_informations,
-        inventory_id: None,
+    // Même chemin que l'activité : nom et doublons revérifiés au moment d'approuver (deux
+    // modérateurs, un double clic ou deux propositions du même nom ne créent qu'un objet).
+    let fields = ItemFields {
+        usage,
+        description,
+        secret: secret_informations,
+        image,
         inventory_size,
+        effects_raw,
         // Objet proposé par un joueur : la valeur reste à l'admin (`/adminshop value`).
         value: 0,
     };
-
-    item.save().await?;
-
-    if into_wiki {
-        use crate::database::universe::get_servers_from_universe;
-        let servers_cursor = get_servers_from_universe(&server.universe_id).await?;
-        let servers = servers_cursor.try_collect::<Vec<Server>>().await?;
-        
-        let wiki_embed = CreateEmbed::new()
-            .title(name.clone())
-            .description(description.unwrap_or_default())
-            .field("Usage", usage.name(), true) // On utilise usage.name() ici car sync_recipe_wiki semble faire de même (non, sync_recipe_wiki utilise tr!)
-            .field("Inventaire / Inventory", inventory_size.to_string(), true)
-            .colour(Colour::from_rgb(25, 125, 255))
-            .thumbnail(image.unwrap_or_default());
-
-        for s in servers {
-            if let Some(wiki_channel_id) = s.rp_wiki_channel_id {
-                if let Ok(wiki_channel) = ctx.http.get_channel(wiki_channel_id.id.into()).await {
-                    if let Some(mut channel) = wiki_channel.guild() {
-                        let mut item_tag = channel.available_tags.iter().find(|tag| {
-                            tag.name.to_lowercase() == ITEM_TAG.to_lowercase() || tag.name == "Objet"
-                        }).map(|t| t.id);
-
-                        if item_tag.is_none() {
-                            let mut tags: Vec<serenity::all::CreateForumTag> = channel.available_tags.iter().map(|tag| {
-                                let mut t = serenity::all::CreateForumTag::new(tag.name.clone());
-                                t = t.moderated(tag.moderated);
-                                t
-                            }).collect();
-                            tags.push(serenity::all::CreateForumTag::new("Objet"));
-                            let edit = serenity::all::EditChannel::new().available_tags(tags);
-                            if let Ok(updated_channel) = channel.id.edit(&ctx, edit).await {
-                                channel = updated_channel;
-                                item_tag = channel.available_tags.iter().find(|tag| tag.name == "Objet").map(|t| t.id);
-                            }
-                        }
-
-                        let mut post = CreateForumPost::new(name.clone(), CreateMessage::new().embed(wiki_embed.clone()));
-                        if let Some(tag_id) = item_tag {
-                            post = post.add_applied_tag(tag_id);
-                        }
-                        let _ = channel.create_forum_post(&ctx, post).await;
-                    }
-                }
-            }
-        }
-    }
+    let _created = create_item(&ctx, server.universe_id, &name, fields, into_wiki, component_interaction.locale.as_str()).await?;
 
     let mut new_embed = CreateEmbed::from(embed.clone());
     new_embed = new_embed.color(Color::from_rgb(0, 255, 0));

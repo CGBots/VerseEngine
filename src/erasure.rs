@@ -118,6 +118,7 @@ async fn delete_files(bucket: &str, filter: Document) -> mongodb::error::Result<
 
 /// Efface tout ce qui appartient à l'univers. Recommençable : un second passage ne trouve rien.
 pub async fn erase_universe(universe_id: ObjectId) -> Result<(), Error> {
+    crate::travel::logic::forget_universe(universe_id).await;
     // Fichiers d'abord : leurs références sont dans les collections balayées ensuite.
     crate::database::music::delete_universe_music(universe_id).await?;
     delete_files("map_sources", doc! {"metadata.universe_id": universe_id}).await?;

@@ -12,7 +12,7 @@ use serenity::http::CacheHttp;
 use crate::database::server::{get_server_by_id, Server};
 use crate::{tr_locale};
 use crate::translation::get_by_locale;
-use crate::database::characters::Character;
+use crate::database::characters::{get_character_by_user_id, Character};
 use crate::database::db_namespace::{CHARACTERS_COLLECTION_NAME, VERSEENGINE_DB_NAME};
 use crate::database::db_client::get_db_client;
 use crate::database::places::{Place};
@@ -256,19 +256,17 @@ async fn verify_moderator_permission(
 ) -> Result<(), Error> {
     let Ok(member) = component_interaction.member.as_ref()
         .ok_or("create_character__no_member") else { return Err("create_character__no_member".into()) };
-
-    let has_admin_permission = member.permissions
-        .map_or(false, |p| p.contains(Permissions::ADMINISTRATOR));
-    let has_moderator_role = server.moderator_role_id
-        .map_or(false, |role| member.roles.contains(&role.id.into()));
-    let has_admin_role = server.admin_role_id
-        .map_or(false, |role| member.roles.contains(&role.id.into()));
-
-    if !has_admin_permission && !has_moderator_role && !has_admin_role {
+    if !may_review(member.permissions, &member.roles, server) {
         return Err("create_character__no_permission".into());
     }
-
     Ok(())
+}
+
+/// Administrateur du serveur, ou rôle admin ou modérateur de l'univers sur ce serveur.
+pub fn may_review(permissions: Option<Permissions>, roles: &[serenity::all::RoleId], server: &Server) -> bool {
+    let has_admin_permission = permissions.is_some_and(|p| p.contains(Permissions::ADMINISTRATOR));
+    let has_role = |id: Option<crate::database::server::Id>| id.is_some_and(|role| roles.contains(&role.id.into()));
+    has_admin_permission || has_role(server.moderator_role_id) || has_role(server.admin_role_id)
 }
 
 /// Slash command to initiate the character creation process.
@@ -364,6 +362,13 @@ pub async fn submit_character(ctx: SerenityContext, component_interaction: Compo
         if crate::characters::ban::banned_in_guild(guild.get(), component_interaction.user.id.get()).await {
             return Err("ban__active".into());
         }
+    }
+    // Un personnage par univers : un vieux brouillon ne se propose plus.
+    if let Some(guild) = component_interaction.guild_id
+        && let Ok(Some(server)) = get_server_by_id(guild.get()).await
+        && get_character_by_user_id(server.universe_id, component_interaction.user.id.get()).await?.is_some()
+    {
+        return Err("create_character__character_already_existing".into());
     }
 
     let buttons = vec![
@@ -549,6 +554,7 @@ pub async fn refuse_character(ctx: SerenityContext, component_interaction: Compo
     ctx.http.create_interaction_response(component_interaction.id, &component_interaction.token, &modal_json, vec![]).await?;
 
     let response = serenity::collector::ModalInteractionCollector::new(&ctx)
+        .author_id(component_interaction.user.id)
         .filter(move |m| m.data.custom_id == custom_id)
         .timeout(std::time::Duration::from_secs(1800))
         .await;
@@ -672,10 +678,7 @@ pub async fn accept_character(ctx: SerenityContext, component_interaction: Compo
     };
 
     // Permission check
-    let has_admin_permission = member.permissions.map_or(false, |p| p.contains(Permissions::ADMINISTRATOR));
-    let has_moderator_role = server.moderator_role_id.map_or(false, |role| member.roles.contains(&role.id.into()));
-    let has_admin_role = server.admin_role_id.map_or(false, |role| member.roles.contains(&role.id.into()));
-    if !has_admin_permission && !has_moderator_role && !has_admin_role {
+    if !may_review(member.permissions, &member.roles, &server) {
         return Err("create_character__no_permission".into());
     }
 
@@ -727,6 +730,11 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
     let guild_id = m.guild_id.ok_or("create_character__guild_only")?;
     let server = get_server_by_id(guild_id.get()).await?;
     let server = server.ok_or("create_character__no_universe_found")?;
+    // Droits revérifiés à l'envoi de la fenêtre, comme au clic du bouton (C6).
+    let member = m.member.as_ref().ok_or("create_character__no_member")?;
+    if !may_review(member.permissions, &member.roles, &server) {
+        return Err("create_character__no_permission".into());
+    }
 
     let Ok(universe) = get_universe_by_id(ObjectId::from_str(server.universe_id.to_string().as_str())?).await else { return Err("create_character__database_error".into()) };
     let Ok(universe) = universe.ok_or("create_character__no_universe_found") else { return Err("create_character__no_universe_found".into()) };
@@ -792,6 +800,10 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
         Some(title) => title.clone(),
         None => return Err("create_character__invalid_embed_title".into()),
     };
+    // Un vieux brouillon accepté n'écrase pas le personnage en cours.
+    if get_character_by_user_id(server.universe_id, character_user_id).await?.is_some() {
+        return Err("create_character__character_already_existing".into());
+    }
 
     let character = Character {
         _id: Default::default(),
@@ -846,7 +858,7 @@ pub async fn handle_accept_character_modal(ctx: SerenityContext, m: ModalInterac
                 user: format!("<@{}>", character_user_id),
                 character: character.name.clone()
             );
-            let _ = serenity::all::ChannelId::new(log_channel.id).send_message(&ctx.http, serenity::all::CreateMessage::new().content(log_msg)).await;
+            let _ = serenity::all::ChannelId::new(log_channel.id).send_message(&ctx.http, serenity::all::CreateMessage::new().content(log_msg).allowed_mentions(serenity::all::CreateAllowedMentions::new())).await;
         }
     }
 
@@ -907,7 +919,7 @@ pub async fn choose_character_place(ctx: SerenityContext, component_interaction:
     };
 
     let db_client = crate::database::db_client::get_db_client().await;
-    let filter = mongodb::bson::doc!{"category_id": selected_category_id.get().to_string()};
+    let filter = mongodb::bson::doc!{"category_id": selected_category_id.get().to_string(), "universe_id": server.universe_id};
     let place: Option<Place> = db_client
         .database(VERSEENGINE_DB_NAME)
         .collection::<Place>(crate::database::db_namespace::PLACES_COLLECTION_NAME)
@@ -984,9 +996,8 @@ pub async fn choose_character_place(ctx: SerenityContext, component_interaction:
         members: vec![character_user_id],
     };
 
-    // Supprime l'ancien mouvement s'il existe dans un autre univers
-    let _ = player_move.remove().await;
-    let Ok(_) = player_move.upsert().await else {return Err("create_character__database_error".into())};
+    // Quitte le groupe où il était déjà dans cet univers.
+    let Ok(_) = player_move.insert_alone().await else {return Err("create_character__database_error".into())};
 
     let original_embed: CreateEmbed = component_interaction.message.embeds[0].clone().into();
     let _ = component_interaction.channel_id.edit_message(
@@ -999,4 +1010,23 @@ pub async fn choose_character_place(ctx: SerenityContext, component_interaction:
     ).await;
 
     Ok("accept_character")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::server::{Id, IdType};
+    use serenity::all::RoleId;
+
+    /// Le bouton et la fenêtre d'acceptation demandent les mêmes droits (C6).
+    #[test]
+    fn only_staff_may_review_a_sheet() {
+        let server = Server { moderator_role_id: Some(Id { id: 5, id_type: IdType::Role }), admin_role_id: Some(Id { id: 6, id_type: IdType::Role }), ..Default::default() };
+        assert!(!may_review(None, &[], &server), "the player himself");
+        assert!(!may_review(Some(Permissions::SEND_MESSAGES), &[RoleId::new(9)], &server));
+        assert!(may_review(Some(Permissions::ADMINISTRATOR), &[], &server));
+        assert!(may_review(None, &[RoleId::new(5)], &server), "moderator role");
+        assert!(may_review(None, &[RoleId::new(6)], &server), "admin role");
+        assert!(!may_review(None, &[RoleId::new(5)], &Server::default()), "no role configured");
+    }
 }

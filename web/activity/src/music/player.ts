@@ -64,6 +64,12 @@ export class MusicPlayer {
   private fadeTimer: ReturnType<typeof setInterval> | null = null;
   /** Incrémenté à chaque changement d'endroit : les chargements d'avant sont abandonnés. */
   private generation = 0;
+  /**
+   * Fondu de sortie vers un nouvel endroit en cours : le morceau d'avant finit de s'éteindre, et
+   * rien ne le remplace avant la fin du fondu (une playlist renvoyée entre-temps, ou la fin du
+   * morceau, couperait sinon net vers la nouvelle musique).
+   */
+  private leaving = false;
   private cache = new Map<string, Promise<string>>();
   private failures = 0;
   /** Morceaux téléchargés en entier (`blob:`) : ils se jouent même serveur coupé. */
@@ -88,7 +94,7 @@ export class MusicPlayer {
     this.audio = createAudio();
     this.audio.addEventListener('ended', () => {
       this.failures = 0;
-      if (this.current) void this.playNext(this.generation, false);
+      if (this.current && !this.leaving) void this.playNext(this.generation, false);
     });
     this.audio.addEventListener('error', () => {
       if (this.current) void this.recover(this.generation, this.current);
@@ -218,6 +224,7 @@ export class MusicPlayer {
   /** Playlist modifiée au même endroit : la file suit, sans pause. */
   private refilter(): void {
     this.queue.setTracks(this.playable());
+    if (this.leaving) return;
     if (this.current && !this.queue.has(this.current)) void this.playNext(this.generation, false);
     else if (!this.current && this.queue.size) void this.playNext(this.generation, true);
   }
@@ -237,8 +244,10 @@ export class MusicPlayer {
     const gen = ++this.generation;
     this.queue = new ShuffleQueue();
     this.queue.setTracks(this.playable());
+    this.leaving = true;
     this.fadeTo(0, () => {
       if (gen !== this.generation) return;
+      this.leaving = false;
       this.stopCurrent();
       this.prune([]);
       if (this.queue.size) void this.playNext(gen, true);

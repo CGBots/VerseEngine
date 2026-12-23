@@ -147,9 +147,11 @@ pub async fn _setup(ctx: &Context<'_>, setup_type: SetupType) -> Result<&'static
 
         let serenity_context = ctx.serenity_context();
 
+        let Ok(menu) = message.message().await else { return Err("setup_server__failed".into()) };
         let interaction = ComponentInteractionCollector::new(&serenity_context)
             .author_id(ctx.author().id)
             .channel_id(ctx.channel_id())
+            .message_id(menu.id)
             .timeout(std::time::Duration::from_secs(60))
             .await;
         match interaction {

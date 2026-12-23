@@ -292,7 +292,16 @@ pub fn list(dir: &Path) -> anyhow::Result<Vec<Entry>> {
         let item = item?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
         if let Some((started_at, reason)) = naming::parse_archive_name(&name) {
-            entries.push(Entry { name, started_at, reason });
+            // Univers d'une sauvegarde annotée : dans ses métadonnées (plafond par univers).
+            let universe = if reason.is_labeled() {
+                naming::meta_name_for(&name)
+                    .and_then(|m| fs::read(dir.join(m)).ok())
+                    .and_then(|b| serde_json::from_slice::<naming::Metadata>(&b).ok())
+                    .and_then(|m| m.universe_id)
+            } else {
+                None
+            };
+            entries.push(Entry { name, started_at, reason, universe });
         }
     }
     Ok(entries)

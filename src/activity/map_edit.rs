@@ -203,7 +203,7 @@ static PREVIOUS: Mutex<Vec<(ObjectId, Instant, Arc<PreviousMap>)>> = Mutex::new(
 const PREVIOUS_TTL: Duration = Duration::from_secs(3600);
 const PREVIOUS_MAX: usize = 4;
 
-async fn previous_of(source: &MapSourceInfo, zone: Zone) -> ApiResult<Arc<PreviousMap>> {
+async fn previous_of(user_id: u64, source: &MapSourceInfo, zone: Zone) -> ApiResult<Arc<PreviousMap>> {
     {
         let mut cache = PREVIOUS.lock().unwrap_or_else(|p| p.into_inner());
         cache.retain(|(_, at, _)| at.elapsed() < PREVIOUS_TTL);
@@ -212,9 +212,9 @@ async fn previous_of(source: &MapSourceInfo, zone: Zone) -> ApiResult<Arc<Previo
         }
     }
     let bytes = map_sources::read(source.file_id).await?;
-    let previous = tokio::task::spawn_blocking(move || crate::activity::map::azgaar_file::parse_map_file(&bytes).map(|f| previous_map(&f.map, &zone)))
-        .await
-        .map_err(|_| ApiError::internal())?
+    // Lecture et routes de la carte d'origine : dans la file des imports (audit n°3, M2).
+    let previous = crate::activity::heavy::run(user_id, crate::activity::heavy::PLAN_BUDGET, move || crate::activity::map::azgaar_file::parse_map_file(&bytes).map(|f| previous_map(&f.map, &zone)))
+        .await?
         .map_err(|_| ApiError::bad_request("activity__map_edit_source_unreadable"))?;
     let previous = Arc::new(previous);
     let mut cache = PREVIOUS.lock().unwrap_or_else(|p| p.into_inner());
@@ -227,7 +227,7 @@ async fn previous_of(source: &MapSourceInfo, zone: Zone) -> ApiResult<Arc<Previo
 
 /// Contexte d'une édition : la carte envoyée (`draft`) doit être une sauvegarde Azgaar de la
 /// même carte que celle gardée pour l'univers.
-pub async fn edit_context(universe_id: ObjectId, draft: &DraftView) -> ApiResult<EditContext> {
+pub async fn edit_context(user_id: u64, universe_id: ObjectId, draft: &DraftView) -> ApiResult<EditContext> {
     let stored = crate::database::universe_maps::get_universe_map(universe_id).await?;
     let latest = map_sources::list(universe_id).await?.into_iter().next();
     availability(stored.as_ref(), latest.as_ref()).map_err(ApiError::bad_request)?;
@@ -238,7 +238,7 @@ pub async fn edit_context(universe_id: ObjectId, draft: &DraftView) -> ApiResult
     let edited_seed = map_sources::read_header(bytes).0;
     same_source((stored.width, stored.height), source.seed.as_deref(), (draft.map.width, draft.map.height), edited_seed.as_deref()).map_err(ApiError::bad_request)?;
     let zone = Zone { polygon: stored.zone.as_ref().map(|z| z.polygon.iter().map(|p| (p[0], p[1])).collect()).unwrap_or_default() };
-    let previous = previous_of(&source, zone).await?;
+    let previous = previous_of(user_id, &source, zone).await?;
     Ok(EditContext { stored, previous })
 }
 
@@ -247,6 +247,8 @@ pub async fn edit_context(universe_id: ObjectId, draft: &DraftView) -> ApiResult
 // ---------------------------------------------------------------------------
 
 async fn info_route(State(state): State<AppState>, Authed(s): Authed) -> ApiResult<Json<serde_json::Value>> {
+    // Relit et analyse la sauvegarde gardée : débit limité comme les autres calculs de l'import.
+    state.write_limiter.check(&format!("user:{}", s.user_id)).map_err(ApiError::too_many)?;
     let ctx = require_importer(&state, &s).await?;
     let universe = ctx.universe.ok_or_else(|| ApiError::not_found("activity__server_not_linked"))?;
     let stored = crate::database::universe_maps::get_universe_map(universe.universe_id).await?;
@@ -264,12 +266,11 @@ async fn info_route(State(state): State<AppState>, Authed(s): Authed) -> ApiResu
             let roads: Vec<UniverseRoad> = roads.into_iter().map(|r| (r.channel_id, r.road_name, r.place_one_id, r.place_two_id, r.distance)).collect();
             let zone = Zone { polygon: m.zone.as_ref().map(|z| z.polygon.iter().map(|p| (p[0], p[1])).collect()).unwrap_or_default() };
             let bytes = map_sources::read(source.file_id).await?;
-            let place = tokio::task::spawn_blocking(move || {
+            let place = crate::activity::heavy::run(s.user_id, crate::activity::heavy::PLAN_BUDGET, move || {
                 let map = crate::activity::map::azgaar_file::parse_map_file(&bytes).ok()?.map;
                 Some(placement(&places, &linked, &roads, &map, &zone))
             })
-            .await
-            .map_err(|_| ApiError::internal())?
+            .await?
             .unwrap_or_default();
             (secret, place)
         }

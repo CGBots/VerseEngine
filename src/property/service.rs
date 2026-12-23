@@ -24,11 +24,12 @@ use std::time::Duration;
 
 use mongodb::bson::doc;
 use mongodb::bson::oid::ObjectId;
-use once_cell::sync::Lazy;
+
 use serenity::all::Http;
 
 use crate::activity::events::{notify_users, EventKind};
 use crate::audit::{Audit, Dir};
+use crate::characters::ban;
 use crate::database::characters::get_character_by_user_id;
 use crate::database::inventory::{HolderType, Inventory};
 use crate::database::places::{get_place_by_category_id, Place};
@@ -40,6 +41,7 @@ use crate::occupation;
 use crate::property::logic::{self, Entry};
 use crate::property::notify::{self, Outcome};
 use crate::trade::service::{commit, ensure_not_trading, place_of, TRANSACTION_ATTEMPTS};
+use crate::utility::keyed::{Busy, Locks};
 
 pub use crate::trade::service::{now_secs, player_name};
 
@@ -74,22 +76,37 @@ async fn place(universe_id: ObjectId, place_id: u64) -> Result<Place, Error> {
 }
 
 /// Intrus actuellement entrés dans la propriété.
-async fn intruders_in(p: &Property) -> Vec<u64> {
-    properties::presence_in(p.universe_id, p._id).await.unwrap_or_default().into_iter().filter(|x| x.mode == PresenceMode::Intruder).map(|x| x.user_id).collect()
+async fn intruders_in(p: &Property) -> mongodb::error::Result<Vec<u64>> {
+    Ok(properties::presence_in(p.universe_id, p._id).await?.into_iter().filter(|x| x.mode == PresenceMode::Intruder).map(|x| x.user_id).collect())
 }
 
-/// Les synchronisations Discord passent une à une : la dernière lit toujours l'état le plus récent.
-static SYNC: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Les synchronisations Discord d'une même propriété passent une à une : la dernière lit toujours
+/// l'état le plus récent. Deux propriétés ne s'attendent jamais (audit n°5, N5).
+static SYNC: Locks<ObjectId> = Locks::new();
+/// Propriétés dont une synchronisation attend déjà son tour : elle lira aussi les changements
+/// suivants, inutile d'en ajouter une.
+static WAITING: Busy<ObjectId> = Busy::new();
+/// Délai maximal d'une synchronisation (Discord lent).
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn resync_now(http: &Http, universe_id: ObjectId, id: ObjectId) {
-    let _one_at_a_time = SYNC.lock().await;
+    let Some(waiting) = WAITING.take(id) else { return };
+    let one_at_a_time = SYNC.lock(id).await;
+    drop(waiting);
     let Ok(Some(p)) = properties::get(universe_id, id).await else { return };
-    let intruders = intruders_in(&p).await;
-    if notify::sync_channel(http, &p, &intruders).await == notify::Sync::ChannelGone {
-        drop(_one_at_a_time);
-        if let Err(e) = on_channel_deleted(p.channel_id).await {
-            tracing::warn!(error = %e, "property: salon disparu, propriété non retirée");
+    // Lecture en échec : le salon reste comme il est, plutôt que fermé à ceux qui sont dedans.
+    let Ok(intruders) = intruders_in(&p).await else { return };
+    // Un joueur banni n'a accès à aucun salon (audit n°5, D6).
+    let intruders = ban::not_banned(universe_id, &intruders);
+    match tokio::time::timeout(SYNC_TIMEOUT, notify::sync_channel(http, &p, &intruders)).await {
+        Ok(notify::Sync::ChannelGone) => {
+            drop(one_at_a_time);
+            if let Err(e) = on_channel_deleted(p.channel_id).await {
+                tracing::warn!(error = %e, "property: salon disparu, propriété non retirée");
+            }
         }
+        Ok(_) => {}
+        Err(_) => tracing::warn!(channel = p.channel_id, "property: Discord trop lent, permissions non appliquées"),
     }
 }
 
@@ -551,7 +568,11 @@ async fn succeed(i: &Intrusion, now: u64) -> Result<bool, Error> {
     let filter = doc! {"_id": i._id, "universe_id": i.universe_id, "ends_at": {"$lte": now as i64}};
     let Some(done) = properties::delete_intrusion_if(filter).await? else { return Ok(false) };
     let property = properties::get(done.universe_id, done.property_id).await?;
-    let here = place_of(done.universe_id, done.intruder_id).await?;
+    // Un joueur banni pendant le délai n'entre pas (audit n°5, D6).
+    let here = match ban::active(done.universe_id, done.intruder_id) {
+        Some(_) => None,
+        None => place_of(done.universe_id, done.intruder_id).await?,
+    };
     let Some(p) = property.filter(|p| here == Some(p.place_id)) else {
         finish(&done, "", Outcome::Cancelled, now, true).await;
         if let Ok(Some(p)) = properties::get(done.universe_id, done.property_id).await {
@@ -578,6 +599,10 @@ async fn succeed(i: &Intrusion, now: u64) -> Result<bool, Error> {
 /// `user_id` arrête l'effraction (présent au lieu, ou propriétaire / autorisé d'où qu'il soit).
 /// Renvoie le nom de l'intrus, **pour lui seul**.
 pub async fn stop(universe_id: ObjectId, user_id: u64, intrusion_id: ObjectId, now: u64) -> Result<String, Error> {
+    // Le bouton d'une alerte se clique aussi en message privé, hors du contrôle du serveur.
+    if ban::active(universe_id, user_id).is_some() {
+        return Err("ban__active".into());
+    }
     let i = properties::get_intrusion(universe_id, intrusion_id).await?.ok_or("property__intrusion_not_found")?;
     let p = get(universe_id, i.property_id).await?;
     logic::check_stop(&p, &i, user_id, place_of(universe_id, user_id).await?)?;
@@ -598,6 +623,18 @@ pub async fn abort(universe_id: ObjectId, user_id: u64) -> Result<(), Error> {
         audit(&p, "property.intrude_cancel").by(user_id).detail("reason", "abort").record();
     }
     Ok(())
+}
+
+/// Le joueur est banni : son effraction s'arrête et il quitte la propriété où il est.
+pub async fn expel_banned(universe_id: ObjectId, user_id: u64) {
+    for (what, result) in [("effraction", abort(universe_id, user_id).await), ("présence", leave(universe_id, user_id).await)] {
+        match result {
+            Err(e) if !matches!(e.to_string().as_str(), "property__intrusion_not_found" | "property__not_inside") => {
+                tracing::warn!(error = %e, what, "bannissement : propriété non quittée");
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Masque l'alerte pour `user_id` (sans effet sur l'effraction).
@@ -631,7 +668,7 @@ pub async fn check_theft(universe_id: ObjectId, thief: u64, target: &TheftTarget
             Some(id) => properties::get(universe_id, id).await?.map(|p| p._id),
             None => None,
         },
-        TheftTarget::Container { tool_id } => match Tool::get_by_id(*tool_id).await? {
+        TheftTarget::Container { tool_id } => match Tool::get_by_id(universe_id, *tool_id).await? {
             Some(tool) => room_of_tool(universe_id, &tool).await?.map(|p| p._id),
             None => None,
         },
@@ -763,40 +800,32 @@ pub async fn state(universe_id: ObjectId, user_id: u64) -> Result<PlayerState, E
 /// (annulées) ; présences devenues sans objet (joueur parti, clé retirée) ; et, si
 /// `check_owners`, propriétés dont le propriétaire n'a plus de personnage (reprises par
 /// l'univers). Tout est en base : un délai en cours reprend après un redémarrage.
+/// Un univers lent (Discord) ou un document illisible ne retient que lui : une
+/// tâche par univers, jamais deux à la fois pour le même.
 pub async fn sweep(now: u64, check_owners: bool) -> Result<(), Error> {
-    sweep_in(None, now, check_owners).await
+    for universe_id in properties::universes_to_sweep(check_owners).await? {
+        let Some(turn) = SWEEPING.take(universe_id) else { continue };
+        tokio::spawn(async move {
+            let _turn = turn;
+            if let Err(e) = sweep_universe(universe_id, now, check_owners).await {
+                tracing::warn!(error = %e, universe = %universe_id, "property: balayage impossible");
+            }
+        });
+    }
+    Ok(())
 }
 
-async fn sweep_in(universe_id: Option<ObjectId>, now: u64, check_owners: bool) -> Result<(), Error> {
+static SWEEPING: Busy<ObjectId> = Busy::new();
+
+async fn sweep_universe(universe_id: ObjectId, now: u64, check_owners: bool) -> Result<(), Error> {
     for i in properties::all_intrusions(universe_id).await? {
-        let property = properties::get(i.universe_id, i.property_id).await?;
-        let gone = property.is_none() || place_of(i.universe_id, i.intruder_id).await? != Some(i.place_id);
-        if gone {
-            if let Some(done) = properties::delete_intrusion_if(properties::intrusion_by_id(i.universe_id, i._id)).await? {
-                let name = property.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                finish(&done, &name, Outcome::Cancelled, now, true).await;
-                if let Some(p) = &property {
-                    audit(p, "property.intrude_cancel").detail_id("intruder", done.intruder_id).detail("reason", "left_place").record();
-                }
-            }
-        } else if i.ends_at <= now {
-            succeed(&i, now).await?;
+        if let Err(e) = sweep_intrusion(&i, now).await {
+            tracing::warn!(error = %e, intrusion = %i._id, "property: effraction non traitée");
         }
     }
     for pr in properties::all_presence(universe_id).await? {
-        let property = properties::get(pr.universe_id, pr.property_id).await?;
-        let stale = match &property {
-            Some(p) => logic::presence_is_stale(p, &pr, place_of(pr.universe_id, pr.user_id).await?),
-            None => true,
-        };
-        if stale {
-            if let Some(left) = properties::remove_presence(pr.universe_id, pr.user_id, Some(pr.property_id)).await? {
-                if let Some(p) = &property {
-                    audit(p, "property.leave").detail_id("player", left.user_id).detail("mode", left.mode.as_str()).detail("reason", "left_place").record();
-                }
-                after_leaving(Some(&left)).await;
-                publish(pr.universe_id);
-            }
+        if let Err(e) = sweep_presence(&pr).await {
+            tracing::warn!(error = %e, property = %pr.property_id, "property: présence non vérifiée");
         }
     }
     if check_owners {
@@ -806,6 +835,44 @@ async fn sweep_in(universe_id: Option<ObjectId>, now: u64, check_owners: bool) -
                 reclaim(p.universe_id, None, p._id, None, "owner_gone").await?;
             }
         }
+    }
+    Ok(())
+}
+
+async fn sweep_intrusion(i: &Intrusion, now: u64) -> Result<(), Error> {
+    let property = properties::get(i.universe_id, i.property_id).await?;
+    let gone = property.is_none() || place_of(i.universe_id, i.intruder_id).await? != Some(i.place_id);
+    if !gone {
+        if i.ends_at <= now {
+            succeed(i, now).await?;
+        }
+        return Ok(());
+    }
+    if let Some(done) = properties::delete_intrusion_if(properties::intrusion_by_id(i.universe_id, i._id)).await? {
+        let name = property.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        finish(&done, &name, Outcome::Cancelled, now, true).await;
+        if let Some(p) = &property {
+            audit(p, "property.intrude_cancel").detail_id("intruder", done.intruder_id).detail("reason", "left_place").record();
+        }
+    }
+    Ok(())
+}
+
+async fn sweep_presence(pr: &Presence) -> Result<(), Error> {
+    let property = properties::get(pr.universe_id, pr.property_id).await?;
+    let stale = match &property {
+        Some(p) => logic::presence_is_stale(p, pr, place_of(pr.universe_id, pr.user_id).await?),
+        None => true,
+    };
+    if !stale {
+        return Ok(());
+    }
+    if let Some(left) = properties::remove_presence(pr.universe_id, pr.user_id, Some(pr.property_id)).await? {
+        if let Some(p) = &property {
+            audit(p, "property.leave").detail_id("player", left.user_id).detail("mode", left.mode.as_str()).detail("reason", "left_place").record();
+        }
+        after_leaving(Some(&left)).await;
+        publish(pr.universe_id);
     }
     Ok(())
 }
@@ -1019,11 +1086,26 @@ mod integration {
                 assert!(properties::intrusion_of(u, w.buyer).await.unwrap().is_none());
                 assert_eq!(err(stop(u, w.owner, i._id, now).await), "property__intrusion_not_found", "only one stop");
 
+                // Banni pendant le délai (audit n°5, D6) : il n'entre pas, ne peut plus arrêter
+                // personne, et quitte la propriété où il est.
+                let i = intrude(u, w.buyer, house._id, now).await.unwrap();
+                ban::remember_for_tests(u, w.buyer);
+                ban::remember_for_tests(u, w.witness);
+                assert_eq!(err(stop(u, w.witness, i._id, now).await), "ban__active");
+                sweep_universe(u, i.ends_at, false).await.unwrap();
+                assert!(properties::presence_of(u, w.buyer).await.unwrap().is_none(), "a banned intruder stays out");
+                assert!(properties::intrusion_of(u, w.buyer).await.unwrap().is_none());
+                ban::forget(u, w.buyer);
+                ban::forget(u, w.witness);
+                enter(u, w.owner, house._id).await.unwrap();
+                expel_banned(u, w.owner).await;
+                assert_eq!(position_of(u, w.owner).await.unwrap(), None);
+
                 // Nouvelle tentative, personne ne réagit : l'intrus entre au bout du délai.
                 let i = intrude(u, w.buyer, house._id, now).await.unwrap();
-                sweep_in(Some(u), now + 60, false).await.unwrap();
+                sweep_universe(u, now + 60, false).await.unwrap();
                 assert!(properties::intrusion_of(u, w.buyer).await.unwrap().is_some(), "still waiting");
-                sweep_in(Some(u), i.ends_at, false).await.unwrap();
+                sweep_universe(u, i.ends_at, false).await.unwrap();
                 let inside = properties::presence_of(u, w.buyer).await.unwrap().unwrap();
                 assert_eq!((inside.property_id, inside.mode), (house._id, PresenceMode::Intruder));
 
@@ -1083,13 +1165,13 @@ mod integration {
                 // L'intrus part du lieu : sa présence disparaît au balayage.
                 get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Document>(TRAVELS_COLLECTION_NAME)
                     .update_one(doc! {"universe_id": u, "members": w.buyer.to_string()}, doc! {"$set": {"actual_space_id": 42_i64}}).await.unwrap();
-                sweep_in(Some(u), now, false).await.unwrap();
+                sweep_universe(u, now, false).await.unwrap();
                 assert_eq!(position_of(u, w.buyer).await.unwrap(), None);
 
                 // Le personnage du propriétaire disparaît : reprise par l'univers.
                 get_db_client().await.database(VERSEENGINE_DB_NAME).collection::<Document>(CHARACTERS_COLLECTION_NAME)
                     .delete_one(doc! {"universe_id": u, "user_id": w.owner.to_string()}).await.unwrap();
-                sweep_in(Some(u), now, true).await.unwrap();
+                sweep_universe(u, now, true).await.unwrap();
                 let back = get(u, house._id).await.unwrap();
                 assert!(back.owner_id.is_none() && logic::is_for_sale(&back));
                 assert_eq!(crate::audit::wait_for(u, "property.reclaim").await[0].details.get_str("reason").unwrap(), "owner_gone");

@@ -15,7 +15,7 @@
 //! Au moindre échec, tout ce qui a été créé est supprimé, avec sa propre progression ; si le bot
 //! s'arrête au milieu, le démarrage suivant fait de même (`rollback_interrupted_jobs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
@@ -110,15 +110,66 @@ struct JobEntry {
     outcome: Arc<Mutex<Outcome>>,
 }
 
-/// Tâches d'import du processus. Une seule à la fois par serveur.
+/// Tâches d'import du processus. Une seule à la fois par serveur et par univers.
 #[derive(Default)]
 pub struct ImportJobs {
     inner: Mutex<HashMap<String, JobEntry>>,
+    /// Serveurs et univers pris par un import, de sa préparation à sa fin (audit n°3, U5).
+    reserved: Arc<Mutex<HashSet<Reserved>>>,
+}
+
+/// Ce qu'un import réserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Reserved {
+    Guild(u64),
+    Universe(ObjectId),
+}
+
+/// Réservation d'un import : rendue quand elle est lâchée (fin de l'import, ou erreur avant).
+pub struct Reservation {
+    keys: Vec<Reserved>,
+    set: Arc<Mutex<HashSet<Reserved>>>,
+}
+
+impl Reservation {
+    /// Ajoute des serveurs (ceux du plan), tous ou aucun. `false` : l'un est déjà pris.
+    fn extend(&mut self, guilds: impl IntoIterator<Item = u64>) -> bool {
+        let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        let new: Vec<Reserved> = guilds.into_iter().map(Reserved::Guild).filter(|k| !self.keys.contains(k)).collect();
+        if new.iter().any(|k| set.contains(k)) {
+            return false;
+        }
+        set.extend(new.iter().copied());
+        self.keys.extend(new);
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        for k in &self.keys {
+            set.remove(k);
+        }
+    }
 }
 
 impl ImportJobs {
     fn running_on(&self, guild_id: u64) -> bool {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).values().any(|j| j.guild_id == guild_id && *j.outcome.lock().unwrap_or_else(|p| p.into_inner()) == Outcome::Running)
+    }
+
+    /// Réserve le serveur et l'univers d'un import, d'un seul coup et avant toute attente : deux
+    /// imports du même univers (deux requêtes, ou deux de ses serveurs) ne partent plus du même
+    /// état. `None` : l'un des deux est déjà pris.
+    fn reserve(&self, guild_id: u64, universe_id: Option<ObjectId>) -> Option<Reservation> {
+        let keys: Vec<Reserved> = std::iter::once(Reserved::Guild(guild_id)).chain(universe_id.map(Reserved::Universe)).collect();
+        let mut set = self.reserved.lock().unwrap_or_else(|p| p.into_inner());
+        if keys.iter().any(|k| set.contains(k)) {
+            return None;
+        }
+        set.extend(keys.iter().copied());
+        Some(Reservation { keys, set: self.reserved.clone() })
     }
 }
 
@@ -283,7 +334,7 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
         let server = match get_server_by_id(guild).await.map_err(|_| "activity__internal_error")? {
             Some(s) if s.universe_id == universe_id => s,
             Some(_) => return Err("activity__import_server_in_other_universe"),
-            None => add_server(p, universe_id, guild, exec.setup, &locale).await.map_err(|e| e.key)?,
+            None => add_server(p, universe_id, guild, None, exec.setup, &locale).await.map_err(|e| e.key)?,
         };
         servers.push((server, locale));
     }
@@ -400,7 +451,7 @@ async fn run(p: &mut Provisioner, exec: &Execution) -> Result<ObjectId, &'static
         Some((r, ..)) => pause_moves(&r.groups).await,
         None => vec![],
     };
-    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice())), world.as_ref(), &renames).await;
+    let saved = save_in_transaction(universe_id, &updates, &map, removal.as_ref().map(|(r, c, s, ch)| (*r, *c, s.as_ref(), ch.as_slice())), world.as_ref(), &renames, p).await;
     if saved.is_err() {
         for g in paused {
             crate::travel::logic::add_move(g).await;
@@ -437,9 +488,9 @@ async fn pause_moves(groups: &[crate::database::travel::TravelGroup]) -> Vec<cra
     let ids: std::collections::HashSet<ObjectId> = groups.iter().map(|g| g._id).collect();
     let paused: Vec<_> = crate::travel::logic::MOVES.lock().await.iter().filter(|m| ids.contains(&m._id)).cloned().collect();
     for g in &paused {
-        if let Some(&first) = g.members.first() {
-            crate::travel::logic::remove_move(first).await;
-        }
+        // Son tour pris : une étape en cours d'écriture se termine avant l'import.
+        let _turn = crate::travel::logic::GROUPS.lock(g._id).await;
+        crate::travel::logic::forget_group(g._id).await;
     }
     paused
 }
@@ -552,6 +603,7 @@ async fn save_in_transaction(
     removal: Option<(&Removal, &RemovalChoices, Option<&Place>, &[u64])>,
     world: Option<&crate::activity::universe_file_world::WorldWrites>,
     renames: &Renames,
+    job: &Provisioner,
 ) -> mongodb::error::Result<()> {
     let client = crate::database::db_client::get_db_client().await;
     let db = client.database(VERSEENGINE_DB_NAME);
@@ -584,6 +636,7 @@ async fn save_in_transaction(
         if let Some(world) = world {
             crate::activity::universe_file_world::write_in_session(&mut session, world).await?;
         }
+        job.finish_with_session(&mut session).await?;
         Ok(())
     }
     .await;
@@ -604,9 +657,12 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
     state.write_limiter.check(&format!("user:{}", s.user_id)).map_err(ApiError::too_many)?;
     let ctx: ImportContext = require_importer(&state, &s).await?;
     let http = state.bot_http.clone().ok_or_else(ApiError::upstream)?;
+    let already_running = || ApiError::new(axum::http::StatusCode::CONFLICT, "activity__import_already_running");
     if state.import_jobs.running_on(s.guild_id) {
-        return Err(ApiError::new(axum::http::StatusCode::CONFLICT, "activity__import_already_running"));
+        return Err(already_running());
     }
+    // Serveur et univers réservés jusqu'à la fin de l'import (rendus si une erreur arrête tout avant).
+    let mut reservation = state.import_jobs.reserve(s.guild_id, ctx.universe.as_ref().map(|u| u.universe_id)).ok_or_else(already_running)?;
 
     // Double vérification (I12).
     let new_universe = match (&ctx.universe, &req.new_universe) {
@@ -628,9 +684,14 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
 
     // Plan recalculé ici, jamais repris du client.
     let inputs: PlanInputs = plan_inputs(&state, &s, &ctx, &req.plan).await?;
-    let plan = compute_plan(&inputs).await?;
+    let plan = compute_plan(s.user_id, &inputs).await?;
+    crate::activity::admin_import::check_touched(&state, s.user_id, &inputs, &plan).await?;
     if let Some(key) = blocking_reason(&plan) {
         return Err(ApiError::new(axum::http::StatusCode::CONFLICT, key));
+    }
+    // Les autres serveurs du plan aussi : un autre import ne peut pas les relier en même temps.
+    if !reservation.extend(plan.servers.iter().filter_map(|s| s.guild_id)) {
+        return Err(already_running());
     }
     // Suppressions : lues en base ici, et choix de l'admin vérifiés (I15, Q2).
     let removal = match (&ctx.universe, removes_something(&plan)) {
@@ -691,6 +752,7 @@ async fn execute_route(State(state): State<AppState>, Authed(s): Authed, Json(re
     };
     let roads_updated = exec.plan.roads.iter().any(|r| matches!(r.action, crate::activity::map::import_plan::RoadAction::Update { .. }));
     tokio::spawn(async move {
+        let _reservation = reservation;
         crate::backup::around_import(before, universe_id, universe_name.clone(), user_id).await;
         let result = execute(&mut p, exec).await;
         if let Ok(id) = &result {
@@ -756,6 +818,8 @@ async fn job_route(State(state): State<AppState>, Authed(s): Authed, Path(id): P
     if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ApiError::bad_request("activity__invalid_request"));
     }
+    // Avancement réservé à ceux qui peuvent importer (avant : tout joueur du serveur).
+    crate::activity::admin_import::require_importer(&state, &s).await?;
     let jobs = state.import_jobs.inner.lock().unwrap_or_else(|e| e.into_inner());
     // Une tâche n'est visible que depuis son serveur.
     let job = jobs.get(&id).filter(|j| j.guild_id == s.guild_id).ok_or_else(|| ApiError::not_found("activity__import_job_not_found"))?;
@@ -772,6 +836,25 @@ pub fn routes() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Audit n°3 (univers U5) : un deuxième import du même univers (ou du même serveur, ou visant
+    /// un serveur déjà pris) est refusé tant que le premier n'est pas fini ; ensuite il passe.
+    #[test]
+    fn one_import_at_a_time_per_universe_and_server() {
+        use super::ImportJobs;
+        let jobs = ImportJobs::default();
+        let u = mongodb::bson::oid::ObjectId::new();
+        let mut first = jobs.reserve(1, Some(u)).expect("free");
+        assert!(jobs.reserve(2, Some(u)).is_none(), "another server of the same universe");
+        assert!(jobs.reserve(1, None).is_none(), "same server");
+        assert!(first.extend([3, 1]));
+        assert!(jobs.reserve(3, None).is_none(), "a server of the plan");
+        let mut other = jobs.reserve(4, Some(mongodb::bson::oid::ObjectId::new())).expect("another universe");
+        assert!(!other.extend([5, 3]), "a server already taken");
+        assert!(jobs.reserve(5, None).is_some(), "nothing taken by a refused extension");
+        drop(first);
+        assert!(jobs.reserve(2, Some(u)).is_some(), "free again once the first import ends");
+    }
 
     #[test]
     fn the_style_outside_the_lasso_zone_is_hidden() {

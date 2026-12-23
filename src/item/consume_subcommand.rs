@@ -59,7 +59,7 @@ pub async fn create_consume_carousel_page(
     
     let mut consumable_items = Vec::new();
     for inv in inventory {
-        if let Ok(Some(item)) = get_item_by_id(inv.item_id).await {
+        if let Ok(Some(item)) = get_item_by_id(universe_id, inv.item_id).await {
             if matches!(item.item_usage, ItemUsage::Consumable) && inv.quantity > 0 {
                 consumable_items.push((item, inv.quantity));
             }
@@ -75,6 +75,8 @@ pub async fn create_consume_carousel_page(
 
     let items_per_page = 5;
     let total_pages = (consumable_items.len() as f64 / items_per_page as f64).ceil() as usize;
+    // Page demandée par un vieux bouton : la liste a pu raccourcir depuis.
+    let page_idx = page_idx.min(total_pages.saturating_sub(1));
     let start_idx = page_idx * items_per_page;
     let end_idx = (start_idx + items_per_page).min(consumable_items.len());
     let page_items = &consumable_items[start_idx..end_idx];

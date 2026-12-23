@@ -197,7 +197,7 @@ pub async fn get_line(universe_id: ObjectId, line_id: ObjectId) -> Result<Shuttl
 }
 
 pub async fn update_line(universe_id: ObjectId, by: u64, line_id: ObjectId, input: LineInput) -> Result<ShuttleLine, Error> {
-    let _rides = runner::RIDES_LOCK.lock().await;
+    let _rides = runner::RIDES.lock(universe_id).await;
     let old = get_line(universe_id, line_id).await?;
     let line = build(universe_id, &input, Some(&old), by).await?;
     if logic::schedule_changed(&old, &line) && !shuttles::rides_of_line(universe_id, line_id).await?.is_empty() {
@@ -232,7 +232,7 @@ pub async fn update_line(universe_id: ObjectId, by: u64, line_id: ObjectId, inpu
 /// Supprime une ligne. Les groupes à bord descendent là où ils sont (sur une route, ils s'y
 /// arrêtent). Renvoie la ligne et le nombre de groupes déposés.
 pub async fn delete_line(universe_id: ObjectId, by: u64, line_id: ObjectId) -> Result<(ShuttleLine, usize), Error> {
-    let _rides = runner::RIDES_LOCK.lock().await;
+    let _rides = runner::RIDES.lock(universe_id).await;
     let line = get_line(universe_id, line_id).await?;
     let riders = shuttles::rides_of_line(universe_id, line_id).await?;
     let mut effects = Effects::default();
@@ -343,7 +343,7 @@ pub async fn board(universe_id: ObjectId, user_id: u64, line_id: ObjectId, run: 
     let tt = logic::timetable(&line, &edges_of(&roads)).map_err(|_| "shuttle__line_broken")?;
 
     let _lock = crate::occupation::lock(universe_id, user_id).await;
-    let _rides = runner::RIDES_LOCK.lock().await;
+    let _rides = runner::RIDES.lock(universe_id).await;
     let group = get_group_of_user(universe_id, user_id).await?.ok_or("shuttle__not_at_place")?;
     if group.actual_space_type != SpaceType::Place || group.is_in_move {
         return Err("shuttle__not_at_place".into());
@@ -456,7 +456,7 @@ pub struct Alighted {
 /// `shuttle__not_aboard`, `shuttle__not_at_stop_now` (la navette roule : attendre le prochain arrêt).
 pub async fn alight(universe_id: ObjectId, user_id: u64) -> Result<Alighted, Error> {
     let _lock = crate::occupation::lock(universe_id, user_id).await;
-    let _rides = runner::RIDES_LOCK.lock().await;
+    let _rides = runner::RIDES.lock(universe_id).await;
     let ride = shuttles::ride_of_user(universe_id, user_id).await?.ok_or("shuttle__not_aboard")?;
     let now = now_secs() as i64;
     let line = shuttles::get_line(universe_id, ride.line_id).await?;

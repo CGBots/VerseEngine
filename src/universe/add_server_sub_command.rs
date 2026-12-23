@@ -8,7 +8,7 @@ use poise::serenity_prelude::ComponentInteractionCollector;
 use serenity::all::CreateSelectMenu;
 use serenity::all::CreateSelectMenuKind;
 use serenity::all::CreateSelectMenuOption;
-use serenity::all::{ComponentInteractionDataKind, CreateActionRow};
+use serenity::all::{ComponentInteractionDataKind, CreateActionRow, MessageId, UserId};
 use crate::provisioning::universe::add_server as add_server_service;
 use crate::provisioning::Provisioner;
 use crate::universe::setup::setup_sub_command::SetupType;
@@ -59,20 +59,23 @@ pub async fn _add_server(ctx: &Context<'_>, setup_type: SetupType) -> Result<&'s
         .await else { return Err("reply__reply_failed".into()) };
 
     let serenity_context = ctx.serenity_context();
+    // Un seul processus écoute tous les serveurs : seul le clic de l'auteur, sur ce message, compte.
+    let (author_id, message_id) = (ctx.author().id, message.message().await?.id);
 
     while let Some(mci) = ComponentInteractionCollector::new(serenity_context)
         .timeout(std::time::Duration::from_secs(120))
-        .filter(move |mci| mci.data.custom_id == "selected_universe")
+        .filter(move |mci| is_expected_click(&mci.data.custom_id, mci.user.id, mci.message.id, author_id, message_id))
         .await
     {
         if let ComponentInteractionDataKind::StringSelect { values } = &mci.data.kind {
             if let Some(selected) = values.get(0) {
                 let _ = message.delete(*ctx).await;
 
-                let universe_id = ObjectId::from_str(selected.as_str())?;
+                // Seul un univers proposé (donc créé par l'auteur) est accepté.
+                let universe_id = offered_universe(universes.iter().map(|u| u.universe_id), selected).ok_or("add_server_to_universe__universes_unavailable")?;
                 let locale = ctx.locale().unwrap_or("fr").to_string();
                 let mut provisioner = Provisioner::new(ctx.serenity_context().http.clone());
-                match add_server_service(&mut provisioner, universe_id, ctx.guild_id().unwrap().get(), setup_type, &locale).await {
+                match add_server_service(&mut provisioner, universe_id, ctx.guild_id().unwrap().get(), Some(author_id.get()), setup_type, &locale).await {
                     Ok(_) => provisioner.finish().await,
                     Err(e) if e.left_over.is_empty() && !e.key.starts_with("setup") && !e.key.starts_with("partial_setup") => return Err(e.key.into()),
                     Err(_) => return Err("setup_server__failed".into()),
@@ -84,6 +87,17 @@ pub async fn _add_server(ctx: &Context<'_>, setup_type: SetupType) -> Result<&'s
     };
 
     Ok("")
+}
+
+/// Clic attendu par le menu : bon identifiant, auteur de la commande, message du menu.
+pub fn is_expected_click(custom_id: &str, user: UserId, message: MessageId, author: UserId, menu: MessageId) -> bool {
+    custom_id == "selected_universe" && user == author && message == menu
+}
+
+/// Univers choisi, s'il fait partie de ceux proposés.
+pub fn offered_universe(mut offered: impl Iterator<Item = ObjectId>, selected: &str) -> Option<ObjectId> {
+    let id = ObjectId::from_str(selected).ok()?;
+    offered.any(|u| u == id).then_some(id)
 }
 
 /// Asynchronously checks if a specific guild (server) is associated with a universe.
@@ -127,4 +141,29 @@ pub async fn check_server_in_universe(guild_id: u64) -> Result<Universe, String>
         }
     }
     Err(format!("Guild {} not bind to any existing universe", guild_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Le clic d'un autre joueur, ou sur un autre message, ne répond pas au menu (C1).
+    #[test]
+    fn only_the_author_click_on_the_menu_counts() {
+        let (author, other) = (UserId::new(1), UserId::new(2));
+        let (menu, other_menu) = (MessageId::new(10), MessageId::new(11));
+        assert!(is_expected_click("selected_universe", author, menu, author, menu));
+        assert!(!is_expected_click("selected_universe", other, menu, author, menu));
+        assert!(!is_expected_click("selected_universe", author, other_menu, author, menu));
+        assert!(!is_expected_click("selected_universe", other, other_menu, author, menu));
+        assert!(!is_expected_click("other", author, menu, author, menu));
+    }
+
+    #[test]
+    fn only_an_offered_universe_is_accepted() {
+        let (mine, theirs) = (ObjectId::new(), ObjectId::new());
+        assert_eq!(offered_universe([mine].into_iter(), &mine.to_hex()), Some(mine));
+        assert_eq!(offered_universe([mine].into_iter(), &theirs.to_hex()), None);
+        assert_eq!(offered_universe([mine].into_iter(), "not an id"), None);
+    }
 }

@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
+# Images figées par empreinte : une étiquette peut changer de contenu. Pour les mettre à jour :
+# `docker buildx imagetools inspect <image>:<étiquette>`, puis recopier « Digest » ici.
 
 # ---------- Azgaar (E9) : version figée, compilée pour être servie isolée sous /azgaar/ ----------
-FROM node:22-bookworm-slim AS azgaar
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS azgaar
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -11,12 +13,13 @@ COPY web/azgaar/ ./tools/
 RUN AZGAAR_WORK=/azgaar/src ./tools/build.sh /azgaar/out
 
 # ---------- Front de l'activité Discord (D1 : même image que le bot) ----------
-FROM node:22-bookworm-slim AS web
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 
 WORKDIR /web
 # Dépendances seules : couche mise en cache tant que le lockfile ne change pas.
 COPY web/activity/package.json web/activity/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# Aucun script d'installation de dépendance n'est exécuté.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY web/activity/ ./
 # Copié dans le build par Vite (public/) : servi sous /azgaar/ avec sa CSP `sandbox`.
 COPY --from=azgaar /azgaar/out ./public/azgaar
@@ -26,7 +29,7 @@ ENV VITE_DISCORD_CLIENT_ID=$VITE_DISCORD_CLIENT_ID
 RUN npm test && npm run build
 
 # ---------- Build du bot ----------
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 
 WORKDIR /app
 
@@ -43,7 +46,7 @@ RUN touch src/main.rs && cargo build --release --locked
 # ---------- Outils MongoDB (mongodump, pour les sauvegardes : docs/activity/BACKUP_SPEC.md) ----------
 # Paquet officiel téléchargé depuis le dépôt apt signé de MongoDB : la clé est vérifiée par son
 # empreinte, apt vérifie la signature du dépôt et la somme du paquet. Version figée.
-FROM debian:bookworm-slim AS mongotools
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS mongotools
 
 ARG MONGO_TOOLS_VERSION=100.16.0
 ARG MONGO_KEY_FINGERPRINT=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05
@@ -60,7 +63,7 @@ RUN apt-get update \
 
 # ---------- Runtime ----------
 # Même base Debian que l'image de build (même glibc), sans toolchain Rust.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # Certificats racine : nécessaires pour les connexions TLS sortantes (Discord, MongoDB distant).
 # mongodump / mongorestore : sauvegardes à chaud (paquet vérifié dans l'étape `mongotools` ; ses

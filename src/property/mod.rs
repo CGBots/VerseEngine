@@ -298,7 +298,8 @@ async fn change_offer(ctx: &Context<'_>, property: &str, add: bool) -> Result<()
     } else {
         ids.retain(|x| *x != p._id);
     }
-    crate::trade::service::set_property_offer(universe_id, me, trade._id, ids, trade.version, service::now_secs()).await?;
+    let trade = crate::trade::service::set_property_offer(universe_id, me, trade._id, ids, trade.version, service::now_secs()).await?;
+    crate::trade::tell_partner(ctx, &trade, "trade__offer_updated");
     done(ctx, if add { "property__offered" } else { "property__withdrawn" }, &p.name).await
 }
 

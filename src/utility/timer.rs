@@ -34,6 +34,28 @@ where
     Arc::new(move || Box::pin(f()))
 }
 
+/// Délai avant de retenter un élément échu dont la finalisation a échoué sur une erreur de la base.
+pub const RETRY_SECS: u64 = 60;
+
+/// Lance `setup` en tâche de fond, et la recommence tant que la base n'a pas pu être lue (`false`).
+/// Les `setup()` ne tournent qu'au premier `ready` Discord : rien d'autre ne les rappellerait.
+pub fn until_ready<F, Fut>(setup: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    tokio::spawn(async move {
+        while !setup().await {
+            tokio::time::sleep(Duration::from_secs(RETRY_SECS)).await;
+        }
+    });
+}
+
+/// Vrai si l'élément se termine nettement après son échéance (bot arrêté) : le joueur en est prévenu.
+pub fn is_late(end_timestamp: u64, now: u64) -> bool {
+    now > end_timestamp.saturating_add(2 * RETRY_SECS)
+}
+
 /// Vérifie qu'un élément a bien été retiré de la base par ce traitement-ci.
 ///
 /// La finalisation d'un craft ou d'un loot supprime son document dans la même transaction que la
@@ -131,19 +153,31 @@ impl Timer {
         self.lock_state().generation == generation
     }
 
-    async fn run(&'static self, generation: u64, mut deadline: Instant, job: Job) {
-        loop {
-            tokio::time::sleep_until(deadline).await;
-            if !self.is_current(generation) {
-                return;
-            }
+    /// Le traitement de cette génération commence : le réveil est consommé. Un élément ajouté
+    /// pendant le traitement programme alors le sien, au lieu de compter sur une échéance passée
+    /// (audit n°5, N7). Faux si une programmation plus récente a pris la relève.
+    fn begin(&self, generation: u64) -> bool {
+        let mut state = self.lock_state();
+        if state.generation != generation {
+            return false;
+        }
+        state.deadline = None;
+        true
+    }
 
-            // Tâche détachée : un `abort` de ce réveil (nouvelle programmation) ne l'interrompt pas.
+    async fn run(&'static self, generation: u64, deadline: Instant, job: Job) {
+        tokio::time::sleep_until(deadline).await;
+        if !self.is_current(generation) {
+            return;
+        }
+        // Tâche détachée : un `abort` de ce réveil (nouvelle programmation) ne l'interrompt pas,
+        // et le réveil suivant qu'elle demande n'est jamais perdu.
+        tokio::spawn(async move {
             let work = job.clone();
             let next = tokio::spawn(async move {
                 let _guard = self.processing.lock().await;
                 // Un `setup()` a pu tout reprendre pendant l'attente du verrou.
-                if !self.is_current(generation) {
+                if !self.begin(generation) {
                     return None;
                 }
                 work().await
@@ -151,36 +185,25 @@ impl Timer {
             .await
             .unwrap_or_else(|e| {
                 eprintln!("[timer:{}] the job failed: {e:?}", self.name);
-                None
+                // La file existe toujours : un traitement en panne n'éteint pas le minuteur.
+                Some(RETRY_SECS)
             });
-
-            let mut state = self.lock_state();
-            if state.generation != generation {
-                // Une programmation plus récente existe. On ne fait qu'avancer son échéance si le
-                // traitement qu'on vient de faire a besoin d'un réveil plus tôt.
-                drop(state);
-                if let Some(delay) = next {
-                    self.schedule(delay, job);
-                }
-                return;
+            if let Some(delay) = next {
+                self.schedule(delay, job);
             }
-            match next {
-                Some(delay) => {
-                    deadline = Instant::now() + Duration::from_secs(delay);
-                    state.deadline = Some(deadline);
-                }
-                None => {
-                    state.deadline = None;
-                    state.handle = None;
-                    return;
-                }
-            }
-        }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_due_item_is_late_only_after_two_retries() {
+        assert!(!super::is_late(1000, 1000 + 2 * super::RETRY_SECS));
+        assert!(super::is_late(1000, 1001 + 2 * super::RETRY_SECS));
+        assert!(!super::is_late(1000, 10));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -365,6 +388,46 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         advance(6).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2, "woken after 5 s, not 100 s");
+    }
+
+    /// Audit n°5, N7 : un élément ajouté pendant un traitement qui finit par « plus rien à
+    /// attendre » garde son réveil.
+    #[tokio::test(start_paused = true)]
+    async fn an_item_added_during_a_job_keeps_its_wake_up() {
+        let timer = leak("t");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let work = job(move || {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                None
+            }
+        });
+        timer.restart(Some(1), work.clone());
+        advance(2).await; // le premier traitement est en cours
+        timer.schedule(20, work);
+        advance(30).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_panics_is_tried_again() {
+        let timer = leak("t");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let work = job(move || {
+            let counter = counter.clone();
+            async move {
+                assert!(counter.fetch_add(1, Ordering::SeqCst) > 0, "panne voulue par le test");
+                None
+            }
+        });
+        timer.restart(Some(1), work);
+        advance(RETRY_SECS + 5).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

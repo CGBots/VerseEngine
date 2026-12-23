@@ -12,7 +12,7 @@ use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 /// Taille max d'un fichier (200 Mio : des heures d'ambiance). Les joueurs le lisent en continu
@@ -74,6 +74,8 @@ pub enum AudioError {
     UnknownFormat,
     NotAudio,
     Undecodable,
+    /// Contrôle trop long, ou étiquettes démesurées.
+    TooHeavy,
 }
 
 impl AudioError {
@@ -83,6 +85,7 @@ impl AudioError {
             AudioError::TooLarge => "activity__payload_too_large",
             AudioError::NotAudio => "activity__music_not_audio",
             AudioError::Undecodable => "activity__music_undecodable",
+            AudioError::TooHeavy => "activity__music_too_heavy",
         }
     }
 }
@@ -118,16 +121,83 @@ fn codecs() -> &'static CodecRegistry {
 }
 
 /// Contrôle complet. Coûteux (décodage) : à appeler hors du fil de l'exécuteur asynchrone.
+#[cfg(test)]
 pub fn check_audio(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
+    check_audio_shared(axum::body::Bytes::copy_from_slice(bytes))
+}
+
+/// [`check_audio`] sans copie du fichier : le décodeur lit les mêmes octets (audit n°3, M5 : un
+/// envoi de 200 Mio en occupait 400 pendant le contrôle).
+pub fn check_audio_shared(shared: axum::body::Bytes) -> Result<AudioInfo, AudioError> {
+    let bytes: &[u8] = &shared;
     if bytes.is_empty() {
         return Err(AudioError::Empty);
     }
     if bytes.len() > MAX_FILE_BYTES {
         return Err(AudioError::TooLarge);
     }
-    let container = sniff(bytes).ok_or(AudioError::UnknownFormat)?;
+    check_source(bytes, Box::new(Cursor::new(shared.clone())))
+}
 
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), MediaSourceStreamOptions::default());
+/// Octets lus au plus sans produire de son (étiquettes, images de pochette, tables d'index) : le
+/// décodeur les garde en mémoire, où de minuscules étiquettes en occupent jusqu'à 25 fois plus
+/// (audit n°5, A1 ; audit n°6, D1n). Laisse passer une pochette de 4 Mio.
+const MAX_SILENT_BYTES: u64 = 4 * 1024 * 1024 + 512 * 1024;
+
+/// Temps de contrôle accordé à un fichier : large pour des heures de son, borné pour un fichier
+/// fait pour durer (audit n°5, A2).
+fn check_budget(len: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(30 + len / (2 * 1024 * 1024))
+}
+
+/// Source qui compte ce qu'elle donne et s'arrête au-delà de [`MAX_SILENT_BYTES`] sans son
+/// décodé, ou quand le temps accordé est écoulé.
+struct Metered {
+    inner: Box<dyn MediaSource>,
+    silent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Read for Metered {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let silent = self.silent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64;
+        if silent > MAX_SILENT_BYTES || crate::activity::heavy::over_budget() {
+            crate::activity::heavy::give_up();
+            return Err(std::io::Error::other("audio check over its limits"));
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Metered {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl MediaSource for Metered {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
+/// [`decode_source`] sous son budget de temps.
+fn check_source(head: &[u8], source: Box<dyn MediaSource>) -> Result<AudioInfo, AudioError> {
+    let budget = check_budget(source.byte_len().unwrap_or(0));
+    crate::activity::heavy::with_budget(budget, || decode_source(head, source)).unwrap_or(Err(AudioError::TooHeavy))
+}
+
+/// Signature (lue sur `head`, le début du fichier), puis décodage complet de `source`.
+fn decode_source(head: &[u8], source: Box<dyn MediaSource>) -> Result<AudioInfo, AudioError> {
+    let container = sniff(head).ok_or(AudioError::UnknownFormat)?;
+
+    let silent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let source: Box<dyn MediaSource> = Box::new(Metered { inner: source, silent: silent.clone() });
+    let source = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension(container.extension());
     let mut reader = symphonia::default::get_probe()
@@ -151,6 +221,11 @@ pub fn check_audio(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
     let mut sample_rate = params.sample_rate.unwrap_or(0);
     let (mut packets, mut bad) = (0u64, 0u64);
     loop {
+        if crate::activity::heavy::over_budget() {
+            return Err(AudioError::TooHeavy);
+        }
+        // Étiquettes lues en route (flux enchaînés) : oubliées au fur et à mesure.
+        while reader.metadata().pop().is_some() {}
         let packet = match reader.next_packet() {
             Ok(Some(p)) => p,
             Ok(None) => break,
@@ -164,6 +239,9 @@ pub fn check_audio(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
         packets += 1;
         match decoder.decode(&packet) {
             Ok(buf) => {
+                if buf.frames() > 0 {
+                    silent.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
                 frames += buf.frames() as u64;
                 if sample_rate == 0 {
                     sample_rate = buf.spec().rate();
@@ -227,6 +305,35 @@ mod tests {
         let mut fake = b"OggS".to_vec();
         fake.extend(std::iter::repeat_n(0x41, 5000));
         assert_eq!(check_audio(&fake), Err(AudioError::Undecodable));
+    }
+
+    /// Audit n°5, A1 : un FLAC bourré d'étiquettes minuscules est refusé sans remplir la mémoire ;
+    /// le même fichier avec une pochette de 4 Mio passe.
+    #[test]
+    fn a_file_stuffed_with_tags_is_refused() {
+        let tone = fixture("tone.flac");
+        // Bloc de métadonnées : type, taille sur 24 bits, contenu ; inséré après STREAMINFO (4 + 38).
+        let with = |kind: u8, content: &[u8], times: usize| {
+            let mut out = tone[..42].to_vec();
+            out[4] &= 0x7F;
+            for _ in 0..times {
+                out.push(kind);
+                out.extend_from_slice(&(content.len() as u32).to_be_bytes()[1..]);
+                out.extend_from_slice(content);
+            }
+            out.extend_from_slice(&tone[42..]);
+            out
+        };
+        // Étiquettes : fournisseur vide, puis des entrées `a=`.
+        let n = 1_500_000u32;
+        let mut tags = vec![0, 0, 0, 0];
+        tags.extend_from_slice(&n.to_le_bytes());
+        for _ in 0..n {
+            tags.extend_from_slice(&[2, 0, 0, 0, b'a', b'=']);
+        }
+        assert_eq!(check_audio(&with(4, &tags, 3)), Err(AudioError::TooHeavy));
+        assert!(check_audio(&with(1, &vec![0; 4 << 20], 1)).is_ok(), "a large but ordinary block");
+        assert!(check_audio(&tone).is_ok());
     }
 
     #[test]

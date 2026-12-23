@@ -261,7 +261,7 @@ pub fn build_map_dto(map: &UniverseMap, places: &[Place], roads: &[Road], visibl
             let mut dto = MapStyleDto::from(s);
             // Contours vectoriels (toutes les cellules ; le brouillard les refait avec son masque).
             if let Some(src) = s.pack.as_ref().and_then(|p| crate::activity::map::vector::source(map.id, map.updated_at, p)) {
-                dto.vector = Some(crate::activity::map::vector::vector_dto(&src, |_| true));
+                dto.vector = Some(src.full_dto());
                 dto.vector_source = Some(VectorSourceRef(src));
             }
             dto

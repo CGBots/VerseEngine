@@ -1,6 +1,6 @@
 use serenity::all::{ChannelId, RoleId, Channel};
 use crate::database::loot_tables::get_loot_table_by_channel_id;
-use crate::loot_table::service::save_table;
+use crate::loot_table::service::{check_entries, save_table};
 use crate::database::places::get_place_by_category_id;
 use crate::database::road::get_road_by_channel_id;
 use crate::database::server::get_server_by_id;
@@ -8,6 +8,11 @@ use crate::discord::poise_structs::{Context, Error};
 use crate::loot_table::execute_loot_table_modal;
 use crate::utility::loot_table_parser::LootTableParser;
 use crate::utility::reply::reply;
+
+/// Administrateur du serveur, ou modérateur de l'univers.
+fn may_edit(moderator_role: Option<u64>, permissions: Option<serenity::all::Permissions>, roles: &[RoleId]) -> bool {
+    permissions.is_some_and(|p| p.administrator()) || moderator_role.is_some_and(|r| roles.contains(&RoleId::new(r)))
+}
 
 #[poise::command(slash_command, guild_only, rename = "loot_table_edit")]
 pub async fn edit(
@@ -20,10 +25,7 @@ pub async fn edit(
     let server = get_server_by_id(guild_id.get()).await?.ok_or("loot_table__server_not_found")?;
 
     let member = ctx.author_member().await.ok_or("loot_table__no_permission")?;
-    let is_admin = member.permissions.map_or(false, |p| p.administrator());
-    let is_mod = server.moderator_role_id.map_or(false, |role_id| member.roles.contains(&RoleId::new(role_id.id)));
-
-    if !is_admin && !is_mod {
+    if !may_edit(server.moderator_role_id.map(|r| r.id), member.permissions, &member.roles) {
         return Err("loot_table__no_permission".into());
     }
 
@@ -73,9 +75,23 @@ pub async fn edit(
     };
 
     if let Some(modal_data) = modal_result {
+        // Le formulaire a pu rester ouvert longtemps : droits relus à l'envoi (audit n°5).
+        let guild = ctx.http().get_guild(guild_id).await?;
+        let now = ctx.http().get_member(guild_id, ctx.author().id).await?;
+        let rights = guild.roles.values().filter(|r| r.id.get() == guild_id.get() || now.roles.contains(&r.id)).fold(serenity::all::Permissions::empty(), |p, r| p | r.permissions);
+        let owner = guild.owner_id == ctx.author().id;
+        if (!owner && !may_edit(server.moderator_role_id.map(|r| r.id), Some(rights), &now.roles)) || crate::characters::ban::active(server.universe_id, ctx.author().id.get()).is_some() {
+            return Err("loot_table__no_permission".into());
+        }
         let entries = LootTableParser::parse(&modal_data.content, server.universe_id).await;
         match entries {
             Ok(entries) => {
+                // Mêmes bornes que l'éditeur de l'activité (audit n°5, E1).
+                if let Err(invalid) = check_entries(&entries, rate_limit, delay) {
+                    let text = crate::translation::get(ctx, crate::activity::place_admin::rule_key(invalid.rule), None, None);
+                    ctx.send(poise::CreateReply::default().content(text).ephemeral(true)).await?;
+                    return Ok(());
+                }
                 // Même enregistrement que l'éditeur de l'activité (dernières fouilles conservées).
                 save_table(server.universe_id, channel_id_u64, entries, modal_data.content, rate_limit, delay).await?;
 

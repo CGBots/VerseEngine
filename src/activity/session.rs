@@ -127,6 +127,12 @@ impl SessionStore {
         Some(session)
     }
 
+    /// Ce joueur a-t-il encore une session ouverte dans cet univers ?
+    pub fn is_open(&self, user_id: u64, universe_id: ObjectId) -> bool {
+        let now = Instant::now();
+        self.sessions.read().unwrap_or_else(|p| p.into_inner()).values().any(|s| s.user_id == user_id && s.universe_id == Some(universe_id) && s.expires_at > now)
+    }
+
     /// Droits revérifiés : la session repart pour une durée entière.
     pub fn extend(&self, token: &str, access: AccessLevel) -> Option<Session> {
         let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
