@@ -177,6 +177,11 @@ impl SessionStore {
         self.sessions.write().unwrap_or_else(|p| p.into_inner()).insert(key, session);
     }
 
+    /// Le bot n'est plus sur le serveur `guild_id` : ses sessions sont closes.
+    pub fn close_guild(&self, guild_id: u64) {
+        self.sessions.write().unwrap_or_else(|p| p.into_inner()).retain(|_, s| s.guild_id != guild_id);
+    }
+
     /// Session close (le joueur n'est plus membre du serveur).
     pub fn revoke(&self, token: &str) {
         self.sessions.write().unwrap_or_else(|p| p.into_inner()).remove(&digest(token));
@@ -201,6 +206,13 @@ pub fn detach_guild(guild_id: u64) {
 pub fn recheck(guild_id: u64, user_id: Option<u64>) {
     if let Some(store) = ACTIVE.get() {
         store.recheck(guild_id, user_id);
+    }
+}
+
+/// Le bot n'est plus sur ce serveur. Sans activité démarrée, ne fait rien.
+pub fn close_guild(guild_id: u64) {
+    if let Some(store) = ACTIVE.get() {
+        store.close_guild(guild_id);
     }
 }
 
@@ -229,6 +241,17 @@ pub(crate) fn test_session(user_id: u64) -> Session {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    /// Audit n°11, N1 : le bot est retiré d'un serveur, ses sessions sont closes aussitôt.
+    #[test]
+    fn a_server_without_the_bot_has_no_session_left() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let gone = store.create(Session { guild_id: 5, ..test_session(1) });
+        let other = store.create(Session { guild_id: 6, instance_id: "i-2".into(), ..test_session(1) });
+        store.close_guild(5);
+        assert!(store.get(&gone).is_none());
+        assert!(store.get(&other).is_some());
+    }
 
     #[test]
     fn linking_a_guild_updates_its_sessions_without_universe_only() {
