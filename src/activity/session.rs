@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::activity::permissions::AccessLevel;
 
-const MAX_SESSIONS: usize = 50_000;
+pub const MAX_SESSIONS: usize = 50_000;
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -71,6 +71,12 @@ impl SessionStore {
     pub fn new(ttl: Duration) -> Self { Self { ttl, sessions: RwLock::new(HashMap::new()) } }
 
     pub fn ttl(&self) -> Duration { self.ttl }
+
+    /// Sessions encore valides.
+    pub fn count(&self) -> usize {
+        let now = Instant::now();
+        self.sessions.read().unwrap_or_else(|p| p.into_inner()).values().filter(|s| s.expires_at > now).count()
+    }
 
     /// Crée une session et renvoie le jeton en clair (à transmettre une seule fois au client).
     pub fn create(&self, mut session: Session) -> String {

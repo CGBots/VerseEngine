@@ -84,6 +84,27 @@ async fn state() -> Option<&'static Backups> {
     STATE.get_or_init(init).await.as_ref()
 }
 
+/// Dernières sauvegardes réussies et place restante, pour les sondes.
+pub struct Status {
+    /// Secondes UNIX du début de la dernière sauvegarde de la base, puis des fichiers audio.
+    pub last_base: Option<i64>,
+    pub last_music: Option<i64>,
+    pub free_bytes: Option<u64>,
+}
+
+/// `None` : pas encore initialisées. `Some(None)` : désactivées.
+pub async fn status() -> Option<Option<Status>> {
+    let Some(b) = STATE.get()? else { return Some(None) };
+    let dir = b.cfg.dir.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let entries = dump::list(&dir).unwrap_or_default();
+        let last = |music: bool| entries.iter().filter(|e| e.reason.is_music() == music).map(|e| e.started_at.timestamp()).max();
+        let free = rustix::fs::statvfs(&dir).ok().map(|s| s.f_bavail.saturating_mul(s.f_frsize));
+        Status { last_base: last(false), last_music: last(true), free_bytes: free }
+    });
+    read.await.ok().map(Some)
+}
+
 /// Prend une sauvegarde puis applique la rétention. Le verrou doit être tenu par l'appelant.
 async fn backup_and_prune(b: &Backups, reason: Reason, label: &Label, scope: &dump::Scope) -> bool {
     let started = Instant::now();

@@ -31,6 +31,7 @@ mod backup;
 mod erasure;
 mod personal_data;
 mod license;
+mod metrics;
 mod stats_admin;
 mod shuttle;
 mod property;

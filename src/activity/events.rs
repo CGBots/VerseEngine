@@ -302,6 +302,11 @@ impl Hub {
         self.sender.subscribe()
     }
 
+    /// Connexions temps réel ouvertes.
+    pub fn connections(&self) -> usize {
+        self.sender.receiver_count()
+    }
+
     pub fn publish(&self, event: Event) {
         // Aucune WebSocket ouverte : rien à faire.
         let _ = self.sender.send(event);

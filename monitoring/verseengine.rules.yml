@@ -1,0 +1,80 @@
+# Alertes de départ : les seuils sont à ajuster après quelques semaines de mesures.
+groups:
+  - name: verseengine
+    rules:
+      - alert: VerseEngineArrete
+        expr: up{job="verseengine"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "Le bot ne répond plus" }
+
+      - alert: VerseEngineRedemarreEnBoucle
+        expr: changes(process_start_time_seconds{job="verseengine"}[30m]) > 2
+        labels: { severity: critical }
+        annotations: { summary: "Le bot redémarre en boucle" }
+
+      - alert: VerseEngineBaseInjoignable
+        expr: ve_database_up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "MongoDB ne répond plus au bot" }
+
+      - alert: VerseEngineDiscordDeconnecte
+        expr: ve_discord_connected == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "Le bot n'est plus connecté à Discord" }
+
+      - alert: VerseEngineOperationsEnRetard
+        expr: ve_operations_overdue > 0 or ve_queue_blocked == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "File {{ $labels.kind }} bloquée : des opérations échues ne se terminent pas" }
+
+      - alert: VerseEngineErreurs
+        expr: sum(rate(ve_http_requests_total{status="5xx"}[5m])) > 0.1 or sum(rate(ve_commands_total{result="error"}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Pannes répétées dans l'activité ou les commandes" }
+
+      - alert: VerseEngineActiviteLente
+        expr: histogram_quantile(0.95, sum by (le) (rate(ve_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Une requête de l'activité sur vingt dépasse 1 seconde" }
+
+      - alert: VerseEngineConnexionsBase
+        expr: histogram_quantile(0.95, sum by (le) (rate(ve_database_connection_wait_seconds_bucket[5m]))) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Le bot attend des connexions à MongoDB (MONGODB_MAX_POOL)" }
+
+      - alert: VerseEngineSauvegardeAncienne
+        expr: time() - ve_backup_last_success_timestamp_seconds{kind="base"} > 3 * 3600
+        for: 10m
+        labels: { severity: critical }
+        annotations: { summary: "Aucune sauvegarde réussie depuis plus de 3 heures" }
+
+      - alert: VerseEngineSauvegardesDesactivees
+        expr: ve_backup_enabled == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations: { summary: "Les sauvegardes automatiques sont désactivées" }
+
+      - alert: VerseEngineDisqueSauvegardes
+        expr: ve_backup_disk_free_bytes < 5e9
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Moins de 5 Go libres pour les sauvegardes" }
+
+      - alert: VerseEngineMachineChargee
+        expr: ve_host_load5 / ve_host_cpus > 1.5 or ve_host_memory_available_bytes / ve_host_memory_total_bytes < 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Machine saturée : processeur ou mémoire" }
+
+      - alert: VerseEngineExporterArrete
+        expr: up{job=~"verseengine-.+"} == 0 or mongodb_up == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Exporter {{ $labels.job }} en panne" }

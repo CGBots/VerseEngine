@@ -1,0 +1,24 @@
+# À recopier dans le prometheus.yml du serveur central. Remplacer 10.0.0.2 par MONITORING_BIND.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - verseengine.rules.yml
+
+scrape_configs:
+  - job_name: verseengine
+    scrape_timeout: 10s
+    authorization:
+      # Fichier qui ne contient que la valeur de METRICS_TOKEN.
+      credentials_file: /etc/prometheus/verseengine.token
+    static_configs:
+      - targets: ["10.0.0.2:9464"]
+
+  - job_name: verseengine-host
+    static_configs:
+      - targets: ["10.0.0.2:9100"]
+
+  - job_name: verseengine-mongodb
+    static_configs:
+      - targets: ["10.0.0.2:9216"]

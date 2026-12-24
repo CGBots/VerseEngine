@@ -169,6 +169,8 @@ Ensuite, dans Discord : rejoignez un salon vocal d'un serveur relié à un unive
 - `activity: change stream ouvert` pour chaque collection suivie ;
 - `activity: session ouverte` à chaque connexion d'un joueur.
 
+Pour suivre le service dans la durée (Prometheus, Grafana) : `docs/MONITORING.md`.
+
 ## 6. Limites connues
 
 - Les sessions sont en mémoire et en base (`activity_sessions`, empreinte du jeton seulement, effacées à expiration) : un redémarrage du bot ne déconnecte pas les joueurs. Une seule instance du bot doit tourner, car les files de voyage, craft et loot sont aussi en mémoire.
