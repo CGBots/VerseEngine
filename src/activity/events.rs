@@ -221,6 +221,18 @@ pub async fn notify_access_changed(guild_id: u64, user_id: Option<u64>) {
     hub.publish(Event { kind: EventKind::AccessUpdated, universe_id: Some(server.universe_id), users: user_id.into_iter().collect() });
 }
 
+/// Le bot n'est plus sur ce serveur : ses sessions d'activité sont closes tout de suite, en mémoire et
+/// en base, et ses connexions temps réel coupées (audit n°11, N1). Sans cela, elles gardaient l'accès
+/// à l'univers jusqu'à leur expiration : Discord ne répond plus rien sur ses membres.
+pub async fn close_guild(guild_id: u64) {
+    crate::activity::discord_api::forget_server(guild_id);
+    crate::activity::session::close_guild(guild_id);
+    if let Err(e) = crate::database::activity_sessions::delete_guild(guild_id).await {
+        tracing::warn!(guild = guild_id, error = %e, "activity: sessions d'un serveur quitté non effacées en base");
+    }
+    notify_access_changed(guild_id, None).await;
+}
+
 /// Réglages de l'univers changés hors de l'activité (`/univers vitesse`) : horloge à relire.
 pub fn notify_universe_updated(universe_id: ObjectId) {
     if let Some(hub) = ACTIVE_HUB.get() {

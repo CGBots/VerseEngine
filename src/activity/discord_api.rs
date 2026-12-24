@@ -115,6 +115,23 @@ pub fn forget_member(guild_id: u64, user_id: u64) { MEMBER_ROLES.remove(&(guild_
 /// Rôles ou propriétaire d'un serveur changés : relus chez Discord à la prochaine vérification.
 pub fn forget_guild(guild_id: u64) { GUILD_ROLES.remove(&guild_id); }
 
+/// Le bot n'est plus sur ce serveur : plus rien n'en est gardé.
+pub fn forget_server(guild_id: u64) {
+    MEMBER_ROLES.remove_where(|(g, _)| *g == guild_id);
+    GUILD_ROLES.remove(&guild_id);
+}
+
+/// Réponse de Discord qui dit que le membre ou le serveur n'est plus là : introuvable, ou accès
+/// refusé parce que le bot a quitté le serveur (`50001`). Tout autre échec est une panne : les droits
+/// déjà connus restent (audit n°11, N1).
+fn is_gone(status: u16, code: isize) -> bool {
+    status == 404 || (status == 403 && code == 50001)
+}
+
+fn gone(e: &serenity::Error) -> bool {
+    matches!(e, serenity::Error::Http(serenity::all::HttpError::UnsuccessfulRequest(r)) if is_gone(r.status_code.as_u16(), r.error.code as isize))
+}
+
 /// Petit cache à durée de vie fixe. Une valeur lue avant un oubli n'y entre pas après lui
 /// (génération), pour qu'une lecture lente ne rétablisse pas des droits retirés entre-temps.
 pub struct TtlCache<K, V> {
@@ -150,6 +167,12 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlCache<K, V> {
         let mut entries = self.lock();
         entries.0 += 1;
         entries.1.remove(key);
+    }
+
+    pub fn remove_where(&self, gone: impl Fn(&K) -> bool) {
+        let mut entries = self.lock();
+        entries.0 += 1;
+        entries.1.retain(|k, _| !gone(k));
     }
 }
 
@@ -262,25 +285,29 @@ impl DiscordGateway for LiveDiscord {
                             MEMBER_ROLES.put(generation, (guild_id, user_id), roles.clone());
                             Ok(Some(roles))
                         }
-                        Err(serenity::Error::Http(serenity::all::HttpError::UnsuccessfulRequest(e))) if e.status_code.as_u16() == 404 => Ok(None),
+                        Err(e) if gone(&e) => Ok(None),
                         Err(e) => Err(upstream(e)),
                     },
                 }
             };
             let server = async {
                 match GUILD_ROLES.get(&guild_id) {
-                    Ok(v) => Ok(v),
+                    Ok(v) => Ok(Some(v)),
                     Err(generation) => {
-                        let g = self.bot_http.get_guild(guild).await.map_err(upstream)?;
+                        let g = match self.bot_http.get_guild(guild).await {
+                            Ok(g) => g,
+                            Err(e) if gone(&e) => return Ok(None),
+                            Err(e) => return Err(upstream(e)),
+                        };
                         let v = (g.owner_id.get(), g.roles.values().map(|r| (r.id.get(), r.permissions.bits())).collect::<Vec<_>>());
                         GUILD_ROLES.put(generation, guild_id, v.clone());
-                        Ok(v)
+                        Ok(Some(v))
                     }
                 }
             };
             let (member, server) = tokio::join!(member, server);
             let Some(roles) = member? else { return Ok(None) };
-            let (guild_owner_id, guild_roles) = server?;
+            let Some((guild_owner_id, guild_roles)) = server? else { return Ok(None) };
             Ok(Some(MemberInfo { roles, guild_owner_id, guild_roles }))
         })
     }
@@ -319,6 +346,30 @@ impl DiscordGateway for LiveDiscord {
 #[cfg(test)]
 mod ttl_tests {
     use super::*;
+
+    /// Audit n°11, N1 : un bot retiré du serveur reçoit « accès refusé », ce n'est pas une panne.
+    #[test]
+    fn a_server_the_bot_has_left_is_not_an_outage() {
+        assert!(is_gone(404, 10007), "unknown member");
+        assert!(is_gone(404, 10004), "unknown server");
+        assert!(is_gone(403, 50001), "missing access");
+        for (status, code) in [(401, 0), (403, 0), (403, 50013), (429, 0), (500, 0), (503, 0)] {
+            assert!(!is_gone(status, code), "{status} {code}");
+        }
+    }
+
+    #[test]
+    fn a_server_is_forgotten_with_all_its_members() {
+        let cache = TtlCache::new(Duration::from_secs(60));
+        for key in [(1, 10), (1, 11), (2, 10)] {
+            cache.put(0, key, ());
+        }
+        let slow = cache.get(&(1, 12)).unwrap_err();
+        cache.remove_where(|(g, _)| *g == 1);
+        cache.put(slow, (1, 12), ());
+        assert!([(1, 10), (1, 11), (1, 12)].iter().all(|k| cache.get(k).is_err()));
+        assert!(cache.get(&(2, 10)).is_ok());
+    }
 
     #[test]
     fn entries_expire_after_their_ttl() {

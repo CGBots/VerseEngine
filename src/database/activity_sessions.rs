@@ -64,6 +64,11 @@ pub async fn delete(token: &str) -> mongodb::error::Result<()> {
     collection().await.delete_one(doc! {"_id": token_digest(token)}).await.map(|_| ())
 }
 
+/// Efface les sessions d'un serveur que le bot a quitté.
+pub async fn delete_guild(guild_id: u64) -> mongodb::error::Result<()> {
+    collection().await.delete_many(doc! {"guild_id": guild_id.to_string()}).await.map(|_| ())
+}
+
 /// Remet en mémoire les sessions encore valides. L'univers est relu : le serveur a pu être relié.
 pub async fn restore_all(store: &SessionStore) -> mongodb::error::Result<usize> {
     use futures::TryStreamExt;
@@ -115,6 +120,28 @@ mod tests {
             assert!(after.get(&old).is_none());
             assert!(after.get(&token).unwrap().recheck.is_some(), "rights are read again (audit n°9, G4)");
             collection().await.delete_many(doc! {"user_id": user.to_string()}).await.unwrap();
+        });
+    }
+
+    /// Audit n°11, N1.
+    #[test]
+    #[ignore = "integration test: needs a running MongoDB replica set (MONGODB_* env vars); run with --ignored"]
+    fn a_server_without_the_bot_is_not_found_again() {
+        block_on(async {
+            let (user, left, kept) = (random_id(), random_id(), random_id());
+            let store = SessionStore::new(Duration::from_secs(60));
+            let mut tokens = vec![];
+            for (guild_id, instance) in [(left, "i-1"), (kept, "i-2")] {
+                let t = store.create(Session { guild_id, instance_id: instance.into(), ..test_session(user) });
+                save(&t, &store.get(&t).unwrap()).await.unwrap();
+                tokens.push(t);
+            }
+            delete_guild(left).await.unwrap();
+            let after = SessionStore::new(Duration::from_secs(60));
+            restore_all(&after).await.unwrap();
+            assert!(after.get(&tokens[0]).is_none());
+            assert!(after.get(&tokens[1]).is_some());
+            delete_guild(kept).await.unwrap();
         });
     }
 }

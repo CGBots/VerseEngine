@@ -1755,6 +1755,8 @@ enum ClientMessage {
 /// plus membre du serveur, la session est close ; une erreur de Discord garde la session telle
 /// quelle (les routes admin revérifient chacune).
 async fn recheck_access(state: &AppState, token: &str, s: &Session, asked: std::time::Instant) -> Option<Session> {
+    // Déjà close (serveur quitté par le bot) : Discord n'a rien à en dire.
+    state.sessions.get(token)?;
     match access_since(state, s, asked).await {
         Ok(Some(access)) => {
             state.sessions.rechecked(token, asked);
@@ -1898,7 +1900,8 @@ async fn ws_session(state: AppState, mut socket: WebSocket) {
                         }
                     }
                 }
-                if session.expires_at <= std::time::Instant::now() { break; }
+                // Expirée, ou close entre-temps.
+                if session.expires_at <= std::time::Instant::now() || state.sessions.get(&token).is_none() { break; }
                 if socket.send(Message::Text(json!({"type": "heartbeat", "server_time": now_secs()}).to_string().into())).await.is_err() { break; }
             }
             event = events.recv() => {
