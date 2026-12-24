@@ -131,7 +131,9 @@ async fn collection() -> Collection<AuditEntry> {
 }
 
 pub async fn insert(entry: &AuditEntry) -> mongodb::error::Result<()> {
-    collection().await.insert_one(entry).await.map(|_| ())
+    collection().await.insert_one(entry).await?;
+    crate::metrics::counters::action(&entry.kind);
+    Ok(())
 }
 
 /// Entrées correspondant à `query`, la plus récente d'abord, `skip` puis au plus `limit`.

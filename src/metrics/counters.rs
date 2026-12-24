@@ -101,6 +101,25 @@ pub fn component(user_id: u64, guild_id: Option<u64>) {
     seen(user_id, guild_id);
 }
 
+// --- Actions de jeu ------------------------------------------------------------------------------
+
+/// Présentes dès le démarrage, à zéro : Prometheus ne voit pas la première hausse d'une série qui
+/// vient d'apparaître.
+const MAIN_ACTIONS: [&str; 10] = ["craft.done", "craft.start", "farm.done", "farm.start", "shop.buy", "shop.sell", "theft.done", "trade.done", "travel.arrive", "travel.start"];
+
+static ACTIONS: LazyLock<Mutex<BTreeMap<String, u64>>> = LazyLock::new(|| Mutex::new(MAIN_ACTIONS.iter().map(|k| (k.to_string(), 0)).collect()));
+
+/// Une entrée vient d'être écrite au journal. Les sortes sont fixées par le code du bot.
+pub fn action(kind: &str) {
+    let mut actions = lock(&ACTIONS);
+    match actions.get_mut(kind) {
+        Some(n) => *n += 1,
+        None => {
+            actions.insert(kind.to_string(), 1);
+        }
+    }
+}
+
 // --- Requêtes de l'activité ----------------------------------------------------------------------
 
 /// Bornes des durées, en secondes.
@@ -173,6 +192,10 @@ pub(super) fn write(page: &mut Page) {
     let labels: Vec<_> = commands.iter().flat_map(|(name, n)| RESULTS.iter().zip(n).filter(|(_, n)| **n > 0).map(move |(r, n)| ([("command", name.as_str()), ("result", *r)], *n))).collect();
     let values: Vec<(super::text::Labels, f64)> = labels.iter().map(|(l, n)| (l.as_slice(), *n as f64)).collect();
     page.counters("ve_commands_total", "Commandes Discord : ok, refused (règle du jeu ou droits), error (panne).", &values);
+    let actions = lock(&ACTIONS).clone();
+    let labels: Vec<_> = actions.iter().map(|(kind, n)| ([("kind", kind.as_str())], *n as f64)).collect();
+    let values: Vec<(super::text::Labels, f64)> = labels.iter().map(|(l, n)| (l.as_slice(), *n)).collect();
+    page.counters("ve_actions_total", "Entrées écrites au journal du jeu, par sorte (farm : fouilles).", &values);
     page.counter("ve_components_total", "Boutons, menus et fenêtres Discord utilisés.", COMPONENTS.load(Relaxed) as f64);
     let statuses: Vec<_> = ["1xx", "2xx", "3xx", "4xx", "5xx"].iter().zip(&STATUSES).map(|(s, n)| ([("status", *s)], n.load(Relaxed) as f64)).collect();
     let values: Vec<(super::text::Labels, f64)> = statuses.iter().map(|(l, n)| (l.as_slice(), *n)).collect();
