@@ -159,6 +159,7 @@ pub fn spawn(bot_http: Arc<Http>) {
         }
         state.hub.start_watchers();
         session::activate(state.sessions.clone());
+        crate::metrics::activity_started(&state);
         let mut app = http::router(state);
         if let Some(dir) = cfg.static_dir.as_ref().filter(|d| d.is_dir()) {
             app = app.fallback_service(static_files(dir));

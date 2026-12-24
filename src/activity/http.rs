@@ -138,8 +138,10 @@ async fn log_api_errors(source: ClientSource, req: axum::extract::Request, next:
     let method = req.method().clone();
     // Chemin coupé et débit borné par origine : un anonyme ne remplit pas le journal (audit n°5, A5).
     let path: String = req.uri().path().chars().take(MAX_LOGGED_PATH).collect();
+    let started = std::time::Instant::now();
     let res = next.run(req).await;
     let status = res.status();
+    crate::metrics::counters::request(status.as_u16(), started.elapsed());
     if status.is_server_error() {
         tracing::error!(%method, %path, %status, "activity: réponse en erreur");
     } else if status.is_client_error() && status != StatusCode::UNAUTHORIZED && refusals_logged().check(&source.0).is_ok() {
@@ -309,6 +311,7 @@ impl FromRequestParts<AppState> for Authed {
                 return Err(ApiError::forbidden("ban__active"));
             }
         }
+        crate::metrics::counters::seen(session.user_id, Some(session.guild_id));
         Ok(Authed(session))
     }
 }

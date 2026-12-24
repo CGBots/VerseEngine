@@ -1,6 +1,7 @@
 //! Limitation de débit en mémoire (seau à jetons par clé).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -17,18 +18,26 @@ pub struct RateLimiter {
     capacity: f64,
     refill_per_sec: f64,
     buckets: Mutex<HashMap<String, Bucket>>,
+    /// Refus depuis le démarrage, pour les sondes.
+    refused: AtomicU64,
 }
 
 impl RateLimiter {
     /// `capacity` = rafale max, `refill_per_sec` = débit soutenu.
     pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
-        Self { capacity: capacity as f64, refill_per_sec, buckets: Mutex::new(HashMap::new()) }
+        Self { capacity: capacity as f64, refill_per_sec, buckets: Mutex::new(HashMap::new()), refused: AtomicU64::new(0) }
     }
 
     pub fn check(&self, key: &str) -> Result<(), Duration> { self.check_at(key, Instant::now()) }
 
+    pub fn refused(&self) -> u64 { self.refused.load(Ordering::Relaxed) }
+
     /// Consomme un jeton ; en cas de refus, renvoie le délai avant le prochain jeton.
     pub fn check_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        self.take(key, now).inspect_err(|_| { self.refused.fetch_add(1, Ordering::Relaxed); })
+    }
+
+    fn take(&self, key: &str, now: Instant) -> Result<(), Duration> {
         let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
         if buckets.len() >= MAX_KEYS && !buckets.contains_key(key) {
             // Purge des seaux pleins (inactifs) pour borner la mémoire.

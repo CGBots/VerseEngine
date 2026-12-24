@@ -25,6 +25,14 @@ pub fn is_online(universe_id: ObjectId, user_id: u64) -> bool {
     registry().contains_key(&(universe_id, user_id))
 }
 
+/// Joueurs qui ont l'activité ouverte, et univers où elle l'est.
+pub fn counts() -> (usize, usize) {
+    let map = registry();
+    let players: std::collections::HashSet<u64> = map.keys().map(|(_, user)| *user).collect();
+    let universes: std::collections::HashSet<ObjectId> = map.keys().map(|(universe, _)| *universe).collect();
+    (players.len(), universes.len())
+}
+
 /// Connexion d'un joueur, comptée tant qu'elle vit.
 pub struct Online {
     key: Key,

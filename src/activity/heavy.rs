@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,23 @@ pub const PLAN_BUDGET: Duration = Duration::from_secs(30);
 /// Calculs d'import en même temps pour tout le bot : la moitié des cœurs (au moins 2), pour que
 /// les imports ne prennent jamais toute la machine.
 static QUEUE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(slots())));
+
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static TOO_HEAVY: AtomicU64 = AtomicU64::new(0);
+
+/// État de la file, pour les sondes.
+pub struct Load {
+    pub running: usize,
+    pub slots: usize,
+    /// Refus depuis le démarrage : pas de place à temps, budget dépassé.
+    pub busy: u64,
+    pub too_heavy: u64,
+}
+
+pub fn load() -> Load {
+    let slots = slots();
+    Load { running: slots.saturating_sub(QUEUE.available_permits()), slots, busy: BUSY.load(Ordering::Relaxed), too_heavy: TOO_HEAVY.load(Ordering::Relaxed) }
+}
 
 /// Une place par personne : un même compte n'a qu'un calcul d'import à la fois.
 static PER_USER: LazyLock<Mutex<HashMap<u64, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
@@ -125,7 +143,10 @@ pub async fn run<T: Send + 'static>(user_id: u64, limit: Duration, f: impl FnOnc
         Ok::<_, tokio::sync::AcquireError>((mine, permit))
     })
     .await
-    .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "activity__import_busy"))?
+    .map_err(|_| {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "activity__import_busy")
+    })?
     .map_err(|_| ApiError::internal())?;
     let result = tokio::task::spawn_blocking(move || {
         let _permits = (permit, mine, slot);
@@ -133,7 +154,10 @@ pub async fn run<T: Send + 'static>(user_id: u64, limit: Duration, f: impl FnOnc
     })
     .await
     .map_err(|_| ApiError::internal())?;
-    result.map_err(|TooHeavy| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "activity__import_too_heavy"))
+    result.map_err(|TooHeavy| {
+        TOO_HEAVY.fetch_add(1, Ordering::Relaxed);
+        ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "activity__import_too_heavy")
+    })
 }
 
 #[cfg(test)]

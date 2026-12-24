@@ -104,6 +104,19 @@ pub fn all_commands() -> Vec<poise::Command<Data, crate::discord::poise_structs:
     vec![ping(), universe(), start(), place(), road(), character(), travel(), item(), loot_table(), loot(), recipe(), teleport(), trade(), steal(), journal(), shop(), adminshop(), dashboard(), stat(), shuttle(), adminshuttle(), property(), adminproperty(), crate::weather::command::weather(), crate::personal_data::my_data(), crate::license::license()]
 }
 
+/// Commande refusée ou en panne, pour les sondes.
+fn count_failure(error: &poise::FrameworkError<'_, Data, crate::discord::poise_structs::Error>) {
+    use crate::metrics::counters::{command_failed, command_panicked};
+    let Some(ctx) = error.ctx() else { return };
+    let name = &ctx.command().qualified_name;
+    match error {
+        poise::FrameworkError::Command { error, .. } => command_failed(name, Some(&error.to_string())),
+        poise::FrameworkError::CommandCheckFailed { error: Some(error), .. } => command_failed(name, Some(&error.to_string())),
+        poise::FrameworkError::CommandPanic { .. } => command_panicked(name),
+        _ => command_failed(name, None),
+    }
+}
+
 pub async fn connect_bot() -> Result<Client, ()>{
     tracing_subscriber::fmt::init();
     
@@ -137,8 +150,11 @@ pub async fn connect_bot() -> Result<Client, ()>{
                     Ok(true)
                 })
             }),
+            pre_command: |ctx| Box::pin(async move { crate::metrics::counters::seen(ctx.author().id.get(), ctx.guild_id().map(|g| g.get())) }),
+            post_command: |ctx| Box::pin(async move { crate::metrics::counters::command_done(&ctx.command().qualified_name) }),
             on_error: |error| {
                 Box::pin(async move {
+                    count_failure(&error);
                     match error {
                         poise::FrameworkError::Command { ctx, error, .. } => {
                             let _ = crate::utility::reply::reply(ctx, Err(error)).await;
@@ -156,6 +172,7 @@ pub async fn connect_bot() -> Result<Client, ()>{
         })
         .setup(|ctx, _ready, framework| {
             Box::pin(async move {
+                crate::metrics::discord_ready(ctx.cache.clone(), framework.shard_manager().clone());
                 // Conserve la commande « Launch » de l'activité (voir commands_registration).
                 crate::discord::commands_registration::register_globally(&ctx.http, &framework.options().commands).await?;
                 Ok(Data {translations})
@@ -211,6 +228,9 @@ pub async fn connect_bot() -> Result<Client, ()>{
             let mut http_client = crate::loot::logic::HTTP_CLIENT.lock().await;
             *http_client = Some(client.http.clone());
         }
+
+        // Sondes de surveillance (no-op si METRICS_BIND n'est pas défini).
+        crate::metrics::spawn();
 
         // API de l'activité Discord (no-op si ACTIVITY_ENABLED n'est pas défini).
         crate::activity::spawn(client.http.clone());

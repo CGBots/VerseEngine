@@ -206,6 +206,12 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        // Les commandes sont comptées par poise (`connect_bot`).
+        match &interaction {
+            Interaction::Component(c) => crate::metrics::counters::component(c.user.id.get(), c.guild_id.map(|g| g.get())),
+            Interaction::Modal(m) => crate::metrics::counters::component(m.user.id.get(), m.guild_id.map(|g| g.get())),
+            _ => {}
+        }
         if let Some(modal) = interaction.as_modal_submit() {
             let modal_data = modal.data.custom_id.as_str();
             // Les autres fenêtres sont attendues par leur commande (collecteur), déjà contrôlée.

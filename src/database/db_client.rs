@@ -54,6 +54,7 @@ pub async fn connect_db() -> anyhow::Result<mongodb::Client> {
     let mut options = mongodb::options::ClientOptions::parse(&url).await.with_context(|| format!("invalid MongoDB settings for {host}:{port}"))?;
     // Le pilote n'ouvre que 10 connexions par défaut, pour tous les univers à la fois (audit n°5, D1).
     options.max_pool_size = Some(max_pool_size(env::var("MONGODB_MAX_POOL").ok().as_deref()));
+    crate::metrics::counters::watch_pool(&mut options);
     let client = mongodb::Client::with_options(options)
         .with_context(|| format!("cannot create the MongoDB client for {host}:{port}"))?;
 

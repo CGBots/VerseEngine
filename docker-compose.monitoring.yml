@@ -1,0 +1,57 @@
+# Sondes de surveillance, à ajouter au compose principal (docs/MONITORING.md) :
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+#
+# MONITORING_BIND : adresse privée (VPN, réseau local) par laquelle le serveur Prometheus arrive.
+# Jamais une adresse publique : les deux exporters n'ont pas de mot de passe, et les ports publiés
+# par Docker passent outre les règles d'ufw.
+
+services:
+  # Le bot lui-même : joueurs, opérations, univers, activité…
+  bot:
+    environment:
+      METRICS_BIND: 0.0.0.0:9464
+      METRICS_TOKEN: ${METRICS_TOKEN:?Renseignez METRICS_TOKEN dans .env}
+    ports:
+      - "${MONITORING_BIND:-127.0.0.1}:9464:9464"
+
+  # La machine : processeur, mémoire, disques, réseau.
+  node-exporter:
+    image: prom/node-exporter:v1.11.1
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=${MONITORING_BIND:-127.0.0.1}:9100
+    network_mode: host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # MongoDB : latences, connexions, cache, réplication.
+  mongodb-exporter:
+    image: percona/mongodb_exporter:0.49.0
+    command:
+      - --mongodb.uri=mongodb://mongo:27017/admin?authSource=admin
+      - --collector.diagnosticdata
+      - --collector.replicasetstatus
+      - --collector.dbstats
+    environment:
+      MONGODB_USER: ${MONITORING_MONGODB_USER:-monitoring}
+      MONGODB_PASSWORD: ${MONITORING_MONGODB_PASSWORD:?Renseignez MONITORING_MONGODB_PASSWORD dans .env}
+    ports:
+      - "${MONITORING_BIND:-127.0.0.1}:9216:9216"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    restart: unless-stopped
