@@ -53,6 +53,7 @@ Sans Docker : `METRICS_BIND=127.0.0.1:9464` suffit pour lire la page en local (`
 | `ve_active_players{window}` | Joueurs qui ont agi (commande, bouton, activité) depuis `5m`, `1h`, `24h` |
 | `ve_activity_players`, `ve_activity_universes`, `ve_activity_connections` | Joueurs qui ont l'activité ouverte, univers concernés, connexions |
 | `ve_operations{kind}` | Opérations en cours : `travel` (par groupe), `craft`, `search`, `trade`, `theft`, `intrusion`, `shuttle`, `provisioning` |
+| `ve_actions_total{kind}` | Actions jouées, comptées à leur écriture au journal : `farm.done` (fouille), `craft.done`, `travel.start`, `trade.done`, `theft.done`… |
 | `ve_operations_overdue{kind}`, `ve_queue_blocked{kind}` | Opérations échues non terminées, file bloquée |
 | `ve_universes`, `ve_active_universes{window}`, `ve_characters` | Univers créés, univers où l'on joue, personnages |
 | `ve_servers{state}`, `ve_active_servers{window}` | Serveurs Discord : `installed` (le bot y est), `linked` (reliés à un univers), actifs |
@@ -67,12 +68,15 @@ Sans Docker : `METRICS_BIND=127.0.0.1:9464` suffit pour lire la page en local (`
 | `ve_container_memory_*`, `process_*`, `ve_tasks`, `ve_tasks_waiting` | Ressources du bot |
 | `ve_build_info{version,edition}` | Version en service |
 
+`ve_operations` ne montre que ce qui est en cours au moment de la lecture : une fouille immédiate ou une fabrication de quelques secondes n'y paraît pas, `ve_actions_total` la compte.
+
 Les fenêtres d'activité et les totaux repartent de zéro au redémarrage du bot : `24h` n'est complet qu'après 24 heures. Prometheus gère seul la remise à zéro des totaux (`rate`, `increase`). Si la base ne répond pas, les mesures qui en viennent sont absentes et `ve_database_up` vaut 0.
 
 ## Requêtes utiles dans Grafana
 
 ```promql
 ve_active_players{window="5m"}                                            # joueurs actifs
+sum by (kind) (increase(ve_actions_total{kind=~"farm.done|craft.done|travel.start"}[1h]))   # actions par heure
 sum(ve_operations)                                                        # opérations en cours
 100 * (1 - avg(rate(ve_host_cpu_seconds_total{mode="idle"}[5m])) / avg(ve_host_cpus))   # processeur, en %
 topk(10, sum by (command) (increase(ve_commands_total[24h])))             # commandes les plus utilisées

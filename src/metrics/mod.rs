@@ -143,6 +143,7 @@ mod tests {
     #[ignore = "integration test: needs a running MongoDB (MONGODB_* env vars); run with --ignored"]
     fn the_page_is_readable_by_prometheus() {
         crate::test_support::block_on(async {
+            crate::audit::Audit::new(mongodb::bson::oid::ObjectId::new(), "test.metrics").write().await.unwrap();
             let req = Request::builder().uri("/metrics").header("authorization", format!("Bearer {TOKEN}")).body(Body::empty()).unwrap();
             let res = router(Some(digest(TOKEN))).oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK);
@@ -160,7 +161,7 @@ mod tests {
                     assert!(typed.contains(family) || typed.contains(base), "no type: {line}");
                 }
             }
-            for name in ["ve_database_up 1", "ve_active_players{window=\"5m\"}", "ve_operations{kind=\"trade\"}", "ve_universes ", "ve_servers{state=\"linked\"}", "ve_host_load1 ", "ve_database_connections_max 50\n", "ve_database_connection_wait_seconds_count ", "process_resident_memory_bytes "] {
+            for name in ["ve_database_up 1", "ve_active_players{window=\"5m\"}", "ve_operations{kind=\"trade\"}", "ve_universes ", "ve_servers{state=\"linked\"}", "ve_host_load1 ", "ve_actions_total{kind=\"test.metrics\"} 1\n", "ve_actions_total{kind=\"craft.done\"} ", "ve_database_connections_max 50\n", "ve_database_connection_wait_seconds_count ", "process_resident_memory_bytes "] {
                 assert!(page.contains(name), "{name} is missing from:\n{page}");
             }
         });
