@@ -627,6 +627,20 @@ mod tests {
         }
     }
 
+    /// Audit n°10, H1 : le refus vient avant les erreurs du corps, qui ne disent rien de la route.
+    #[tokio::test]
+    async fn rights_are_checked_before_the_body() {
+        for (access, key) in [(AccessLevel::Player, "activity__place_admin_only"), (AccessLevel::Moderator, "activity__place_edit_forbidden")] {
+            let (app, token) = app(access);
+            for uri in ["/api/admin/places/1/description", "/api/admin/places/abc/loot", "/api/admin/roads/1/settings", "/api/admin/containers/x/protected"] {
+                for body in [None, Some("{"), Some(r#"{"unknown":1}"#)] {
+                    let (status, b) = call(&app, "PUT", uri, Some(&token), body).await;
+                    assert_eq!((status, b["error"].as_str()), (StatusCode::FORBIDDEN, Some(key)), "{access:?} {uri} {body:?}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_moderator_cannot_write() {
         let (app, token) = app(AccessLevel::Moderator);

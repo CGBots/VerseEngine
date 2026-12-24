@@ -851,7 +851,7 @@ mod tests {
         #[tokio::test]
         async fn invalid_inputs_are_refused_before_the_database_and_discord() {
             let (app, state, fake) = app();
-            let token = state.sessions.create(test_session(42));
+            let token = state.sessions.create(Session { access: AccessLevel::Admin, ..test_session(42) });
             let cases: [(&str, String, Option<String>, &str); 11] = [
                 ("POST", "/api/admin/character_requests/nope/accept".into(), Some(r#"{"place_id":"5"}"#.into()), "activity__invalid_request"),
                 ("POST", format!("/api/admin/character_requests/{ID}/accept"), Some(r#"{"place_id":"x"}"#.into()), "activity__invalid_request"),

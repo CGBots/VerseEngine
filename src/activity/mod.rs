@@ -4,6 +4,7 @@
 //! ordonnanceurs en mémoire (`travel::logic`, `craft::logic`…). Désactivée par défaut
 //! (`ACTIVITY_ENABLED`). Voir `docs/activity/ARCHITECTURE.md`.
 
+pub mod admin_gate;
 pub mod admin_import;
 pub mod admin_panel;
 pub mod character_review;

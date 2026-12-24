@@ -545,8 +545,45 @@ mod tests {
         use crate::test_support::{block_on, discord_http, required_env_u64};
         use serenity::all::PermissionOverwriteType;
 
+        /// Seule la réponse « salon inconnu » de Discord prouve qu'il a disparu.
         async fn exists_channel(http: &Http, id: u64) -> bool {
-            http.get_channel(ChannelId::new(id)).await.is_ok()
+            match http.get_channel(ChannelId::new(id)).await {
+                Ok(_) => true,
+                Err(e) if discord_code(&e) == Some(DISCORD_UNKNOWN_CHANNEL) => false,
+                Err(e) => panic!("channel {id}: {e:?}"),
+            }
+        }
+
+        /// Exécute `test` avec un nom de lieu unique, puis supprime du serveur de test ce qui porte
+        /// encore ce nom, même si le test échoue en route (audit n°10, H2). Un test qui passe ne doit
+        /// rien laisser : un reste est une erreur.
+        async fn with_place_name<F: std::future::Future<Output = ()>>(prefix: &str, test: impl FnOnce(Arc<Http>, u64, String) -> F) {
+            use futures::FutureExt;
+            // MongoDB d'abord : sans base, rien ne doit être créé sur Discord.
+            let _ = get_db_client().await;
+            let http = discord_http();
+            let guild = required_env_u64("VERSEENGINE_TEST_GUILD_ID");
+            let name = format!("{prefix}-{}", crate::test_support::random_id());
+            let result = std::panic::AssertUnwindSafe(test(http.clone(), guild, name.clone())).catch_unwind().await;
+
+            let channels = http.get_channels(GuildId::new(guild)).await.expect("the channels of the test server");
+            let categories: Vec<ChannelId> = channels.iter().filter(|c| c.name == name).map(|c| c.id).collect();
+            // Les salons d'une catégorie avant elle.
+            let inside = channels.iter().filter(|c| c.parent_id.is_some_and(|p| categories.contains(&p))).map(|c| c.id);
+            let mut left = vec![];
+            for id in inside.chain(categories.iter().copied()) {
+                left.push(format!("channel {id}: deleted {}", id.delete(&http).await.is_ok()));
+            }
+            for role in http.get_guild_roles(GuildId::new(guild)).await.expect("the roles of the test server").iter().filter(|r| r.name == name) {
+                left.push(format!("role {}: deleted {}", role.id, http.delete_role(GuildId::new(guild), role.id, None).await.is_ok()));
+            }
+            if !left.is_empty() {
+                eprintln!("{name}: left on Discord by the test: {left:?}");
+            }
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+            assert!(left.is_empty(), "the rollback left something on Discord: {left:?}");
         }
 
         async fn exists_role(http: &Http, guild: u64, id: u64) -> bool {
@@ -564,16 +601,12 @@ mod tests {
         #[test]
         #[ignore = "integration test: needs MongoDB, DISCORD_TOKEN and VERSEENGINE_TEST_GUILD_ID; run with --ignored"]
         fn a_failure_rolls_back_everything_created_so_far() {
-            block_on(async {
-                // MongoDB d'abord : sans base, rien ne doit être créé sur Discord.
-                let _ = get_db_client().await;
-                let http = discord_http();
-                let guild = required_env_u64("VERSEENGINE_TEST_GUILD_ID");
+            block_on(with_place_name("test-provisioning", async |http, guild, name| {
                 let mut p = Provisioner::new(http.clone());
                 p.set_role_interval(Duration::from_millis(200));
                 let universe_id = ObjectId::new();
 
-                let place = provision_place(&mut p, universe_id, guild, "test-provisioning", "fr").await.expect("the place is created");
+                let place = provision_place(&mut p, universe_id, guild, &name, "fr").await.expect("the place is created");
                 let central = place.central_channel_id.unwrap();
                 let c = http.get_channel(ChannelId::new(central)).await.unwrap().guild().unwrap();
                 assert_eq!(c.name, "place-centrale");
@@ -596,7 +629,7 @@ mod tests {
                 assert!(!exists_channel(&http, place.category_id).await);
                 assert!(!exists_role(&http, guild, place.role).await);
                 assert!(!place_doc_exists(place._id).await);
-            });
+            }));
         }
 
         /// Une tâche longue interrompue (le bot s'arrête avant la fin) est défaite au démarrage
@@ -604,15 +637,11 @@ mod tests {
         #[test]
         #[ignore = "integration test: needs MongoDB, DISCORD_TOKEN and VERSEENGINE_TEST_GUILD_ID; run with --ignored"]
         fn an_interrupted_job_is_rolled_back_at_startup() {
-            block_on(async {
-                // MongoDB d'abord : sans base, rien ne doit être créé sur Discord.
-                let _ = get_db_client().await;
-                let http = discord_http();
-                let guild = required_env_u64("VERSEENGINE_TEST_GUILD_ID");
+            block_on(with_place_name("test-interrupted", async |http, guild, name| {
                 let universe_id = ObjectId::new();
                 let mut p = Provisioner::with_job(http.clone(), "test", Some(universe_id), 1).await.unwrap();
                 let job = p.job_id().unwrap();
-                let place = provision_place(&mut p, universe_id, guild, "test-interrupted", "en-US").await.unwrap();
+                let place = provision_place(&mut p, universe_id, guild, &name, "en-US").await.unwrap();
                 assert_eq!(http.get_channel(ChannelId::new(place.central_channel_id.unwrap())).await.unwrap().guild().unwrap().name, "central-square");
                 drop(p); // arrêt brutal : ni finish, ni rollback
 
@@ -628,7 +657,7 @@ mod tests {
                 let stored = jobs().await.find_one(doc! {"_id": job}).await.unwrap().unwrap();
                 assert_eq!(stored.status, JobStatus::RolledBack);
                 jobs().await.delete_one(doc! {"_id": job}).await.unwrap();
-            });
+            }));
         }
 
         /// Progression : chaque étape est comptée, puis le retour en arrière a sa propre
@@ -636,15 +665,11 @@ mod tests {
         #[test]
         #[ignore = "integration test: needs MongoDB, DISCORD_TOKEN and VERSEENGINE_TEST_GUILD_ID; run with --ignored"]
         fn progress_is_reported_while_creating_and_rolling_back() {
-            block_on(async {
-                // MongoDB d'abord : sans base, rien ne doit être créé sur Discord.
-                let _ = get_db_client().await;
-                let http = discord_http();
-                let guild = required_env_u64("VERSEENGINE_TEST_GUILD_ID");
+            block_on(with_place_name("test-progress", async |http, guild, name| {
                 let mut p = Provisioner::new(http.clone());
                 let rx = p.subscribe();
                 p.set_total(1);
-                let place = provision_place(&mut p, ObjectId::new(), guild, "test-progress", "fr").await.unwrap();
+                let place = provision_place(&mut p, ObjectId::new(), guild, &name, "fr").await.unwrap();
                 p.step_done();
                 assert_eq!((rx.borrow().done, rx.borrow().total), (1, 1));
                 let left = p.rollback().await;
@@ -652,7 +677,7 @@ mod tests {
                 let last = rx.borrow().clone();
                 assert_eq!(last, Progress { phase: Phase::RolledBack, done: 4, total: 4 });
                 assert!(!exists_channel(&http, place.category_id).await);
-            });
+            }));
         }
     }
 }
