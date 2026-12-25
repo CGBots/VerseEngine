@@ -173,6 +173,7 @@ pub async fn connect_bot() -> Result<Client, ()>{
         .setup(|ctx, _ready, framework| {
             Box::pin(async move {
                 crate::metrics::discord_ready(ctx.cache.clone(), framework.shard_manager().clone());
+                crate::metrics::counters::known_commands(&framework.options().commands);
                 // Conserve la commande « Launch » de l'activité (voir commands_registration).
                 crate::discord::commands_registration::register_globally(&ctx.http, &framework.options().commands).await?;
                 Ok(Data {translations})

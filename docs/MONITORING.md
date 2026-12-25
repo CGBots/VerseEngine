@@ -46,6 +46,8 @@ Aucun nom ni identifiant de joueur, de serveur ou d'univers ne sort de `/metrics
 
 Sans Docker : `METRICS_BIND=127.0.0.1:9464` suffit pour lire la page en local (`curl http://127.0.0.1:9464/metrics`). Sur toute autre adresse, `METRICS_TOKEN` est obligatoire (24 caractères au moins), sinon la sonde ne démarre pas et le journal le dit.
 
+6. Dans Grafana : *Dashboards → New → Import*, puis `monitoring/grafana-dashboard.json`. Il réunit tout sur une page.
+
 ## Ce que donne le bot
 
 | Mesure | Sens |
