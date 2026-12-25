@@ -76,6 +76,16 @@ pub(super) fn active_guilds() -> [Vec<u64>; 3] {
 static COMMANDS: LazyLock<Mutex<BTreeMap<String, [u64; 3]>>> = LazyLock::new(Default::default);
 const RESULTS: [&str; 3] = ["ok", "refused", "error"];
 
+/// Toutes les commandes du bot, à zéro dès le démarrage : voir [`MAIN_ACTIONS`].
+pub fn known_commands<U, E>(commands: &[poise::Command<U, E>]) {
+    for c in commands {
+        if c.subcommands.is_empty() {
+            lock(&COMMANDS).entry(c.qualified_name.clone()).or_default();
+        }
+        known_commands(&c.subcommands);
+    }
+}
+
 fn command(name: &str, result: usize) {
     lock(&COMMANDS).entry(name.to_string()).or_default()[result] += 1;
 }
@@ -189,7 +199,7 @@ pub fn watch_pool(options: &mut mongodb::options::ClientOptions) {
 
 pub(super) fn write(page: &mut Page) {
     let commands = lock(&COMMANDS).clone();
-    let labels: Vec<_> = commands.iter().flat_map(|(name, n)| RESULTS.iter().zip(n).filter(|(_, n)| **n > 0).map(move |(r, n)| ([("command", name.as_str()), ("result", *r)], *n))).collect();
+    let labels: Vec<_> = commands.iter().flat_map(|(name, n)| RESULTS.iter().zip(n).map(move |(r, n)| ([("command", name.as_str()), ("result", *r)], *n))).collect();
     let values: Vec<(super::text::Labels, f64)> = labels.iter().map(|(l, n)| (l.as_slice(), *n as f64)).collect();
     page.counters("ve_commands_total", "Commandes Discord : ok, refused (règle du jeu ou droits), error (panne).", &values);
     let actions = lock(&ACTIONS).clone();

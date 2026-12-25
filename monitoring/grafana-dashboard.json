@@ -285,8 +285,8 @@
   },
   {
    "type": "stat",
-   "title": "Opérations en retard",
-   "description": "Échues depuis plus de 2 minutes et pas terminées : une file est bloquée.",
+   "title": "En retard",
+   "description": "Opérations échues depuis plus de 2 minutes et pas terminées : une file est bloquée.",
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -315,8 +315,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "#0aac23",
+        "color": "text",
         "value": null
+       },
+       {
+        "color": "#0aac23",
+        "value": 0
        },
        {
         "color": "#dc3c3d",
@@ -351,8 +355,8 @@
   },
   {
    "type": "stat",
-   "title": "Dernière sauvegarde",
-   "description": "Âge de la dernière sauvegarde réussie. Vide : sauvegardes désactivées.",
+   "title": "Sauvegarde",
+   "description": "Âge de la dernière sauvegarde réussie. « Aucune » : pas encore faite, ou désactivées.",
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -373,7 +377,7 @@
    "fieldConfig": {
     "defaults": {
      "unit": "s",
-     "noValue": "–",
+     "noValue": "Aucune",
      "color": {
       "mode": "thresholds"
      },
@@ -381,8 +385,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "#0aac23",
+        "color": "#fbb315",
         "value": null
+       },
+       {
+        "color": "#0aac23",
+        "value": 0
        },
        {
         "color": "#fbb315",
@@ -544,7 +552,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -606,7 +614,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -668,7 +676,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -730,7 +738,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -792,7 +800,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -854,7 +862,7 @@
      "values": false
     },
     "colorMode": "value",
-    "graphMode": "area",
+    "graphMode": "none",
     "textMode": "value",
     "justifyMode": "auto"
    },
@@ -929,7 +937,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
@@ -1062,7 +1071,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
@@ -1140,7 +1150,7 @@
   {
    "type": "timeseries",
    "title": "Opérations en cours",
-   "description": "À l'instant de la lecture ; les actions immédiates sont à côté.",
+   "description": "Moyenne sur 10 minutes. Les actions immédiates sont à côté.",
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1152,7 +1162,7 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "sum by (kind) (ve_operations{kind!=\"provisioning\"})",
+     "expr": "sum by (kind) (avg_over_time(ve_operations{kind!=\"provisioning\"}[10m]))",
      "legendFormat": "{{kind}}",
      "instant": false,
      "range": true
@@ -1167,14 +1177,15 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
       "fixedColor": "#338ced"
      },
      "min": 0,
-     "decimals": 0
+     "decimals": 1
     },
     "overrides": [
      {
@@ -1362,7 +1373,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
@@ -1504,7 +1516,7 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "sort_desc(topk(10, sum by (command) (increase(ve_commands_total[24h]))))",
+     "expr": "sort_desc(topk(10, sum by (command) (increase(ve_commands_total[24h]))) > 0)",
      "legendFormat": "/{{command}}",
      "instant": true,
      "range": false
@@ -1515,7 +1527,6 @@
      "unit": "short",
      "decimals": 0,
      "min": 0,
-     "noValue": "–",
      "color": {
       "mode": "fixed",
       "fixedColor": "#338ced"
@@ -1585,7 +1596,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
@@ -2007,7 +2019,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 5
      },
      "color": {
       "mode": "fixed",
@@ -2266,7 +2279,8 @@
       "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": false,
-      "axisSoftMin": 0
+      "axisSoftMin": 0,
+      "axisSoftMax": 1
      },
      "color": {
       "mode": "fixed",
